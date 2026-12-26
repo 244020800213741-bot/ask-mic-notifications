@@ -608,6 +608,18 @@ a.kv {
 }
 
 @media (max-width: 900px) {
+  #downloads .setting:not(.stack) > .text {
+    flex-basis: 100px;
+  }
+
+  #downloads .field-row {
+    flex-wrap: wrap;
+  }
+
+  #downloads .field-row > .field {
+    flex-basis: 100%;
+  }
+
   #appearance .theme-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1159,6 +1171,11 @@ a.kv {
 
 .keys {
   min-width: 128px;
+}
+
+/* The keys stay beside the name in a narrow window too. */
+#shortcut-list .setting > .text {
+  flex-basis: 140px;
 }
 
 #shortcut-list > .btn-row {
