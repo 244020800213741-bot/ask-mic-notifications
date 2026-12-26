@@ -1376,8 +1376,9 @@ mod tests {
         TestServer { addr, stop, requests }
     }
 
-    /// A server that can't send parts, and that hangs up in the middle of the first answer.
-    fn impatient_server(payload: Vec<u8>, with_length: bool) -> (SocketAddr, Arc<AtomicUsize>) {
+    /// A server that can't send parts, and that hangs up in the middle of the first answer, a moment
+    /// after `paused`.
+    fn impatient_server(payload: Vec<u8>, with_length: bool, paused: Arc<AtomicBool>) -> (SocketAddr, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (addr, answers) = (listener.local_addr().unwrap(), Arc::new(AtomicUsize::new(0)));
         let count = Arc::clone(&answers);
@@ -1390,7 +1391,10 @@ mod tests {
                 let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n").as_bytes());
                 let _ = stream.write_all(if first { &payload[..payload.len() / 2] } else { &payload });
                 if first {
-                    std::thread::sleep(Duration::from_millis(600));
+                    while !paused.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
                 }
             }
         });
@@ -1402,7 +1406,8 @@ mod tests {
         // At once, or when the download waits for more already.
         for (with_length, pause_after) in [(true, 0), (false, 0), (true, 300), (false, 300)] {
             let payload = deterministic_payload(300_000);
-            let (addr, answers) = impatient_server(payload.clone(), with_length);
+            let was_paused = Arc::new(AtomicBool::new(false));
+            let (addr, answers) = impatient_server(payload.clone(), with_length, Arc::clone(&was_paused));
             let dir = tempfile::tempdir().unwrap();
             let request = DownloadRequest::new(
                 1,
@@ -1418,10 +1423,11 @@ mod tests {
                 match rx.recv_timeout(Duration::from_secs(20)).expect("the download ends") {
                     DownloaderEvent::Progress { received, .. } if received > 0 && !paused => {
                         paused = true;
-                        let control = control.clone();
+                        let (control, was_paused) = (control.clone(), Arc::clone(&was_paused));
                         std::thread::spawn(move || {
                             std::thread::sleep(Duration::from_millis(pause_after));
                             control.pause();
+                            was_paused.store(true, Ordering::SeqCst);
                             std::thread::sleep(Duration::from_millis(1200));
                             control.resume();
                         });

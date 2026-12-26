@@ -176,6 +176,8 @@ Same laptop (i7-11800H, Windows 11 build 26300), WebView2 `159.0.4402.78`, relea
 
 The gain is in the start and in memory that goes back to Windows once a window has been minimized for 30 s. That memory can come back when the window does: the private bytes, which also count what Windows may write to its page file, don't go down. Real websites take a little more, because the ad blocker now applies the hiding rules for classes and names that `1.0-b7.1` left out; with the blocker off both versions take the same. At rest both use about 0.6% of one processor core, with the graphics card at 0% and none of its own memory. The pictures of the New Tab page are opt-in: a gradient or a pattern costs 2 to 3 MB, a photo about 29 MB.
 
+On Linux (a virtual machine of GitHub with Ubuntu, no graphics card, memory shared out between processes (PSS), 3 rounds in turns) `1.0-b8` takes about the same as `1.0-b7.1`: idle `157` and `158 MB`, 50 tabs `940` and `958 MB`, 50 tabs asleep `229` and `234 MB`.
+
 ### `1.0-b5` against `1.0-b4`
 
 Same laptop, WebView2 `159.0.4402.78`, both builds measured in turns with a clean profile, medians. Times go from the input to the picture on the screen; for downloads, from the first request to the first byte on the disk.
