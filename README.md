@@ -160,18 +160,21 @@ Same laptop (i7-11800H, Windows 11 build 26300), WebView2 `159.0.4402.78`, relea
 | **Cold start, until the New Tab page is drawn** | `1,772 ms` | **`1,333 ms`** | `−25%` |
 | **New Tab, idle for 30 s** | `94.3 MB` | `96.8 MB` | no real change |
 | **New Tab, minimized for 45 s** | `91.4 MB` | **`70.5 MB`** | `−23%` |
-| **10 tabs** | `230.6 MB` | `229.6 MB` | no real change |
+| **10 tabs** | `230.5 MB` | `230.5 MB` | no change |
 | **10 tabs, minimized for 45 s** | `286.7 MB` | **`237.6 MB`** | `−17%` |
-| **10 tabs, 25 s after *Sleep now*** | `149.0 MB` | **`120.8 MB`** | `−19%` |
-| **30 tabs** | `736.9 MB` | `741.0 MB` | no real change |
-| **30 tabs, 25 s after *Sleep now*** | `188.7 MB` | **`151.3 MB`** | `−20%` |
-| **50 tabs** | `1,186.5 MB` | `1,197.2 MB` | no real change |
-| **50 tabs, 25 s after *Sleep now*** | `224.4 MB` | **`177.5 MB`** | `−21%` |
+| **10 tabs, 25 s after *Sleep now*** | `143.5 MB` | `144.1 MB` | no change |
+| **30 tabs** | `735.6 MB` | `741.3 MB` | no real change |
+| **30 tabs, minimized for 45 s** | `513.6 MB` | **`476.9 MB`** | `−7%` |
+| **30 tabs, 25 s after *Sleep now*** | `184.0 MB` | `183.9 MB` | no change |
+| **50 tabs** | `1,192.5 MB` | `1,206.3 MB` | `+1%` |
+| **50 tabs, minimized for 45 s** | `745.2 MB` | **`680.6 MB`** | `−9%` |
+| **50 tabs, 25 s after *Sleep now*** | `228.8 MB` | `224.6 MB` | no real change |
+| **10 real websites** | `373.1 MB` | `392.1 MB` | `+5%` |
 | **10 real websites, minimized for 45 s** | `354.9 MB` | **`272.5 MB`** | `−23%` |
-| **10 real websites, 25 s after *Sleep now*** | `242.5 MB` | **`211.4 MB`** | `−13%` |
+| **10 real websites, 25 s after *Sleep now*** | `245.4 MB` | `254.6 MB` | `+4%` |
 | **A sleeping tab that loads again** | `309 ms` | `311 ms` | no real change |
 
-The gain is memory that goes back to Windows while a window is minimized and once tabs sleep. The private bytes, which also count what Windows may write to its page file, are the same in both versions (50 tabs asleep: `293` and `297 MB`), and pages in use take what they took. At rest both use about 0.6% of one processor core, with the graphics card at 0%. The pictures of the New Tab page are opt-in: a gradient or a pattern costs 2 to 3 MB, a photo about 29 MB.
+The gain is in the start and in memory that goes back to Windows once a window has been minimized for 30 s. That memory can come back when the window does: the private bytes, which also count what Windows may write to its page file, don't go down. Real websites take a little more, because the ad blocker now applies the hiding rules for classes and names that `1.0-b7.1` left out; with the blocker off both versions take the same. At rest both use about 0.6% of one processor core, with the graphics card at 0% and none of its own memory. The pictures of the New Tab page are opt-in: a gradient or a pattern costs 2 to 3 MB, a photo about 29 MB.
 
 ### `1.0-b5` against `1.0-b4`
 

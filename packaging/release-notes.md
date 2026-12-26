@@ -32,6 +32,7 @@
 - **Clear browsing data clears all of it:** also the engine's own history, the visited sites of the statistics and, on Windows, text typed in forms.
 - **Text typed in the browser's own pages:** on Windows, the engine kept searches and some vault fields (never passwords or card numbers) in a file of the profile. The first start of this version removes them.
 - **Settings and tabs survive a damaged file:** one value that can't be read no longer costs all the others.
+- **A sudden end on Windows:** the browser could close by itself while the computer was very busy.
 - **No empty window** when a tab goes from a page of the browser to a website.
 - **Downloads:** cancelling always works, another file with the same name is never replaced, and a pause no longer makes the download fail.
 - **Linux and macOS:** shortcuts work while a frame of the page has the keyboard, and with Russian or Greek layouts. On macOS, `⌘C`, `⌘V` and the other usual keys have the menu that they need.
