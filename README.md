@@ -176,8 +176,6 @@ Same laptop (i7-11800H, Windows 11 build 26300), WebView2 `159.0.4402.78`, relea
 
 The gain is in the start and in memory that goes back to Windows once a window has been minimized for 30 s. That memory can come back when the window does: the private bytes, which also count what Windows may write to its page file, don't go down. Real websites take a little more, because the ad blocker now applies the hiding rules for classes and names that `1.0-b7.1` left out; with the blocker off both versions take the same. At rest both use about 0.6% of one processor core, with the graphics card at 0% and none of its own memory. The pictures of the New Tab page are opt-in: a gradient or a pattern costs 2 to 3 MB, a photo about 29 MB.
 
-On Linux (a virtual machine of GitHub with Ubuntu, no graphics card, memory shared out between processes (PSS), 3 rounds in turns) `1.0-b8` takes about the same as `1.0-b7.1`: idle `157` and `158 MB`, 50 tabs `940` and `958 MB`, 50 tabs asleep `229` and `234 MB`.
-
 ### `1.0-b5` against `1.0-b4`
 
 Same laptop, WebView2 `159.0.4402.78`, both builds measured in turns with a clean profile, medians. Times go from the input to the picture on the screen; for downloads, from the first request to the first byte on the disk.
@@ -249,6 +247,8 @@ Measured on Windows `25H2` (build `26200.9711`, WebView2 Runtime `159.0.4402.72`
 Raw JSON: [`benchmarks/results/browser-comparison-windows.json`](benchmarks/results/browser-comparison-windows.json). Because WebView2 updates and baseline overhead shift between releases, cross-browser figures are labeled by version and test date (`2026-12-20`) rather than mixed with `1.0-b2` runs.
 
 ## Benchmarks (Linux)
+
+On a virtual machine of GitHub (Ubuntu, no graphics card, memory shared out between processes (PSS), 3 rounds in turns) `1.0-b8` takes about the same as `1.0-b7.1`: idle `157` and `158 MB`, 50 tabs `940` and `958 MB`, 50 tabs asleep `229` and `234 MB`.
 
 Ubuntu 24.04 with WebKitGTK `2.52.6`, on a virtual machine **without a graphics card**. One run each, one browser at a time. Memory is the PSS of the browser and all the engine processes, so it can't be compared with the Windows tables, which use the private working set. The ten tabs are `benchmarks/pages/tab1..5.html`, each opened twice.
 
