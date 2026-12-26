@@ -503,6 +503,9 @@ pub struct Browser {
     engine_errors: HashSet<TabId>,
     /// Tabs whose web view has not shown any page yet.
     blank_views: HashSet<TabId>,
+    /// Tabs whose web view was made before the protections were changed. A view keeps those it was
+    /// made with, so these get another one when they are loaded again.
+    old_protections: HashSet<TabId>,
     /// Tabs that went back or forward: the page they load is not a new visit.
     history_moves: HashMap<TabId, HistoryMove>,
     downloads: Rc<RefCell<Downloads>>,
@@ -980,6 +983,7 @@ impl Browser {
             replaced_loads: HashSet::new(),
             engine_errors: HashSet::new(),
             blank_views: HashSet::new(),
+            old_protections: HashSet::new(),
             history_moves: HashMap::new(),
             downloads,
             download_folder,
@@ -1591,6 +1595,7 @@ impl Browser {
             tracing::error!("could not load tab {id}: {e}");
             return false;
         }
+        self.old_protections.remove(&id);
         if self.views.kind(id) == Some(ViewKind::Web) {
             self.blank_views.insert(id);
         }
@@ -1951,6 +1956,7 @@ impl Browser {
         self.replaced_loads.remove(&id);
         self.engine_errors.remove(&id);
         self.blank_views.remove(&id);
+        self.old_protections.remove(&id);
         self.history_moves.remove(&id);
         self.tab_has_saved_passwords.remove(&id);
         self.recent_download_tabs.remove(&id);
@@ -2219,7 +2225,7 @@ impl Browser {
             self.tabs.set_history(id, false, false);
         } else if current_kind == Some(target_kind)
             && navigation::can_open(display_url)
-            && !(target_kind == ViewKind::Web && host_changed && has_site_ex)
+            && !(target_kind == ViewKind::Web && (self.old_protections.contains(&id) || host_changed && has_site_ex))
         {
             self.views.new_load(id);
             if let Some(view) = self.views.view(id)
@@ -2233,7 +2239,7 @@ impl Browser {
                 t.load_pending = true;
             }
         } else {
-            // New view: different kind, per-site exception change, or no view yet (New Tab / asleep).
+            // New view: different kind, other protections, or no view yet (New Tab / asleep).
             self.tabs.set_history(id, false, false);
             if is_active {
                 // Not over the page on screen before there is something to see.
@@ -2354,9 +2360,20 @@ impl Browser {
             self.load_in_tab_inner(Some(id), &err_url, false);
             return;
         }
-        if let Some(id) = self.tabs.active_id() {
-            self.reload_view(id);
+        match self.tabs.active_id() {
+            Some(id) if self.old_protections.contains(&id) => self.renew_view(id),
+            Some(id) => self.reload_view(id),
+            None => {}
         }
+    }
+
+    /// Load the page of the active tab again in a new view, with the protections of now.
+    pub(super) fn renew_view(&mut self, id: TabId) {
+        let Some(url) = self.tabs.get(id).map(|t| t.url.clone()) else { return };
+        let left = self.leave_page(id);
+        self.create_view(id, &url, false);
+        self.show_over(left, id, false);
+        self.relayout();
     }
 
     /// Engines ignore a reload until the view has shown a page: ask for the address again then, or
@@ -5209,6 +5226,10 @@ impl Browser {
         self.adblock.set_cache_path(self.paths.filters_dir().join(adblock::tier_snapshot_filename(tier)));
         self.adblock.set_override_rules_path(tier_rules);
         self.adblock.configure(&next.adblock, &next.privacy.paused_sites);
+        if !next.privacy.toggles_match(&self.config.privacy) {
+            let websites = self.tabs.tabs().iter().map(|t| t.id).filter(|&id| self.views.kind(id) == Some(ViewKind::Web));
+            self.old_protections.extend(websites);
+        }
         *self.shared_privacy.borrow_mut() = next.privacy.clone();
         self.views.set_privacy_policy(request_policy(&next.privacy));
         self.views.set_remember_forms(next.autofill.remember_forms);

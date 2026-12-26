@@ -1758,6 +1758,13 @@ pub fn read_over(base: &Config, mut json: Value) -> Config {
 /// Bring settings of an older version to the form of this one: nothing that a person chose may look
 /// or work in another way after an update.
 pub fn migrate(json: &mut Value) {
+    // Calls through a relay only came with the protection against fingerprinting. They have a switch
+    // now, and who had them keeps them: without this, *Strict* would turn into *Custom*.
+    if let Some(privacy) = json.get_mut("privacy").and_then(Value::as_object_mut)
+        && let Some(hidden) = privacy.get("resistFingerprinting").cloned()
+    {
+        privacy.entry("webrtcRelayOnly").or_insert(hidden);
+    }
     if version_of(json) >= 2 {
         return;
     }
@@ -2131,6 +2138,26 @@ mod tests {
         search.sanitize();
         let kept: Vec<_> = search.engines.iter().map(|e| (&*e.name, &*e.keyword)).collect();
         assert_eq!(kept, [("YouTube", "yt"), ("github.com", "gh"), ("Words at the end", "end"), ("No keyword", "")]);
+    }
+
+    #[test]
+    fn the_strict_level_of_an_older_version_stays_strict() {
+        use crate::privacy::{PrivacyProfile, PrivacySettings};
+        for (settings, relay) in [(PrivacySettings::strict(), true), (PrivacySettings::standard(), false)] {
+            for version in [None, Some(2)] {
+                let mut old = serde_json::json!({ "privacy": settings });
+                if let Some(version) = version {
+                    old["version"] = version.into();
+                }
+                old["privacy"].as_object_mut().unwrap().remove("webrtcRelayOnly");
+                let read = read_config(old).privacy;
+                assert_eq!((read.profile, read.webrtc_relay_only), (settings.profile, relay));
+            }
+        }
+        // A choice that was made stays.
+        let own = PrivacySettings { webrtc_relay_only: false, ..PrivacySettings::strict() };
+        let read = read_config(serde_json::json!({ "privacy": own })).privacy;
+        assert_eq!((read.profile, read.webrtc_relay_only), (PrivacyProfile::Custom, false));
     }
 
     #[test]

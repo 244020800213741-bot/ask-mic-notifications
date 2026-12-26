@@ -711,9 +711,16 @@
             <label class="setting" data-switch="privacy.resistFingerprinting" data-label="settings.privacy.resistFingerprinting" data-hint="settings.privacy.resistFingerprintingHint"></label>
             <label class="setting" data-switch="privacy.blockWebgl" data-label="settings.privacy.blockWebgl" data-hint="settings.privacy.blockWebglHint"></label>
             <label class="setting" data-switch="privacy.blockWebgpu" data-label="settings.privacy.blockWebgpu" data-hint="settings.privacy.blockWebgpuHint"></label>
-            <label class="setting" data-switch="privacy.webrtcIpProtection" data-label="settings.privacy.webrtcProtection" data-hint="settings.privacy.webrtcProtectionHint"></label>
             <label class="setting" data-switch="privacy.blockHardwareSensors" data-label="settings.privacy.blockSensors" data-hint="settings.privacy.blockSensorsHint"></label>
             <label class="setting" data-switch="privacy.clipboardPermissionsGuard" data-label="settings.privacy.clipboardGuard" data-hint="settings.privacy.clipboardGuardHint"></label>
+          </div>
+        </div>
+
+        <div class="group" data-title="settings.privacy.callsGroup">
+          <div class="card">
+            <label class="setting" data-os="windows macos" data-switch="privacy.webrtcIpProtection" data-label="settings.privacy.webrtcProtection" data-hint="settings.privacy.webrtcProtectionHint" data-search="settings.words.calls"></label>
+            <label class="setting" data-os="windows macos" data-switch="privacy.webrtcRelayOnly" data-requires="privacy.webrtcIpProtection" data-label="settings.privacy.webrtcRelayOnly" data-hint="settings.privacy.webrtcRelayOnlyHint" data-search="settings.words.calls"></label>
+            <label class="setting" data-os="linux" data-switch="privacy.webrtcIpProtection" data-label="settings.privacy.webrtcBlock" data-hint="settings.privacy.webrtcBlockHint" data-search="settings.words.calls"></label>
           </div>
         </div>
 

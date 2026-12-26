@@ -27,7 +27,7 @@
 
 ### Fixes
 - **Text you typed stays:** a tab that went to sleep by itself could lose what was written in its fields.
-- **Calls work with the default settings:** on Windows, voice and video calls could not connect on services without a relay of their own.
+- **Calls work with the default settings:** on Windows, voice and video calls could not connect on services without a relay of their own. Who prefers to hide the public IP address, even if some calls stop working, has a switch in `Settings → Privacy & security`.
 - **Private windows:** resetting settings or clearing data there no longer touches, or pretends to touch, what belongs to the normal profile.
 - **Clear browsing data clears all of it:** also the engine's own history, the visited sites of the statistics and, on Windows, text typed in forms.
 - **Text typed in the browser's own pages:** on Windows, the engine kept searches and some vault fields (never passwords or card numbers) in a file of the profile. The first start of this version removes them.
@@ -128,7 +128,7 @@ Get-FileHash -Algorithm SHA256 .\gunwale-v1.0.0-beta.8-windows-x64-setup.exe
 - **Links em segundo plano:** o botão do meio e `Ctrl`+clique abrem a aba atrás da página, e o endereço do link aparece no canto.
 - **Buscadores com palavra-chave:** digite `yt rust` para buscar no YouTube, ou adicione os seus.
 - **O que você digitou fica:** uma aba que dormia sozinha podia perder o texto escrito nos campos da página.
-- **Chamadas de voz e vídeo no Windows:** agora conectam com as configurações de fábrica, também em serviços sem retransmissor próprio.
+- **Chamadas de voz e vídeo no Windows:** agora conectam com as configurações de fábrica, também em serviços sem retransmissor próprio. Quem prefere ocultar o IP público tem uma opção em Privacidade e segurança.
 -->
 
 <!-- fr
@@ -138,7 +138,7 @@ Get-FileHash -Algorithm SHA256 .\gunwale-v1.0.0-beta.8-windows-x64-setup.exe
 - **Liens en arrière-plan :** le bouton du milieu et `Ctrl`+clic ouvrent l’onglet derrière la page, et l’adresse du lien s’affiche dans un coin.
 - **Moteurs de recherche avec mot-clé :** tapez `yt rust` pour chercher sur YouTube, ou ajoutez les vôtres.
 - **Le texte saisi reste :** un onglet qui se mettait en veille tout seul pouvait perdre ce qui était écrit dans ses champs.
-- **Appels vocaux et vidéo sous Windows :** ils aboutissent avec les réglages d’origine, même si le service n’a pas de relais.
+- **Appels vocaux et vidéo sous Windows :** ils aboutissent avec les réglages d’origine, même si le service n’a pas de relais. Une option permet de masquer l’adresse IP publique.
 -->
 
 <!-- ru
@@ -148,5 +148,5 @@ Get-FileHash -Algorithm SHA256 .\gunwale-v1.0.0-beta.8-windows-x64-setup.exe
 - **Ссылки в фоне:** средняя кнопка и `Ctrl`+щелчок открывают вкладку за страницей, а адрес ссылки виден в углу.
 - **Поиск по ключевому слову:** введите `yt rust`, чтобы искать на YouTube, или добавьте свои системы.
 - **Введённый текст остаётся:** вкладка, которая засыпала сама, могла потерять написанное в полях страницы.
-- **Голосовые и видеозвонки в Windows:** теперь соединяются со стандартными настройками, даже если у сервиса нет ретранслятора.
+- **Голосовые и видеозвонки в Windows:** теперь соединяются со стандартными настройками, даже если у сервиса нет ретранслятора. В настройках можно скрыть публичный IP-адрес.
 -->

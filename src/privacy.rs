@@ -60,6 +60,9 @@ pub struct PrivacySettings {
     pub block_webgl: bool,
     pub block_webgpu: bool,
     pub webrtc_ip_protection: bool,
+    /// Calls go only through a relay, so that they tell nobody the public address. Off by default: few
+    /// services have a relay, and calls don't start in the others.
+    pub webrtc_relay_only: bool,
     pub block_hardware_sensors: bool,
     pub block_beacon_ping: bool,
     pub clipboard_permissions_guard: bool,
@@ -95,6 +98,7 @@ impl PrivacySettings {
             block_webgl: false,
             block_webgpu: false,
             webrtc_ip_protection: true,
+            webrtc_relay_only: false,
             block_hardware_sensors: false,
             block_beacon_ping: true,
             clipboard_permissions_guard: false,
@@ -119,6 +123,7 @@ impl PrivacySettings {
             block_webgl: true,
             block_webgpu: true,
             webrtc_ip_protection: true,
+            webrtc_relay_only: true,
             block_hardware_sensors: true,
             block_beacon_ping: true,
             clipboard_permissions_guard: true,
@@ -146,6 +151,7 @@ impl PrivacySettings {
             block_webgl: false,
             block_webgpu: false,
             webrtc_ip_protection: true,
+            webrtc_relay_only: true,
             block_hardware_sensors: true,
             block_beacon_ping: true,
             clipboard_permissions_guard: true,
@@ -191,12 +197,14 @@ impl PrivacySettings {
         }
     }
 
-    fn toggles_match(&self, other: &Self) -> bool {
+    /// Whether both have the same protections on, whatever they allow for single sites.
+    pub fn toggles_match(&self, other: &Self) -> bool {
         self.ad_blocker == other.ad_blocker
             && self.resist_fingerprinting == other.resist_fingerprinting
             && self.block_webgl == other.block_webgl
             && self.block_webgpu == other.block_webgpu
             && self.webrtc_ip_protection == other.webrtc_ip_protection
+            && self.webrtc_relay_only == other.webrtc_relay_only
             && self.block_hardware_sensors == other.block_hardware_sensors
             && self.block_beacon_ping == other.block_beacon_ping
             && self.clipboard_permissions_guard == other.clipboard_permissions_guard
@@ -327,6 +335,12 @@ impl PrivacySettings {
     /// True if fingerprinting protection should be injected for `host`.
     pub fn is_fingerprinting_protected(&self, host: Option<&str>) -> bool {
         self.resist_fingerprinting && !host.is_some_and(|h| self.exception_for(h).allow_fingerprinting)
+    }
+
+    /// True if calls on `host` go only through a relay. A site that may see the details of the device
+    /// may also connect directly.
+    pub fn is_relay_only(&self, host: Option<&str>) -> bool {
+        self.webrtc_relay_only && !host.is_some_and(|h| self.exception_for(h).allow_fingerprinting)
     }
 
     /// True if WebGL should be blocked for `host`.
@@ -605,9 +619,7 @@ function noiseBit(n){{return prng(n)<0.5?-1:1;}}"
     }
 
     if webrtc_ip {
-        // Through a relay only: the site sees no address at all, but few services have one, and calls
-        // don't start in the others. For who asked for the strictest protection.
-        body.push_str(if resist_fp { "var relayOnly=true;" } else { "var relayOnly=false;" });
+        body.push_str(if settings.is_relay_only(host) { "var relayOnly=true;" } else { "var relayOnly=false;" });
         body.push_str(JS_WEBRTC_PROTECT);
     }
 
@@ -681,6 +693,7 @@ mod tests {
             block_webgl: false,
             block_webgpu: false,
             webrtc_ip_protection: false,
+            webrtc_relay_only: false,
             block_hardware_sensors: false,
             block_beacon_ping: false,
             clipboard_permissions_guard: false,
@@ -887,6 +900,7 @@ mod tests {
         assert!(!std_cfg.https_only);
         assert!(!std_cfg.clipboard_permissions_guard, "sites may ask");
         assert!(std_cfg.webrtc_ip_protection);
+        assert!(!std_cfg.webrtc_relay_only, "calls connect");
         assert!(std_cfg.strip_tracking_params);
 
         let strict_cfg = PrivacySettings::strict();
@@ -898,6 +912,7 @@ mod tests {
         assert!(strict_cfg.https_only);
         assert!(strict_cfg.clipboard_permissions_guard);
         assert!(strict_cfg.do_not_track);
+        assert!(strict_cfg.webrtc_relay_only);
 
         let priv_cfg = PrivacySettings::private_window_defaults();
         assert_eq!(priv_cfg.detect_profile(), PrivacyProfile::Custom);
@@ -907,6 +922,7 @@ mod tests {
         assert!(priv_cfg.clipboard_permissions_guard);
         assert!(priv_cfg.block_hardware_sensors);
         assert!(priv_cfg.do_not_track);
+        assert!(priv_cfg.webrtc_relay_only);
         assert!(!priv_cfg.block_webgl);
         assert!(!priv_cfg.block_webgpu);
 

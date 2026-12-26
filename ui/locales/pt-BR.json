@@ -83,7 +83,7 @@
     "privateProtectsList": "Histórico de navegação, cookies, arquivos em cache, dados de sites e pesquisas.",
     "privateLimitsTitle": "O que ainda pode ser visto",
     "privateLimitsList": "Sites em que você entra, seu provedor de internet e o administrador da rede podem ver sua atividade. Os arquivos baixados ficam neste dispositivo.",
-    "privateProtectionsActive": "Também ativos nesta janela: bloqueio de anúncios e rastreadores, proteção contra impressão digital, Modo Somente HTTPS, remoção de parâmetros de rastreamento e proteção de IP no WebRTC.",
+    "privateProtectionsActive": "Também ativos nesta janela: bloqueio de anúncios e rastreadores, proteção contra impressão digital, Modo Somente HTTPS, remoção de parâmetros de rastreamento e IP oculto em chamadas, por isso algumas podem não conectar.",
     "customize": "Personalizar",
     "background": "Plano de fundo",
     "bgSolid": "Sólido",
@@ -491,7 +491,11 @@
       "blockWebgpu": "Bloquear gráficos avançados (WebGPU)",
       "blockWebgpuHint": "Usado por alguns jogos pesados e ferramentas gráficas.",
       "webrtcProtection": "Ocultar seu endereço na rede local em chamadas (WebRTC)",
-      "webrtcProtectionHint": "Impede que os sites descubram seu endereço na rede local pelos recursos de voz e vídeo.",
+      "webrtcProtectionHint": "Impede que os sites descubram seu endereço na rede local. As chamadas funcionam normalmente.",
+      "webrtcRelayOnly": "Ocultar seu IP público em chamadas (WebRTC)",
+      "webrtcRelayOnlyHint": "Envia as chamadas só pelo retransmissor do serviço, para que elas não revelem seu IP a outras pessoas. Muitos serviços não têm um, e neles as chamadas de voz e vídeo não conectam.",
+      "webrtcBlock": "Bloquear chamadas de voz e vídeo (WebRTC)",
+      "webrtcBlockHint": "As chamadas ainda são experimentais no motor web que o Linux oferece. Com a opção desligada, os sites podem usá-las quando o motor permitir e descobrir seus endereços de rede.",
       "blockSensors": "Bloquear sensores e dispositivos conectados",
       "blockSensorsHint": "Bateria, movimento, controles de jogo, dispositivos USB, Bluetooth e seriais, e detecção de inatividade.",
       "blockBeacons": "Bloquear rastreamento de cliques",
@@ -532,10 +536,11 @@
       "clearWhat": "O que limpar",
       "profileHints": {
         "standard": "Bloqueia anúncios, rastreadores e cookies de terceiros. A maioria dos sites funciona normalmente.",
-        "strict": "Também oculta detalhes do dispositivo, bloqueia gráficos 3D e avisa sobre sites sem criptografia. Alguns sites podem falhar.",
+        "strict": "Também oculta detalhes do dispositivo e seu IP em chamadas, bloqueia gráficos 3D e avisa sobre sites sem criptografia. Alguns sites e chamadas podem não funcionar.",
         "custom": "Sua própria escolha de proteções."
       },
       "fingerprintingNote": "Os sites podem combinar pequenos detalhes do seu dispositivo para reconhecer você, mesmo sem cookies.",
+      "callsGroup": "Chamadas de voz e vídeo",
       "eraseGroup": "Excluir e apagar",
       "eraseNote": "Não é possível desfazer. Você precisará confirmar antes.",
       "bookmarksDeleted": "Favoritos excluídos",
@@ -888,7 +893,8 @@
       "ownEngines": "atalho palavra-chave youtube github wikipedia personalizado %s",
       "shortcuts": "teclado teclas de atalho hotkeys combinação personalizar",
       "customization": "exportar importar backup cópia json compartilhar levar transferir sincronizar outro computador",
-      "restore": "redefinir resetar padrão desfazer original de fábrica tema layout"
+      "restore": "redefinir resetar padrão desfazer original de fábrica tema layout",
+      "calls": "voz vídeo ligação reunião ip vpn vazamento câmera bloquear restringir"
     },
     "tabs": {
       "sleeping": "Abas suspensas",
@@ -1254,7 +1260,7 @@
     "privacyStandard": "Padrão",
     "privacyStandardHint": "Bloqueia anúncios e rastreadores. Os sites funcionam normalmente.",
     "privacyStrict": "Rigoroso",
-    "privacyStrictHint": "Também limita a identificação do navegador e exige HTTPS. Alguns sites podem precisar de exceção.",
+    "privacyStrictHint": "Também limita a identificação do navegador, oculta seu IP em chamadas e exige HTTPS. Alguns sites e chamadas podem não funcionar.",
     "adblockTierLabel": "Tamanho das listas de filtros",
     "downloadAccelTitle": "Downloads mais rápidos",
     "downloadAccelHint": "Baixa arquivos grandes por várias conexões quando o servidor permite.",

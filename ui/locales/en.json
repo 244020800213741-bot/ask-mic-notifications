@@ -83,7 +83,7 @@
     "privateProtectsList": "Browsing history, cookies, cached files, site data and searches.",
     "privateLimitsTitle": "What others can still see",
     "privateLimitsList": "Sites you sign in to, your internet provider and your network administrator can see your activity. Files you download stay on this device.",
-    "privateProtectionsActive": "Also on in this window: ad and tracker blocking, fingerprinting protection, HTTPS-Only Mode, tracking parameter removal and WebRTC IP protection.",
+    "privateProtectionsActive": "Also on in this window: ad and tracker blocking, fingerprinting protection, HTTPS-Only Mode, tracking parameter removal and a hidden IP address in calls, so some calls may not connect.",
     "customize": "Customize",
     "background": "Background",
     "bgSolid": "Solid",
@@ -491,7 +491,11 @@
       "blockWebgpu": "Block advanced graphics (WebGPU)",
       "blockWebgpuHint": "Used by a few demanding games and graphics tools.",
       "webrtcProtection": "Hide your local network address in calls (WebRTC)",
-      "webrtcProtectionHint": "Stops sites from finding your local network address through video and voice features.",
+      "webrtcProtectionHint": "Stops sites from finding your local network address. Calls work as usual.",
+      "webrtcRelayOnly": "Hide your public IP address in calls (WebRTC)",
+      "webrtcRelayOnlyHint": "Sends calls only through the service's relay server, so they don't reveal your IP address to others. Many services have no relay, and voice and video calls won't connect there.",
+      "webrtcBlock": "Block voice and video calls (WebRTC)",
+      "webrtcBlockHint": "Calls are still experimental in the web engine that Linux provides. With this off, sites may use them where the engine can, and learn your network addresses.",
       "blockSensors": "Block sensors and connected devices",
       "blockSensorsHint": "Battery, motion, game controllers, USB, Bluetooth and serial devices, and idle detection.",
       "blockBeacons": "Block click tracking",
@@ -532,10 +536,11 @@
       "clearWhat": "What to clear",
       "profileHints": {
         "standard": "Blocks ads, trackers and third-party cookies. Most sites work normally.",
-        "strict": "Also hides device details, blocks 3D graphics and warns about unencrypted sites. Some sites may break.",
+        "strict": "Also hides device details and your IP address in calls, blocks 3D graphics and warns about unencrypted sites. Some sites and calls may not work.",
         "custom": "Your own choice of protections."
       },
       "fingerprintingNote": "Sites can combine small details about your device to recognize you, even without cookies.",
+      "callsGroup": "Voice and video calls",
       "eraseGroup": "Delete and erase",
       "eraseNote": "These can't be undone. You'll be asked to confirm first.",
       "bookmarksDeleted": "Bookmarks deleted",
@@ -888,7 +893,8 @@
       "ownEngines": "keyword shortcut youtube github wikipedia custom %s",
       "shortcuts": "keyboard hotkeys keybindings key bindings rebind customize",
       "customization": "export import backup copy json share transfer move sync another computer",
-      "restore": "reset default undo original factory theme layout"
+      "restore": "reset default undo original factory theme layout",
+      "calls": "voice video ip vpn leak relay camera meeting block restrict"
     },
     "tabs": {
       "sleeping": "Sleeping tabs",
@@ -1254,7 +1260,7 @@
     "privacyStandard": "Standard",
     "privacyStandardHint": "Blocks ads and trackers. Sites work as usual.",
     "privacyStrict": "Strict",
-    "privacyStrictHint": "Also limits fingerprinting and requires HTTPS. Some sites may need an exception.",
+    "privacyStrictHint": "Also limits fingerprinting, hides your IP address in calls and requires HTTPS. Some sites and calls may not work.",
     "adblockTierLabel": "Filter list size",
     "downloadAccelTitle": "Faster downloads",
     "downloadAccelHint": "Downloads large files over several connections when the server allows it.",

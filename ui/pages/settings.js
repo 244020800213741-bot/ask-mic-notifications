@@ -1762,6 +1762,7 @@
     blockWebgl: [false, true],
     blockWebgpu: [false, true],
     webrtcIpProtection: [true, true],
+    webrtcRelayOnly: [false, true],
     blockHardwareSensors: [false, true],
     blockBeaconPing: [true, true],
     clipboardPermissionsGuard: [false, true],

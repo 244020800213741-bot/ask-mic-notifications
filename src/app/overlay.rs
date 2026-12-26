@@ -879,10 +879,7 @@ impl Browser {
         allow_http: Option<bool>,
     ) {
         let Some(id) = self.tabs.active_id() else { return };
-        let Some((url, host)) = self.tabs.get(id).and_then(|t| AdBlocker::site_key(&t.url).map(|h| (t.url.clone(), h)))
-        else {
-            return;
-        };
+        let Some(host) = self.tabs.get(id).and_then(|t| AdBlocker::site_key(&t.url)) else { return };
         let mut next = self.config.clone();
         let mut ex = next.privacy.exception_for(&host);
         let need_recreate = allow_fingerprinting.is_some() || allow_webgl.is_some();
@@ -901,11 +898,7 @@ impl Browser {
         next.privacy.set_site_exception(&host, ex);
         self.apply_config(next);
         if need_recreate {
-            // Recreate the tab view so initialization scripts & WebGL settings reflect the new exception.
-            let left = self.leave_page(id);
-            self.create_view(id, &url, false);
-            self.show_over(left, id, false);
-            self.relayout();
+            self.renew_view(id);
         } else {
             self.reload();
         }

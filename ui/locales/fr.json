@@ -83,7 +83,7 @@
     "privateProtectsList": "Historique de navigation, cookies, fichiers en cache, données de sites et recherches.",
     "privateLimitsTitle": "Ce que d’autres peuvent encore voir",
     "privateLimitsList": "Les sites où vous vous connectez, votre fournisseur d’accès et l’administrateur de votre réseau peuvent voir votre activité. Les fichiers téléchargés restent sur cet appareil.",
-    "privateProtectionsActive": "Également actifs dans cette fenêtre : blocage des publicités et des traqueurs, protection contre l’empreinte numérique, mode HTTPS uniquement, suppression des paramètres de suivi et protection de l’adresse IP dans WebRTC.",
+    "privateProtectionsActive": "Également actifs dans cette fenêtre : blocage des publicités et des traqueurs, protection contre l’empreinte numérique, mode HTTPS uniquement, suppression des paramètres de suivi et adresse IP masquée dans les appels, dont certains peuvent ne pas aboutir.",
     "customize": "Personnaliser",
     "background": "Arrière-plan",
     "bgSolid": "Uni",
@@ -491,7 +491,11 @@
       "blockWebgpu": "Bloquer les graphismes avancés (WebGPU)",
       "blockWebgpuHint": "Utilisés par quelques jeux exigeants et outils graphiques.",
       "webrtcProtection": "Masquer votre adresse sur le réseau local dans les appels (WebRTC)",
-      "webrtcProtectionHint": "Empêche les sites de trouver votre adresse sur le réseau local grâce aux fonctions vocales et vidéo.",
+      "webrtcProtectionHint": "Empêche les sites de trouver votre adresse sur le réseau local. Les appels fonctionnent normalement.",
+      "webrtcRelayOnly": "Masquer votre adresse IP publique dans les appels (WebRTC)",
+      "webrtcRelayOnlyHint": "Fait passer les appels uniquement par le serveur relais du service, pour qu’ils ne révèlent pas votre adresse IP aux autres. Beaucoup de services n’en ont pas : les appels vocaux et vidéo n’y aboutissent pas.",
+      "webrtcBlock": "Bloquer les appels vocaux et vidéo (WebRTC)",
+      "webrtcBlockHint": "Les appels sont encore expérimentaux dans le moteur web fourni par Linux. Si cette option est désactivée, les sites peuvent les utiliser quand le moteur le permet et connaître vos adresses réseau.",
       "blockSensors": "Bloquer les capteurs et appareils connectés",
       "blockSensorsHint": "Batterie, mouvement, manettes de jeu, appareils USB, Bluetooth et série, et détection d’inactivité.",
       "blockBeacons": "Bloquer le suivi des clics",
@@ -532,10 +536,11 @@
       "clearWhat": "Éléments à effacer",
       "profileHints": {
         "standard": "Bloque les publicités, les traqueurs et les cookies tiers. La plupart des sites fonctionnent normalement.",
-        "strict": "Masque aussi les détails de l’appareil, bloque les graphismes 3D et avertit des sites non chiffrés. Certains sites peuvent mal fonctionner.",
+        "strict": "Masque aussi les détails de l’appareil et votre adresse IP dans les appels, bloque les graphismes 3D et avertit des sites non chiffrés. Certains sites et appels peuvent ne pas fonctionner.",
         "custom": "Vos propres choix de protection."
       },
       "fingerprintingNote": "Les sites peuvent combiner de petits détails sur votre appareil pour vous reconnaître, même sans cookies.",
+      "callsGroup": "Appels vocaux et vidéo",
       "eraseGroup": "Supprimer et effacer",
       "eraseNote": "Ces actions sont irréversibles. Une confirmation vous sera demandée.",
       "bookmarksDeleted": "Favoris supprimés",
@@ -888,7 +893,8 @@
       "ownEngines": "mot-clé raccourci youtube github wikipedia personnalisé %s",
       "shortcuts": "clavier touches raccourci clavier hotkeys combinaison personnaliser",
       "customization": "exporter importer sauvegarde copie json partager transférer synchroniser autre ordinateur",
-      "restore": "réinitialiser défaut annuler origine usine thème disposition"
+      "restore": "réinitialiser défaut annuler origine usine thème disposition",
+      "calls": "voix vidéo visio réunion ip vpn fuite caméra bloquer restreindre"
     },
     "tabs": {
       "sleeping": "Onglets en veille",
@@ -1254,7 +1260,7 @@
     "privacyStandard": "Standard",
     "privacyStandardHint": "Bloque les publicités et les traqueurs. Les sites fonctionnent comme d’habitude.",
     "privacyStrict": "Strict",
-    "privacyStrictHint": "Limite aussi l’empreinte numérique et exige HTTPS. Certains sites peuvent nécessiter une exception.",
+    "privacyStrictHint": "Limite aussi l’empreinte numérique, masque votre adresse IP dans les appels et exige HTTPS. Certains sites et appels peuvent ne pas fonctionner.",
     "adblockTierLabel": "Taille de la liste de filtres",
     "downloadAccelTitle": "Téléchargements plus rapides",
     "downloadAccelHint": "Télécharge les gros fichiers avec plusieurs connexions quand le serveur le permet.",

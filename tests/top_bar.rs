@@ -163,7 +163,7 @@ fn the_text_cursor_rests_when_nobody_types() {
 
 #[test]
 fn calls_work_and_sites_do_not_learn_the_local_address() {
-    use gunwale::privacy::{PrivacySettings, build_protection_script};
+    use gunwale::privacy::{PrivacySettings, SiteException, build_protection_script};
     let script = |settings: PrivacySettings| build_protection_script(&settings, Some("a.example"), 1);
     let scenario = |script: &str, relay: &str| {
         format!(
@@ -195,8 +195,18 @@ fn calls_work_and_sites_do_not_learn_the_local_address() {
         )
     };
     run(&scenario(&script(PrivacySettings::standard()), ""));
-    // Who asked for the strictest protection sends calls through a relay.
-    run(&scenario(&script(PrivacySettings::strict()), "relay"));
+    // Who asked for it sends calls through a relay, whatever the other protections are.
+    let relay = |on, settings| PrivacySettings { webrtc_relay_only: on, ..settings };
+    for (settings, way) in [
+        (PrivacySettings::strict(), "relay"),
+        (relay(true, PrivacySettings::standard()), "relay"),
+        (relay(false, PrivacySettings::strict()), ""),
+    ] {
+        run(&scenario(&script(settings), way));
+    }
+    let mut trusted = PrivacySettings::strict();
+    trusted.set_site_exception("a.example", SiteException { allow_fingerprinting: true, ..Default::default() });
+    run(&scenario(&script(trusted), ""));
 }
 
 const TWO: &str = r#"
