@@ -238,21 +238,65 @@ pub fn keep_hooks_out() {
     }
 }
 
-/// The windowing library gets its events through a window of its own that nobody sees, and that a
-/// program that asks every window to close finds too. Without it the last events never arrived: the
-/// browser stayed in memory with no window and kept the profile. Comes after the event loop is made.
+thread_local! {
+    /// The handler of the event loop is at work, and whether a timer of the loop came meanwhile.
+    static AT_WORK: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+    /// The window of the event loop of this thread, and the procedure that it had.
+    static EVENT_WINDOW: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+}
+
+/// The message by which the timer of the event loop says that its moment came.
+fn timer_message() -> u32 {
+    static MESSAGE: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        // SAFETY: a plain call with a name that ends in zero.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(w!("Tao::ProcessNewEvents")) }
+    });
+    *MESSAGE
+}
+
+/// Lives as long as the handler of the event loop works on one event. See [`keep_event_window`].
+pub struct Handling(());
+
+impl Handling {
+    pub fn start() -> Self {
+        AT_WORK.set((true, false));
+        Self(())
+    }
+}
+
+impl Drop for Handling {
+    fn drop(&mut self) {
+        let (_, missed) = AT_WORK.replace((false, false));
+        if missed {
+            let window = HWND(EVENT_WINDOW.get().0 as _);
+            // SAFETY: a plain call. The message is read when the handler has returned.
+            let _ = unsafe { PostMessageW(Some(window), timer_message(), WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+/// The windowing library gets its events through a window of its own that nobody sees. Two messages
+/// must not reach it. Comes after the event loop is made.
+///
+/// * A program that asks every window to close finds this one too. Without it the last events never
+///   arrived: the browser stayed in memory with no window and kept the profile.
+/// * The timer of the loop, while our handler is at work: calls to the engine let messages through,
+///   and the library then enters the handler a second time, which ends the program. It comes again
+///   when the handler is done ([`Handling`]).
 pub fn keep_event_window() {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetClassNameW, GetWindowLongPtrW};
 
-    static NEXT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-
-    unsafe extern "system" fn without_close(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe extern "system" fn guarded(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if msg == WM_CLOSE {
             return LRESULT(0);
         }
+        if msg == timer_message() && AT_WORK.get().0 {
+            AT_WORK.set((true, true));
+            return LRESULT(0);
+        }
         // SAFETY: zero, or the procedure that this window had; both have this size.
-        let next: WNDPROC = unsafe { std::mem::transmute(NEXT.load(std::sync::atomic::Ordering::Acquire)) };
+        let next: WNDPROC = unsafe { std::mem::transmute(EVENT_WINDOW.get().1) };
         unsafe { CallWindowProcW(next, hwnd, msg, wparam, lparam) }
     }
 
@@ -263,14 +307,15 @@ pub fn keep_event_window() {
         if String::from_utf16_lossy(&name[..length.min(name.len())]) != "Tao Thread Event Target" {
             return true.into();
         }
-        NEXT.store(unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) }, std::sync::atomic::Ordering::Release);
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, without_close as *const () as isize) };
+        // SAFETY: a live window of this thread.
+        EVENT_WINDOW.set((hwnd.0 as isize, unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) }));
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, guarded as *const () as isize) };
         false.into()
     }
 
     // SAFETY: a plain call for the windows of this thread; the function lives as long as the program.
     let _ = unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), LPARAM(0)) };
-    if NEXT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+    if EVENT_WINDOW.get().0 == 0 {
         tracing::debug!("the window of the event loop was not found");
     }
 }
@@ -2991,6 +3036,42 @@ mod tests {
         assert_eq!(found.len(), 1, "the event loop has a window that others find");
         unsafe { SendMessageW(found[0], WM_CLOSE, None, None) };
         assert!(unsafe { IsWindow(Some(found[0])) }.as_bool(), "it is still there");
+    }
+
+    /// As calls to the engine do: they let messages through while they wait.
+    fn let_messages_through() {
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() && msg.message == timer_message() {
+            unsafe { DispatchMessageW(&msg) };
+        }
+    }
+
+    #[test]
+    fn a_timer_never_enters_the_handler_a_second_time() {
+        use tao::event::Event;
+        use tao::platform::{run_return::EventLoopExtRunReturn, windows::EventLoopBuilderExtWindows};
+
+        let mut events = tao::event_loop::EventLoopBuilder::<()>::with_user_event().with_any_thread(true).build();
+        keep_event_window();
+        let window = HWND(EVENT_WINDOW.get().0 as _);
+        let (mut posted, mut turns) = (false, 0);
+        events.run_return(|event, _, flow| {
+            let _handling = Handling::start();
+            *flow = tao::event_loop::ControlFlow::Wait;
+            match event {
+                Event::NewEvents(_) => turns += 1,
+                Event::MainEventsCleared if !posted => {
+                    posted = true;
+                    let _ = unsafe { PostMessageW(Some(window), timer_message(), WPARAM(0), LPARAM(0)) };
+                    let_messages_through();
+                    assert!(AT_WORK.get().1, "it came while the handler was at work");
+                }
+                Event::MainEventsCleared if turns > 1 => *flow = tao::event_loop::ControlFlow::Exit,
+                _ => {}
+            }
+        });
+        assert_eq!(turns, 2, "and once more when it was done");
     }
 
     #[test]

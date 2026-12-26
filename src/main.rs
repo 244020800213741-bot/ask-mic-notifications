@@ -325,6 +325,7 @@ fn main() {
     let mut ending: Option<Ending> = None;
 
     event_loop.run(move |event, target, control_flow| {
+        let _handling = platform::Handling::start();
         let mut quit = false;
         let last_event = matches!(event, Event::LoopDestroyed);
         match event {
