@@ -2448,8 +2448,7 @@ fn connect_downloads(
                 }
                 let name = announced.as_deref().unwrap_or(suggested);
                 let target = if (hooks.ask_before_download)() {
-                    ask_where_to_save(&(hooks.folder)(), name)
-                        .map(|path| ((hooks.start_at)(&url, path.clone()), path))
+                    ask_where_to_save(&(hooks.folder)(), name).map(|path| (hooks.start_at)(&url, path))
                 } else {
                     (hooks.start)(&url, name)
                 };

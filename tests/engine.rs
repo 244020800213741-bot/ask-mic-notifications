@@ -138,7 +138,7 @@ thread_local! {
 fn engine_of(chrome: &WebView, profile: &Path) -> Engine {
     let downloads = DownloadHooks {
         start: Rc::new(|_, _| None),
-        start_at: Rc::new(|_, _| 0),
+        start_at: Rc::new(|_, path| (0, path)),
         progress: Rc::new(|_, _, _| true),
         finish: Rc::new(|id, whole, path| ENDED.with_borrow_mut(|all| all.push((id, path.filter(|_| whole))))),
         failed: Rc::new(|_, _| {}),

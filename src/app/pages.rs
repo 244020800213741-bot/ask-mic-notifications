@@ -650,22 +650,21 @@ impl Browser {
 
     /// Save a file, by the web engine or by our own downloader ([`downloads::engine_writes`]).
     fn start_download(&mut self, req: PendingDownload, dest: PathBuf) {
-        let dest = self.downloads.borrow().beside_running(dest);
-        // A name that the browser chose is free: only the dialog offers one that isn't, and asks. A
-        // file that appears later was never part of that question.
-        let replaces = downloads::is_taken(&dest);
         let prefs = &self.config.downloads;
         // The engine reads on while the person looks for a folder.
         let engine = req.offer.is_some_and(|offer| {
             downloads::engine_writes(&req.url, &req.suggested_name, req.total_bytes, prefs.accelerated, req.checked)
                 || downloads::is_ahead(platform::offered_bytes(offer), req.total_bytes)
         });
-        let id = {
+        let (id, dest) = {
             let mut model = self.downloads.borrow_mut();
-            let id = model.start_at(&req.url, dest.clone(), req.total_bytes, prefs.accelerated && !engine);
-            model.allow_pause(id);
-            id
+            let started = model.start_at(&req.url, dest, req.total_bytes, prefs.accelerated && !engine);
+            model.allow_pause(started.0);
+            started
         };
+        // A name that the browser chose is free: only the dialog offers one that isn't, and asks. A
+        // file that appears later was never part of that question.
+        let replaces = downloads::is_taken(&dest);
         self.remember_download_request(id, req.clone());
         if self.storage_policy.allows_download_history_write()
             && let Some(item) = self.downloads.borrow().get(id)
@@ -801,7 +800,7 @@ impl Browser {
                     let mut model = self.downloads.borrow_mut();
                     match saved {
                         Ok((path, bytes)) => {
-                            let id = model.start_at(&url, path.clone(), Some(bytes), false);
+                            let (id, _) = model.start_at(&url, path.clone(), Some(bytes), false);
                             model.progress(id, bytes, Some(bytes));
                             model.finish(id, true, Some(path));
                             id

@@ -365,12 +365,24 @@ thread_local! {
     static RESERVED_NAMES: RefCell<HashSet<PathBuf>> = RefCell::default();
 }
 
-fn is_running(d: &DownloadItem) -> bool {
+pub fn is_running(d: &DownloadItem) -> bool {
     matches!(d.state, DownloadState::InProgress | DownloadState::Paused)
 }
 
 fn release(path: &Path) {
     RESERVED_NAMES.with_borrow_mut(|names| names.remove(&name_key(path)));
+}
+
+/// The path that a person chose, or the next free one when another download writes to it, or when a
+/// whole file waits there for its name. The dialog knows of neither.
+fn beside_others(path: PathBuf) -> PathBuf {
+    RESERVED_NAMES.with_borrow(|names| {
+        if !names.contains(&name_key(&path)) && !is_taken(&part_path_for(&path)) {
+            return path;
+        }
+        let (dir, name) = (path.parent().unwrap_or(Path::new("")), path.file_name().unwrap_or_default());
+        unique_path(dir, &name.to_string_lossy(), is_spoken_for, names)
+    })
 }
 
 impl Downloads {
@@ -382,12 +394,13 @@ impl Downloads {
     pub fn start(&mut self, url: &str, dir: &Path, suggested: &str, taken: impl Fn(&Path) -> bool) -> (u64, PathBuf) {
         let name = if suggested.trim().is_empty() { file_name_from_url(url) } else { sanitize_file_name(suggested) };
         let path = RESERVED_NAMES.with_borrow(|names| unique_path(dir, &name, taken, names));
-        let id = self.start_at(url, path.clone(), None, false);
-        (id, path)
+        self.start_at(url, path, None, false)
     }
 
-    /// Register a new download at an explicit destination path (e.g. chosen via Save As).
-    pub fn start_at(&mut self, url: &str, path: PathBuf, total: Option<u64>, accelerated: bool) -> u64 {
+    /// Register a new download at a path that somebody chose. Returns where it really goes: to the next
+    /// free name while another download has that one.
+    pub fn start_at(&mut self, url: &str, path: PathBuf, total: Option<u64>, accelerated: bool) -> (u64, PathBuf) {
+        let path = beside_others(path);
         RESERVED_NAMES.with_borrow_mut(|names| names.insert(name_key(&path)));
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let file_name = path
@@ -402,7 +415,7 @@ impl Downloads {
                 db_id: None,
                 url: url.to_string(),
                 file_name,
-                path,
+                path: path.clone(),
                 received: 0,
                 total: total.filter(|t| *t > 0),
                 state: DownloadState::InProgress,
@@ -416,26 +429,21 @@ impl Downloads {
                 error: None,
             },
         );
-        // The list forgets the oldest. One that still runs has its file on the disk, which keeps the name.
-        self.items.drain(self.items.len().min(MAX_SESSION_ITEMS)..).filter(is_running).for_each(|d| release(&d.path));
-        id
+        // The list forgets the oldest that are over. One that runs stays: without a place here it was
+        // stopped, and a site can start more than that at once.
+        let mut room = MAX_SESSION_ITEMS.saturating_sub(self.active_count());
+        self.items.retain(|d| {
+            let (runs, fits) = (is_running(d), room > 0);
+            room = room.saturating_sub(usize::from(!runs));
+            runs || fits
+        });
+        (id, path)
     }
 
     /// Reserve a unique path in `dir` without overwriting existing or active downloads.
     pub fn reserve_unique_path(&self, dir: &Path, suggested: &str, url: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
         let name = if suggested.trim().is_empty() { file_name_from_url(url) } else { sanitize_file_name(suggested) };
         RESERVED_NAMES.with_borrow(|names| unique_path(dir, &name, taken, names))
-    }
-
-    /// The path that a person chose, or the next free one while another download writes to it.
-    pub fn beside_running(&self, path: PathBuf) -> PathBuf {
-        RESERVED_NAMES.with_borrow(|names| {
-            if !names.contains(&name_key(&path)) {
-                return path;
-            }
-            let (dir, name) = (path.parent().unwrap_or(Path::new("")), path.file_name().unwrap_or_default());
-            unique_path(dir, &name.to_string_lossy(), is_spoken_for, names)
-        })
     }
 
     /// The window closes, and what still runs in it ends: other windows may have the names.
@@ -936,12 +944,23 @@ mod tests {
             d.finish(id, true, None);
         }
         assert_eq!(d.items().len(), MAX_SESSION_ITEMS);
+        // A page that starts more at once than the list has places for: none of them stops.
+        let running: Vec<u64> =
+            (0..MAX_SESSION_ITEMS + 5).map(|_| d.start("https://x.com/a.jpg", Path::new("/dl"), "a.jpg", |_| false).0).collect();
+        assert!(running.iter().all(|&id| d.progress(id, 1, None)));
+        assert_eq!(d.items().len(), running.len(), "what is over makes room");
+        for id in running {
+            d.cancel(id);
+        }
+        d.start("https://x.com/b.jpg", Path::new("/dl"), "b.jpg", |_| false);
+        assert_eq!((d.items().len(), d.items()[0].file_name.as_str()), (MAX_SESSION_ITEMS, "b.jpg"));
+        d.release_names();
     }
 
     #[test]
     fn pause_resume_cancel_and_detailed_progress() {
         let mut d = Downloads::new();
-        let id = d.start_at("https://x.com/game.iso", PathBuf::from("/dl/game.iso"), Some(10_000), true);
+        let (id, _) = d.start_at("https://x.com/game.iso", PathBuf::from("/dl/game.iso"), Some(10_000), true);
         assert!(d.get(id).unwrap().accelerated);
         assert_eq!(d.active_count(), 1);
 
@@ -972,7 +991,7 @@ mod tests {
     #[test]
     fn open_when_done_and_error_respect_download_state() {
         let mut d = Downloads::new();
-        let id = d.start_at("https://x.com/app.exe", PathBuf::from("/dl/app.exe"), Some(100), false);
+        let (id, _) = d.start_at("https://x.com/app.exe", PathBuf::from("/dl/app.exe"), Some(100), false);
         assert!(!d.get(id).unwrap().open_when_done);
         assert_eq!(d.toggle_open_when_done(id), Some(true));
         assert!(d.get(id).unwrap().open_when_done);
@@ -994,7 +1013,7 @@ mod tests {
         assert!(!d.take_open_when_done(id));
 
         // Failed download clears open_when_done, stores error, and rejects toggles.
-        let fail_id = d.start_at("https://x.com/bad.exe", PathBuf::from("/dl/bad.exe"), Some(50), false);
+        let (fail_id, _) = d.start_at("https://x.com/bad.exe", PathBuf::from("/dl/bad.exe"), Some(50), false);
         assert_eq!(d.toggle_open_when_done(fail_id), Some(true));
         d.finish(fail_id, false, None);
         d.set_error(fail_id, Some("HTTP status 404".into()));
@@ -1004,7 +1023,7 @@ mod tests {
         assert_eq!(d.toggle_open_when_done(fail_id), None);
 
         // Cancelled download clears open_when_done and error, and rejects toggles.
-        let cancel_id = d.start_at("https://x.com/c.exe", PathBuf::from("/dl/c.exe"), Some(50), false);
+        let (cancel_id, _) = d.start_at("https://x.com/c.exe", PathBuf::from("/dl/c.exe"), Some(50), false);
         assert_eq!(d.toggle_open_when_done(cancel_id), Some(true));
         d.set_error(cancel_id, Some("temp".into()));
         d.cancel(cancel_id);
@@ -1026,7 +1045,7 @@ mod tests {
     #[test]
     fn two_windows_never_give_the_same_id() {
         let (mut a, mut b) = (Downloads::new(), Downloads::new());
-        let mut ids: Vec<u64> = (0..4).map(|n| if n % 2 == 0 { &mut a } else { &mut b }.start_at("https://x.com/", "/dl/a".into(), None, false)).collect();
+        let mut ids: Vec<u64> = (0..4).map(|n| if n % 2 == 0 { &mut a } else { &mut b }.start_at("https://x.com/", "/dl/a".into(), None, false).0).collect();
         ids.dedup();
         ids.sort_unstable();
         ids.dedup();
@@ -1043,21 +1062,28 @@ mod tests {
         assert_eq!(path, named("setup.exe"));
         assert_eq!(start(&mut b).1, named("setup (1).exe"), "nothing is on the disk yet");
         assert_eq!(b.reserve_unique_path(dir.path(), "setup.exe", "", is_spoken_for), named("setup (2).exe"));
-        assert_eq!(b.beside_running(named("setup.exe")), named("setup (2).exe"), "chosen in the dialog");
-        assert_eq!(b.beside_running(named("other.exe")), named("other.exe"));
+        let chosen = |d: &mut Downloads, name: &str| {
+            let (id, path) = d.start_at("https://a.test/", named(name), None, false);
+            d.cancel(id);
+            path
+        };
+        assert_eq!(chosen(&mut b, "setup.exe"), named("setup (2).exe"), "chosen in the dialog");
+        assert_eq!(chosen(&mut b, "other.exe"), named("other.exe"));
         a.cancel(first);
         let (again, path) = start(&mut b);
         assert_eq!(path, named("setup.exe"), "it is free again");
         a.finish(first, false, None);
-        assert_eq!(a.beside_running(named("setup.exe")), named("setup (2).exe"), "the end of the old one comes late");
+        assert_eq!(chosen(&mut a, "setup.exe"), named("setup (2).exe"), "the end of the old one comes late");
         b.finish(again, false, None);
-        assert_eq!(a.beside_running(named("setup.exe")), named("setup.exe"));
+        assert_eq!(chosen(&mut a, "setup.exe"), named("setup.exe"));
         b.release_names();
         assert_eq!(start(&mut a).1, named("setup.exe"), "that window closed");
         a.release_names();
         // A whole file that could not get its name is never replaced by the next one.
         std::fs::write(named("setup.exe.gwpart"), "whole").unwrap();
         assert_eq!(start(&mut a).1, named("setup (1).exe"));
+        assert_eq!(chosen(&mut b, "setup.exe"), named("setup (2).exe"), "the dialog doesn't show it");
+        a.release_names();
     }
 
     #[test]
@@ -1077,7 +1103,7 @@ mod tests {
     fn only_our_own_engine_offers_pause() {
         let mut d = Downloads::new();
         let (native, _) = d.start("https://a.test/f.bin", Path::new("/tmp"), "f.bin", |_| false);
-        let own = d.start_at("https://a.test/g.bin", PathBuf::from("/tmp/g.bin"), None, true);
+        let (own, _) = d.start_at("https://a.test/g.bin", PathBuf::from("/tmp/g.bin"), None, true);
         d.allow_pause(own);
         assert!(!d.get(native).unwrap().can_pause);
         assert!(d.get(own).unwrap().can_pause);

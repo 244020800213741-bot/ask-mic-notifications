@@ -948,12 +948,12 @@ impl Browser {
                     Some((id, path))
                 }),
                 start_at: Rc::new(move |url, dest| {
-                    let id = m_start_at.borrow_mut().start_at(url, dest, None, false);
+                    let (id, path) = m_start_at.borrow_mut().start_at(url, dest, None, false);
                     if let Some(window) = w_start_at.get() {
                         let _ =
                             p_start_at.send_event(UserEvent::Download { window, notice: DownloadNotice::Started(id) });
                     }
-                    id
+                    (id, path)
                 }),
                 progress: Rc::new(move |id, received, total| {
                     let wanted = m_progress.borrow_mut().progress(id, received, total);

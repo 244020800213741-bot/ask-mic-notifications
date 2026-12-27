@@ -509,7 +509,7 @@ pub type WaitFn = Rc<dyn Fn(Box<dyn FnOnce()>)>;
 /// `(url, suggested file name)` -> session id and destination, or `None` to cancel.
 pub type DownloadStartFn = Rc<dyn Fn(&str, &str) -> Option<(u64, PathBuf)>>;
 /// `(url, explicit destination path)` -> session id.
-pub type DownloadStartAtFn = Rc<dyn Fn(&str, PathBuf) -> u64>;
+pub type DownloadStartAtFn = Rc<dyn Fn(&str, PathBuf) -> (u64, PathBuf)>;
 /// URL -> session id of the running download.
 pub type DownloadLookupFn = Rc<dyn Fn(&str) -> Option<u64>>;
 
@@ -542,7 +542,7 @@ pub struct TabHooks {
 pub struct DownloadHooks {
     /// `(url, suggested file name)` -> session id and destination, or `None` to cancel.
     pub start: DownloadStartFn,
-    /// `(url, explicit destination path)` -> session id (used after Save As dialog).
+    /// `(url, path chosen in the save dialog)` -> session id and destination.
     pub start_at: DownloadStartAtFn,
     /// `(id, received bytes, total bytes)` -> `false` when the user cancelled and the engine must stop.
     pub progress: Rc<dyn Fn(u64, u64, Option<u64>) -> bool>,
