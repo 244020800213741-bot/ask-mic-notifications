@@ -409,8 +409,17 @@ Function un.onInit
     ${EndIf}
     ; The administrator can be somebody else, so the data is not theirs to erase: this copy of the
     ; uninstaller, which runs as the person, does that afterwards.
+    ; This copy ($EXEPATH) lies in the temporary folder of the person, who could put another program in
+    ; its place while the question of Windows is open. The one that gets the rights is the one that was
+    ; installed, in the folder that an administrator wrote to the registry.
+    ReadRegStr $R1 HKLM "${UNINST_KEY}" "InstallLocation"
     ClearErrors
-    ExecShellWait "runas" "$EXEPATH" "/AllUsers /REMOVE_DATA=0 /RAISED _?=$INSTDIR"
+    ${If} $R1 == $INSTDIR
+    ${AndIf} ${FileExists} "$INSTDIR\uninstall.exe"
+      ExecShellWait "runas" "$INSTDIR\uninstall.exe" "/AllUsers /REMOVE_DATA=0 /RAISED _?=$INSTDIR"
+    ${Else}
+      SetErrors
+    ${EndIf}
     ${If} ${Errors}
       MessageBox MB_OK|MB_ICONEXCLAMATION "$(UninstNeedsAdmin)"
     ${ElseIfNot} ${FileExists} "$INSTDIR\${APP_EXE}"
@@ -705,6 +714,26 @@ Function un.RemoveData
   Call un.UseMode
 FunctionEnd
 
+; With administrator rights this program runs from its folder and not from a copy (un.onInit). Windows
+; doesn't remove a running program, but lets it be moved: it goes at the next start of the computer, from
+; a folder that only an administrator can put something else in the place of.
+Function un.RemoveItself
+  ClearErrors
+  Delete "$INSTDIR\uninstall.exe"
+  ${If} ${Errors}
+    GetTempFileName $0 "$WINDIR\Temp"
+    Delete "$0"
+    Rename "$INSTDIR\uninstall.exe" "$0"
+    Delete /REBOOTOK "$0"
+    ${If} ${FileExists} "$INSTDIR\uninstall.exe"
+      ; Another drive.
+      Delete /REBOOTOK "$INSTDIR\uninstall.exe"
+      RMDir /REBOOTOK "$INSTDIR"
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+FunctionEnd
+
 Section "Uninstall"
   SetRegView 64
   ; The browser runs in its own folder and so does what it opens. Windows keeps such a folder.
@@ -723,7 +752,7 @@ Section "Uninstall"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\THIRD-PARTY-NOTICES.md"
   Delete "$INSTDIR\gunwale.ico"
-  Delete "$INSTDIR\uninstall.exe"
+  Call un.RemoveItself
   StrCpy $2 0
   ${Do}
     RMDir "$INSTDIR"

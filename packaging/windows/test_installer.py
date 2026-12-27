@@ -148,6 +148,12 @@ def try_mode(setup, work, everyone):
     check(NAME in values(USER, RUN), "the entry of another copy stays")
     set_autostart(None)
 
+    if everyone:
+        # As with administrator rights that Windows had to be asked for: no copy in the temporary folder.
+        check(run(f'"{setup}" /S /{mode} /D={folder}') == 0, "installs once more")
+        code = run(f'"{folder}\\uninstall.exe" /S /{mode} /REMOVE_DATA=0 /RAISED _?={folder}')
+        check(code == 0 and not left(), f"the uninstaller removes itself from its folder: exit code {code}, {left()}")
+
 
 def main():
     makensis, program = (Path(p).resolve() for p in sys.argv[1:3])
@@ -167,6 +173,9 @@ def main():
             code = run(f'"{setup}" /S /AllUsers')
             check(code == NEEDS_ADMIN and not any(places(work / "nowhere", True).values()),
                   f"for everyone, in silence and without rights: exit code {code}")
+        script = SCRIPT.read_text(encoding="utf-8")
+        check(re.findall(r'^\s*ExecShellWait "runas" "([^"]+)".*_\?=', script, re.M) == [r"$INSTDIR\uninstall.exe"],
+              "only the installed uninstaller gets administrator rights")
     finally:
         shutil.rmtree(work, ignore_errors=True)
         for base in (ROAMING, LOCAL):
