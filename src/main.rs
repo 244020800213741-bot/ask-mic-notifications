@@ -185,9 +185,11 @@ fn open_request(
 
 fn main() {
     if !branding::FROM_STORE
-        && let Some(plan) = update_install::helper_plan(std::env::args_os().skip(1))
+        && let Some((plan, program)) = update_install::helper_plan(std::env::args_os().skip(1))
     {
-        update_install::run_helper(&plan);
+        if let Some(paths) = Paths::resolve() {
+            update_install::run_helper(&plan, &program, &paths.data_dir);
+        }
         return;
     }
     let dir = std::env::current_dir().unwrap_or_default();
