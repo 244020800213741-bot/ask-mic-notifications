@@ -1071,6 +1071,7 @@
     saveImageAs: "save",
     savePageAs: "save",
     saveSnapshot: "rewind",
+    workspaces: "tabs",
     copy: "copy",
     cut: "cut",
     paste: "paste",
@@ -1411,6 +1412,7 @@
     passwordAutofill: { render: renderPasswordAutofill, fade: true },
     closeQuestion: { render: renderCloseQuestion, fade: true },
     timeMachine: { render: renderTimeMachine, fade: true },
+    workspaces: { render: renderWorkspaces, fade: true },
   };
 
   // ------------------------------------------------------------------
@@ -1505,6 +1507,74 @@
     }));
   }
 
+  // ------------------------------------------------------------------
+  // Workspaces
+  // ------------------------------------------------------------------
+
+  function renderWorkspaces(content) {
+    var items = Array.isArray(content.items) ? content.items : [];
+    function act(what, name) { MB.send({ cmd: "workspace", act: what, name: name }); }
+    function known(name) {
+      return items.some(function (w) { return w.name.toLowerCase() === name.trim().toLowerCase(); });
+    }
+
+    var input = textField(content.name === undefined ? content.current : content.name);
+    input.maxLength = content.limit;
+    input.placeholder = MB.t("workspaces.name");
+    input.setAttribute("aria-label", MB.t("workspaces.name"));
+    input.dataset.keep = "name";
+    var save = button("btn primary", "", MB.single(send));
+    function send() {
+      if (!save.disabled) act("save", input.value);
+    }
+    // The name of one that exists takes the tabs of this window in place of its own.
+    function label() {
+      save.textContent = MB.t(known(input.value) ? "workspaces.update" : "workspaces.save");
+      save.disabled = !content.canSave || !input.value.trim();
+    }
+    input.addEventListener("input", label);
+    onEnter(input, function (e) { if (!e.repeat) send(); });
+    label();
+    var form = el("div", "workspace-form");
+    form.append(input, save);
+
+    var error = el("p", "field-error", content.failed ? MB.t("workspaces.failed") : "");
+    error.setAttribute("role", "alert");
+    var body = el("div", "body");
+    body.append(form, error, el("p", "note", MB.t("workspaces.about")));
+    panel.append(head(icon("tabs"), MB.t("workspaces.title")), body);
+
+    if (items.length) {
+      var list = el("div", "workspaces");
+      items.forEach(function (w) { list.appendChild(workspaceRow(w, w.name === content.current, act)); });
+      panel.appendChild(list);
+    }
+    refs = {
+      input: input,
+      selectAll: true,
+      snapshot: function () { return { name: input.value }; },
+    };
+  }
+
+  function workspaceRow(w, here, act) {
+    var row = el("div", "workspace");
+    var open = button("row", null, MB.single(function () { act("open", w.name); }));
+    open.append(
+      el("span", "row-title", w.name),
+      el("span", here ? "row-detail is-active" : "row-detail", here ? MB.t("workspaces.here") : MB.plural("workspaces.tabs", w.tabs))
+    );
+    open.title = w.name;
+    // It can't be undone: a second click on another button.
+    var remove = iconButton("trash", "workspaces.remove", MB.single(function () {
+      var sure = button("btn ghost", MB.t("workspaces.sure"), MB.single(function () { act("remove", w.name); }));
+      sure.addEventListener("blur", function () { sure.replaceWith(remove); });
+      remove.replaceWith(sure);
+      sure.focus();
+    }));
+    row.append(open, remove);
+    return row;
+  }
+
   // Drop the panel's DOM, timer, state and inline styles.
   function reset() {
     clearTimeout(timer);
@@ -1561,7 +1631,7 @@
   document.addEventListener("visibilitychange", refocus);
 
   // Popovers close when they lose focus (a click anywhere else).
-  var CLOSE_ON_BLUR = ["bookmark", "shield", "downloads", "tabSearch", "contextMenu", "passwordAutofill", "timeMachine"];
+  var CLOSE_ON_BLUR = ["bookmark", "shield", "downloads", "tabSearch", "contextMenu", "passwordAutofill", "timeMachine", "workspaces"];
 
   window.addEventListener("blur", function () {
     if (!current || CLOSE_ON_BLUR.indexOf(current.panel) < 0) return;

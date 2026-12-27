@@ -26,6 +26,7 @@ mod timemachine;
 mod titles;
 mod updates;
 mod windows;
+mod workspaces;
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::RandomState;
@@ -625,6 +626,8 @@ pub struct Browser {
     split_bar_drag: bool,
     /// Scheduled clipboard auto-clear for copied vault secrets (None when idle).
     pending_clipboard_clear: Option<(Instant, String)>,
+    /// The workspace that this window was opened from or saved as.
+    workspace: Option<String>,
     fullscreen: bool,
     maximized: bool,
     chrome_ready: bool,
@@ -1116,6 +1119,7 @@ impl Browser {
             split_bar_hover: false,
             split_bar_drag: false,
             pending_clipboard_clear: None,
+            workspace: None,
             fullscreen: false,
             maximized,
             chrome_ready: false,
@@ -1379,6 +1383,7 @@ impl Browser {
                 // An update asked for these tabs once: write the file again without that request.
                 self.session_dirty |= session.restart;
                 self.open_windows(std::mem::take(&mut session.windows));
+                self.workspace = session.workspace.take();
                 let active = reopen_tabs(&mut self.tabs, &session, now);
                 translate_titles(&mut self.tabs, &self.config.language);
                 return active;
@@ -2619,6 +2624,7 @@ impl Browser {
             Shortcut::OpenStats => self.open_internal(InternalPage::Stats),
             Shortcut::OpenPasswords => self.open_internal(InternalPage::Passwords),
             Shortcut::OpenTimeMachine => self.open_internal(InternalPage::TimeMachine),
+            Shortcut::OpenWorkspaces => self.show_workspaces(false),
             Shortcut::SaveSnapshot => self.save_active_tab(true),
             Shortcut::SearchSettings => self.search_settings(),
             Shortcut::Home => self.go_home(),
@@ -4133,6 +4139,7 @@ impl Browser {
                     self.hide_overlay();
                 }
             }
+            IpcMessage::Workspace { act, name } => self.on_workspace(act, &name),
             IpcMessage::SetSitePaused { paused } => self.set_site_paused(paused),
             IpcMessage::SetSiteException { pause_adblock, allow_fingerprinting, allow_webgl, allow_http } => {
                 self.set_site_exception(pause_adblock, allow_fingerprinting, allow_webgl, allow_http);
@@ -4488,6 +4495,15 @@ impl Browser {
     // Native Gunwale Context Menus (reuses the single overlay WebView)
     // ------------------------------------------------------------------
 
+    fn workspaces_row(&self) -> serde_json::Value {
+        let lang = self.config.language.as_str();
+        serde_json::json!({
+            "label": i18n::t(lang, "contextMenu.workspaces"),
+            "action": "workspaces",
+            "shortcut": keys::label(Shortcut::OpenWorkspaces, lang),
+        })
+    }
+
     fn show_tab_menu(&mut self, id: TabId, x: f64, y: f64) {
         let Some(tab) = self.tabs.get(id) else { return };
         let lang = self.config.language.as_str();
@@ -4625,6 +4641,10 @@ impl Browser {
             "shortcut": keys::label(Shortcut::ReopenClosedTab, lang),
             "disabled": !can_reopen,
         }));
+        if !self.is_private() {
+            items.push(serde_json::json!({ "type": "separator" }));
+            items.push(self.workspaces_row());
+        }
 
         self.show_context_menu(x, y, serde_json::Value::Array(items));
     }
@@ -4838,7 +4858,7 @@ impl Browser {
     fn show_new_tab_menu(&mut self, x: f64, y: f64) {
         let lang = self.config.language.as_str();
         let can_reopen = self.tabs.closed_count() > 0;
-        let items = serde_json::json!([
+        let mut items = serde_json::json!([
             {
                 "label": i18n::t(lang, "contextMenu.customizeNewTab"),
                 "action": "customizeNewTab",
@@ -4865,6 +4885,9 @@ impl Browser {
                 "shortcut": keys::label(Shortcut::OpenSettings, lang),
             },
         ]);
+        if let Some(rows) = items.as_array_mut().filter(|_| !self.is_private()) {
+            rows.insert(3, self.workspaces_row());
+        }
         self.show_context_menu(x, y, items);
     }
 
@@ -4946,6 +4969,7 @@ impl Browser {
         match action {
             "saveSnapshot" => self.save_active_tab(true),
             "showSnapshots" => self.show_in_machine(None, false),
+            "workspaces" => self.show_workspaces(false),
             "newTabRight" => {
                 let placement = tab_id.map_or(Placement::AfterActive, Placement::After);
                 self.open_new_tab(placement);

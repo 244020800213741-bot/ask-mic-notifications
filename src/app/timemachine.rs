@@ -235,12 +235,12 @@ fn to_json(value: impl Serialize) -> Option<Value> {
 
 /// What the tabs of a window were, for a session of the Time Machine: without the keys that an address
 /// can hold, and without what was being typed.
-fn commit_of(mut session: Session) -> Session {
+pub(super) fn commit_of(mut session: Session) -> Session {
     for tab in &mut session.tabs {
         tab.url = if is_web(&tab.url) { address::clean_link(&tab.url) } else { tab.url.clone() };
         (tab.omnibox_draft, tab.search_draft, tab.scroll) = (None, None, None);
     }
-    (session.restart, session.maximized) = (false, false);
+    (session.restart, session.maximized, session.workspace) = (false, false, None);
     session
 }
 
@@ -990,7 +990,7 @@ impl Browser {
         }
     }
 
-    fn restore_commit(&mut self, mut windows: Vec<Session>, to: RestoreTo) {
+    pub(super) fn restore_commit(&mut self, mut windows: Vec<Session>, to: RestoreTo) {
         match to {
             RestoreTo::NewWindow => self.open_windows(windows),
             RestoreTo::Here => {
@@ -1008,6 +1008,7 @@ impl Browser {
                 let old: Vec<TabId> = self.tabs.tabs().iter().map(|t| t.id).collect();
                 let first = windows.remove(0);
                 let Some(front) = reopen_tabs(&mut self.tabs, &first, Instant::now()) else { return };
+                self.workspace = first.workspace;
                 self.activate_tab(front);
                 for tab in old {
                     self.close_tab(tab);

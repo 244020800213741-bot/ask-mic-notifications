@@ -1456,12 +1456,12 @@ pub fn sanitize_quick_links(links: Vec<QuickLink>) -> Vec<QuickLink> {
 
 /// A value of `session.json` that can't be read counts as not there. Another version wrote it, or
 /// the file is damaged: the tabs must not go with it.
-fn known<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(from: D) -> Result<T, D::Error> {
+pub(crate) fn known<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(from: D) -> Result<T, D::Error> {
     Ok(T::deserialize(Value::deserialize(from)?).unwrap_or_default())
 }
 
 /// The same for each value of a list, which keeps its length: others name their place in it.
-fn each_known<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(from: D) -> Result<Vec<T>, D::Error> {
+pub(crate) fn each_known<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(from: D) -> Result<Vec<T>, D::Error> {
     let list: Vec<Value> = known(from)?;
     Ok(list.iter().map(|value| T::deserialize(value).unwrap_or_default()).collect())
 }
@@ -1533,6 +1533,9 @@ pub struct Session {
     /// The window filled the screen when the browser closed for that update.
     #[serde(deserialize_with = "known", skip_serializing_if = "std::ops::Not::not")]
     pub maximized: bool,
+    /// The name under which the person keeps these tabs ([`crate::workspaces`]).
+    #[serde(deserialize_with = "known", skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     /// The other windows that were open.
     #[serde(deserialize_with = "each_known", skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<Session>,
@@ -1629,6 +1632,10 @@ impl Paths {
 
     pub fn userscripts_file(&self) -> PathBuf {
         self.config_dir.join(crate::userscripts::USERSCRIPTS_FILE)
+    }
+
+    pub fn workspaces_file(&self) -> PathBuf {
+        self.config_dir.join("workspaces.json")
     }
 
     pub fn notes_file(&self) -> PathBuf {
@@ -2512,6 +2519,7 @@ mod tests {
             groups: vec![SessionGroup { name: "Work".into(), color: TabGroupColor::Teal, collapsed: true, ..Default::default() }],
             restart: true,
             maximized: true,
+            workspace: Some("Work".into()),
             windows: vec![Session { active_index: 2, ..Default::default() }],
             wanted: false,
         };

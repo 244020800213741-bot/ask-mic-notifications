@@ -1504,7 +1504,8 @@
     "toolbarButtons": "Boutons de la barre d’outils",
     "customizeToolbar": "Personnaliser la barre d’outils…",
     "saveSnapshot": "Enregistrer dans la machine à remonter le temps",
-    "showSnapshots": "Voir dans la machine à remonter le temps"
+    "showSnapshots": "Voir dans la machine à remonter le temps",
+    "workspaces": "Espaces de travail…"
   },
   "loginPopup": {
     "saveTitle": "Enregistrer le mot de passe pour {host} ?",
@@ -1865,5 +1866,18 @@
     "open": "Ouvrir la machine",
     "view": "Voir",
     "first": "première"
+  },
+  "workspaces": {
+    "title": "Espaces de travail",
+    "name": "Nom de l’espace de travail",
+    "save": "Enregistrer",
+    "update": "Mettre à jour",
+    "about": "Enregistre sous un nom les onglets et les groupes de cette fenêtre. Ils reviennent en veille et se chargent quand vous cliquez dessus.",
+    "here": "Cette fenêtre",
+    "remove": "Supprimer l’espace de travail",
+    "sure": "Supprimer",
+    "failed": "Impossible d’enregistrer l’espace de travail.",
+    "tabsOne": "{count} onglet",
+    "tabsOther": "{count} onglets"
   }
 }

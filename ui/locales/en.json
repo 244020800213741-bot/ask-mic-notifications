@@ -1504,7 +1504,8 @@
     "toolbarButtons": "Toolbar buttons",
     "customizeToolbar": "Customize toolbar…",
     "saveSnapshot": "Save snapshot to the Time Machine",
-    "showSnapshots": "View in the Time Machine"
+    "showSnapshots": "View in the Time Machine",
+    "workspaces": "Workspaces…"
   },
   "loginPopup": {
     "saveTitle": "Save password for {host}?",
@@ -1865,5 +1866,18 @@
     "open": "Open the Time Machine",
     "view": "View",
     "first": "first"
+  },
+  "workspaces": {
+    "title": "Workspaces",
+    "name": "Name of the workspace",
+    "save": "Save",
+    "update": "Update",
+    "about": "Saves the tabs and groups of this window under a name. They come back asleep and load when you click them.",
+    "here": "This window",
+    "remove": "Delete workspace",
+    "sure": "Delete",
+    "failed": "The workspace could not be saved.",
+    "tabsOne": "{count} tab",
+    "tabsOther": "{count} tabs"
   }
 }

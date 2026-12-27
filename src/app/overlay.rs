@@ -56,6 +56,7 @@ pub(super) enum PanelKind {
     PasswordAutofill,
     CloseQuestion,
     TimeMachine,
+    Workspaces,
 }
 
 impl PanelKind {
@@ -179,7 +180,7 @@ impl Browser {
         }
     }
 
-    fn show_panel(&mut self, kind: PanelKind, anchor: LogicalRect, mut content: serde_json::Value) {
+    pub(super) fn show_panel(&mut self, kind: PanelKind, anchor: LogicalRect, mut content: serde_json::Value) {
         match self.views.ensure_overlay(true) {
             Ok(true) => self.overlay.ready = false,
             Ok(false) => {}
@@ -283,7 +284,7 @@ impl Browser {
         );
     }
 
-    fn top_right_anchor(&self, target_width: f64) -> LogicalRect {
+    pub(super) fn top_right_anchor(&self, target_width: f64) -> LogicalRect {
         let (w, _) = self.views.window_size();
         let width = target_width.min((w - 2.0 * MARGIN).max(220.0));
         let layout = self.layout();
@@ -712,7 +713,8 @@ impl Browser {
             | PanelKind::PasswordPrompt
             | PanelKind::PasswordAutofill
             | PanelKind::CloseQuestion
-            | PanelKind::TimeMachine => return None,
+            | PanelKind::TimeMachine
+            | PanelKind::Workspaces => return None,
         })
     }
 

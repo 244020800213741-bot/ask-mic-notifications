@@ -26,7 +26,7 @@ A lightweight, open-source (MIT) desktop web browser written in Rust named **Gun
 ```
 src/
   main.rs          entry point: logging, config, orphan cleanup, multi-window tao event loop -> Browser
-  keys.rs          keyboard shortcuts: 46 commands, their usual keys on each system, the person's changes, what is refused
+  keys.rs          keyboard shortcuts: 47 commands, their usual keys on each system, the person's changes, what is refused
   launch.rs        command line (addresses, `--private`, `--help`, `--version`) and single instance per profile: lock file + hand-over to the running copy
   lib.rs           module list (everything is testable as a library)
   autofill.rs      autofill preferences, strict origin matching (no HTTPS->HTTP downgrade), smart login/signup form detector
@@ -40,6 +40,7 @@ src/
     pages.rs       internal pages (settings, welcome, passwords, stats, error, history, bookmarks, downloads, about), vault, migration, uninstaller
     timemachine.rs when a page is read for the Time Machine, its page, panel, sessions, and what it answers
     windows.rs     the normal windows of one profile: what they share, and what they tell each other
+    workspaces.rs  the panel of the workspaces
     updates.rs     the update a person sees: check, card state, automatic updates (when a restart may happen), "Update and restart", restart once every window is closed
     render.rs      state snapshots sent to the top bar (tabs, groups, split, sidebar, NTP/Private NTP, energy/update pills, password key indicator, window controls)
   config.rs        config.json + session.json (serde, 18 themes + custom, settings version 2, one unreadable value costs only itself, ColorMode, WebFonts, ToolbarButtons.stats, clean NTP default hide_customize_trigger=true, energy/preload/autofill/startup/downloads accel prefs)
@@ -63,7 +64,7 @@ src/
   public_suffix.rs registrable-domain lookup over a compact table built from filters/public_suffixes.txt
   protocol.rs      internal scheme: embedded minified assets, CSP, immutable vector SVG & Quick Link assets, favicon/wallpaper routes, error/stats/welcome/https-warning
   ipc.rs           typed messages (camelCase) + capability-based authorisation (incl. ErrorPageAction, Stats, TabGroupContextMenu, NewTabContextMenu, ToolbarContextMenu, ContextMenuAction, ToggleOpenWhenDone, RetryDownload, OpenDownloadsFolder, PauseAllDownloads, LoginEvent, PasswordPrompt, UninstallApp)
-  i18n.rs          partitioned, compressed locale loading (`en`, `pt-BR`, `fr`, `ru`; only the language in use stays in memory), live locale metadata, 100% key-parity tests of every file (1,724 keys), {app} placeholder
+  i18n.rs          partitioned, compressed locale loading (`en`, `pt-BR`, `fr`, `ru`; only the language in use stays in memory), live locale metadata, 100% key-parity tests of every file (1,743 keys), {app} placeholder
   adblock.rs       ContentFilter trait + `adblock` engine (public list tiers compact/balanced/full, `balanced` is written `standard` in the settings: Peter Lowe, EasyList, EasyPrivacy, uBlock Filters, EasyList Cookie, Fanboy Annoyances; same-site guard, MBAB/MBAC snapshots, cosmetic CSS, ad-redirect clean target extractor)
   filter_lists.rs  the public lists: address, tag and copy of each one by itself, what counts as a list, when to ask again
   video_ads.rs     the script that takes the ads out of what YouTube tells its player
@@ -81,7 +82,9 @@ src/
   favicons.rs      async fetch, monogram fallback, LRU + disk TTL (14 days)
   downloads.rs     download model, speed/ETA/segments state, "name (1).ext" naming, Content-Disposition parsing
   wallpaper.rs     the picture of the New Tab page: turned upright, made small, blurred once
+  workspaces.rs    named sets of tabs in `workspaces.json`: read when the panel opens, never kept in memory
   zoom.rs          per-domain zoom levels
+  outside.rs       what the browser itself may ask from the network: the resolved address, and each redirect
   page_scripts.rs  on-demand scripts (find, scroll, block probe) + reply parsers
   platform/        ALL OS-specific code (Windows WebView2 native errors/downloads/context menus/F6, Linux WebKitGTK, macOS WKWebView, `instance.rs` Unix socket / named pipe, `keyring.rs` Linux Secret Service, `update.rs` what an update needs from the system, `elevation.rs` starts again without administrator rights on Windows, `package.rs` profile folder and start with Windows of the Store package, `linux_extension.c` WebKit extension: request headers, selected text, folder inputs, `linux_chooser.rs` file dialogs, `linux_engine_end.rs` waits for the engine at exit, `linux_egl.c`/`linux_egl.rs` loads Mesa only when a page draws with it, `linux_copy.rs` / `platform::copy_secret` copied passwords, `windows_edge.rs` line and shadow of the open sidebar, `windows_downloads.rs` the downloads that WebView2 writes itself, `macos_menu.rs` menu bar, `macos_loads.rs` load failures and ends of downloads of WKWebView)
 build.rs, build/   compile-time minifier (minify.rs), UI compression, public-suffix table (suffix_hash.rs), Windows icon

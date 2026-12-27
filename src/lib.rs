@@ -52,4 +52,5 @@ pub mod vault;
 pub mod video_ads;
 pub mod wallpaper;
 pub mod webview;
+pub mod workspaces;
 pub mod zoom;

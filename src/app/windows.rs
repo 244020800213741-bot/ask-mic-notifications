@@ -86,7 +86,8 @@ pub enum News {
 impl Browser {
     /// What this window shows, in the list of all of them.
     pub(super) fn update_shown(&self) {
-        let session = session_of(&self.tabs, self.restarting, self.maximized);
+        let mut session = session_of(&self.tabs, self.restarting, self.maximized);
+        session.workspace.clone_from(&self.workspace);
         self.windows.borrow_mut().show(self.number, session);
     }
 

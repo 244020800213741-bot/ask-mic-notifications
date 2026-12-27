@@ -1504,7 +1504,8 @@
     "toolbarButtons": "Botões da barra",
     "customizeToolbar": "Personalizar barra…",
     "saveSnapshot": "Salvar snapshot na Máquina do Tempo",
-    "showSnapshots": "Ver na Máquina do Tempo"
+    "showSnapshots": "Ver na Máquina do Tempo",
+    "workspaces": "Espaços de trabalho…"
   },
   "loginPopup": {
     "saveTitle": "Salvar senha para {host}?",
@@ -1865,5 +1866,18 @@
     "open": "Abrir a Máquina do Tempo",
     "view": "Ver",
     "first": "primeiro"
+  },
+  "workspaces": {
+    "title": "Espaços de trabalho",
+    "name": "Nome do espaço de trabalho",
+    "save": "Salvar",
+    "update": "Atualizar",
+    "about": "Salva as abas e os grupos desta janela com um nome. Elas voltam adormecidas e carregam quando você clica.",
+    "here": "Esta janela",
+    "remove": "Excluir espaço de trabalho",
+    "sure": "Excluir",
+    "failed": "Não foi possível salvar o espaço de trabalho.",
+    "tabsOne": "{count} aba",
+    "tabsOther": "{count} abas"
   }
 }

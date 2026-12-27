@@ -1413,6 +1413,8 @@ impl Browser {
         self.stored_downloads.clear();
         self.userscripts.rules.clear();
         let _ = std::fs::remove_file(self.paths.userscripts_file());
+        let _ = std::fs::remove_file(self.paths.workspaces_file());
+        self.workspace = None;
         self.paths.wallpaper().remove();
         self.notes_text.clear();
         // After the last words that may still wait to be saved.
@@ -1427,7 +1429,7 @@ impl Browser {
         self.tell_windows(News::ForgetVisits);
         self.tell_windows(News::Downloads { cleared: true });
         self.tell_windows(News::Scripts(Vec::new()));
-        for file in [self.paths.session_file(), self.paths.config_file()] {
+        for file in [self.paths.session_file(), self.paths.config_file(), self.paths.workspaces_file()] {
             let _ = std::fs::remove_file(crate::config::set_aside(&file));
         }
         self.stats.take_delta();

@@ -227,6 +227,7 @@ impl Browser {
             Some(super::overlay::PanelKind::Downloads) => Some("downloads"),
             Some(super::overlay::PanelKind::Shield) => Some("shield"),
             Some(super::overlay::PanelKind::TimeMachine) => Some("timeMachine"),
+            Some(super::overlay::PanelKind::Workspaces) => Some("workspaces"),
             Some(super::overlay::PanelKind::TabSearch) => Some("tabSearch"),
             Some(super::overlay::PanelKind::Bookmark) => Some("bookmark"),
             Some(super::overlay::PanelKind::HoverCard) => Some("hoverCard"),

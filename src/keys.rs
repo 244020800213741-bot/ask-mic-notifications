@@ -275,6 +275,7 @@ const COMMANDS: &[(Shortcut, &str, Option<&str>)] = &[
     (Shortcut::OpenStats, "", None),
     (Shortcut::OpenPasswords, "", None),
     (Shortcut::OpenTimeMachine, "", None),
+    (Shortcut::OpenWorkspaces, "", None),
     (Shortcut::SaveSnapshot, "", None),
     (Shortcut::OpenSettings, "Mod+Comma", None),
     (Shortcut::SearchSettings, "", None),
