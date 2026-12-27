@@ -146,6 +146,11 @@ fn closed_port() -> String {
     format!("http://{}/", listener.local_addr().expect("its address"))
 }
 
+/// What the Time Machine has to keep of a page, and what it must not.
+const SAVED_PAGE: &str = "<!doctype html><title>app</title><link rel=stylesheet href=/s.css><h1>A lighthouse</h1>
+<img src=/p.svg style='width:60px;height:60px' alt='The boat'><a href=/tides>Tides</a>
+<input id=typed><script>document.getElementById('typed').value = 'SECRET'</script>";
+
 /// The address of a page on a server of this computer. A page without one can't change it.
 fn app_page() -> String {
     use std::io::{Read, Write};
@@ -153,11 +158,17 @@ fn app_page() -> String {
     let address = format!("http://{}/one", listener.local_addr().expect("its address"));
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let _ = stream.read(&mut [0; 4096]);
-            let page = "<title>app</title>";
+            let mut asked = [0; 4096];
+            let read = stream.read(&mut asked).unwrap_or_default();
+            let asked = String::from_utf8_lossy(&asked[..read]);
+            let (kind, page) = match asked.split(' ').nth(1) {
+                Some("/s.css") => ("text/css", "h1 { color: rgb(1, 2, 3) }"),
+                Some("/p.svg") => ("image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'><circle r='9'/></svg>"),
+                _ => ("text/html", SAVED_PAGE),
+            };
             let _ = write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
                 page.len()
             );
         }
@@ -236,6 +247,7 @@ fn main() {
                     let there = page.url().is_ok_and(|url| url.ends_with("/two"));
                     if answer.is_some() && there && page.can_go_back().unwrap_or(false) {
                         check("an address that a page gives itself is told, and that it can go back", "", "");
+                        snapshot(page, &mut check);
                         app = None;
                         *flow = ControlFlow::ExitWithCode(check("every step ran", "", "").min(1));
                     }
@@ -581,6 +593,51 @@ fn tab_card(view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
     let small = picture.flatten().and_then(|file| gunwale::pictures::for_card(&file)).unwrap_or_default();
     let size = if (500..40_000).contains(&small.len()) { "small".to_string() } else { format!("{} bytes", small.len()) };
     check("and the page has a small picture", &size, "small");
+}
+
+/// The Time Machine reads a page and the files that the engine has of it, and leaves out what was
+/// typed. Each engine gives them in a form of its own.
+fn snapshot(view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
+    use gunwale::timemachine::files::PageFiles;
+    use gunwale::timemachine::{CAPTURE, page::Capture};
+    // The page may still be loading its files.
+    let (tell, told) = std::sync::mpsc::channel();
+    view.evaluate_script_with_callback("document.readyState", move |_| tell.send(()).unwrap_or_default()).expect("the page runs scripts");
+    wait_for(Duration::from_secs(5), || told.try_recv().is_ok());
+    let soon = Instant::now() + Duration::from_millis(700);
+    wait_for(Duration::from_secs(1), || Instant::now() > soon);
+
+    let (tell, told) = std::sync::mpsc::channel();
+    platform::read_page(view, CAPTURE, Box::new(move |answer| drop(tell.send(answer))));
+    let mut answer: Option<Option<String>> = None;
+    wait_for(Duration::from_secs(10), || {
+        answer = answer.take().or(told.try_recv().ok());
+        answer.is_some()
+    });
+    let answer = answer.flatten().unwrap_or_default();
+    check("a page is read for the Time Machine", if answer.contains("SECRET") { "with what was typed" } else { "" }, "");
+    let Some(capture) = Capture::parse(&answer) else {
+        check("and understood", &answer.chars().take(200).collect::<String>(), "a page");
+        return;
+    };
+    let wanted = capture.wanted();
+    let (tell, told) = std::sync::mpsc::channel();
+    let _enough = platform::page_files(view, wanted.clone(), 0, Box::new(move |files| drop(tell.send(files))));
+    let mut files: Option<PageFiles> = None;
+    wait_for(Duration::from_secs(10), || {
+        files = files.take().or(told.try_recv().ok());
+        files.is_some()
+    });
+    let page = capture.build(&files.unwrap_or_else(PageFiles::none).read(&wanted));
+    let has = |what: &str| page.html.contains(what);
+    let kept = [
+        has("A lighthouse"),
+        page.files.iter().any(|f| f.mime == "text/css" && String::from_utf8_lossy(&f.bytes).contains("rgb(1")),
+        page.files.iter().any(|f| f.mime == "image/svg+xml"),
+        page.links.iter().any(|l| l.url.ends_with("/tides")),
+        !has("<script"),
+    ];
+    check("with its text, style, picture and links, and without scripts", &format!("{kept:?}"), "[true, true, true, true, true]");
 }
 
 /// The sidebar opens over a page: the part under it is neither seen nor gets the pointer, and the page
