@@ -280,6 +280,10 @@
     ],
     light: ["clean-light", "catppuccin-latte", "rose-pine-dawn", "solarized-light", "high-contrast-light"],
   };
+  // The browser in small, in the colours that pages.css has for `data-theme-preview`.
+  var THEME_PREVIEW = '<span class="tp-tabs"><span class="tp-tab"><i class="tp-accent"></i><i></i></span><i></i><i></i></span>' +
+    '<span class="tp-body"><span class="tp-side"><i></i><i></i><i></i></span>' +
+    '<span class="tp-page"><span class="tp-omni"></span><i></i><i class="tp-accent"></i></span></span>';
   var ACCENTS = {
     blue: "#5e8bff",
     violet: "#8b7bff",
@@ -519,6 +523,7 @@
     sendDraft: sendDraft,
     applyAppearance: applyAppearance,
     THEMES: THEMES,
+    THEME_PREVIEW: THEME_PREVIEW,
     ACCENTS: ACCENTS,
     syncRange: syncRange,
     initRanges: initRanges,

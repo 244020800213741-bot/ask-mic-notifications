@@ -26,12 +26,7 @@
   var previewWarning = "";
   var loadingPreview = false;
   var importing = false;
-
-  // The rest is in Settings.
-  var THEMES = [
-    "default-dark", "oled-black", "graphite", "midnight", "nord-dark",
-    "catppuccin-mocha", "tokyo-night", "rose-pine", "clean-light", "catppuccin-latte",
-  ];
+  var systemDark = true;
 
   var PRIVACY_KEYS = [
     "adBlocker",
@@ -272,101 +267,56 @@
   // Step 2: Themes, Accents & Layout
   // ------------------------------------------------------------------
 
-  function createMiniThemePreview(id) {
-    var preview = document.createElement("span");
-    preview.className = "theme-preview";
-    preview.setAttribute("data-theme-preview", id);
-    preview.setAttribute("aria-hidden", "true");
-
-    var tabs = document.createElement("span");
-    tabs.className = "tp-tabs";
-
-    var dots = document.createElement("span");
-    dots.className = "tp-dots";
-    dots.appendChild(document.createElement("i"));
-    dots.appendChild(document.createElement("i"));
-    dots.appendChild(document.createElement("i"));
-
-    var tab = document.createElement("span");
-    tab.className = "tp-tab";
-    var tabIcon = document.createElement("span");
-    tabIcon.className = "tp-tab-icon";
-    var tabBar = document.createElement("span");
-    tabBar.className = "tp-tab-bar";
-    var tabX = document.createElement("span");
-    tabX.className = "tp-tab-x";
-    tab.appendChild(tabIcon);
-    tab.appendChild(tabBar);
-    tab.appendChild(tabX);
-
-    var plus = document.createElement("span");
-    plus.className = "tp-plus";
-
-    tabs.appendChild(dots);
-    tabs.appendChild(tab);
-    tabs.appendChild(plus);
-
-    var nav = document.createElement("span");
-    nav.className = "tp-nav";
-
-    var arrows = document.createElement("span");
-    arrows.className = "tp-arrows";
-    arrows.appendChild(document.createElement("i"));
-    arrows.appendChild(document.createElement("i"));
-
-    var omni = document.createElement("span");
-    omni.className = "tp-omni";
-
-    var tools = document.createElement("span");
-    tools.className = "tp-tools";
-    tools.appendChild(document.createElement("i"));
-    tools.appendChild(document.createElement("i"));
-
-    nav.appendChild(arrows);
-    nav.appendChild(omni);
-    nav.appendChild(tools);
-
-    preview.appendChild(tabs);
-    preview.appendChild(nav);
-    return preview;
+  // The theme on the screen, as `Appearance::resolved_theme` in Rust says it.
+  function shownFamily() {
+    var mode = config.appearance.colorMode;
+    return mode === "light" || (mode === "system" && !systemDark) ? "light" : "dark";
   }
 
   function applyLook() {
     var a = config.appearance;
-    MB.applyAppearance(Object.assign({}, a, { resolvedTheme: a.colorMode === "light" ? a.lightTheme : a.theme }));
+    MB.applyAppearance(Object.assign({}, a, { resolvedTheme: shownFamily() === "light" ? a.lightTheme : a.theme }));
   }
 
-  function buildThemeGrid() {
-    var grid = $("w-theme-grid");
-    grid.textContent = "";
-    THEMES.forEach(function (id) {
-      var btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "theme-card";
-      btn.dataset.themeId = id;
-      btn.setAttribute("role", "radio");
-      btn.setAttribute("aria-checked", "false");
+  function changeLook(change) {
+    if (!config) return;
+    Object.assign(config.appearance, change);
+    applyLook();
+    renderAppearance();
+    saveConfig();
+  }
 
-      var preview = createMiniThemePreview(id);
+  // Each family has its own theme, so going back and forth keeps both choices.
+  var FAMILIES = { dark: "theme", light: "lightTheme" };
 
-      var name = document.createElement("span");
-      name.className = "theme-name";
-      name.textContent = MB.t("settings.appearance.themes." + id);
-
-      btn.appendChild(preview);
-      btn.appendChild(name);
-      btn.addEventListener("click", function () {
-        if (!config) return;
-        var light = MB.THEMES.light.indexOf(id) !== -1;
-        config.appearance[light ? "lightTheme" : "theme"] = id;
-        config.appearance.colorMode = light ? "light" : "dark";
-        applyLook();
-        renderAppearance();
-        saveConfig();
+  function buildThemeGrids() {
+    Object.keys(FAMILIES).forEach(function (family) {
+      var grid = $("w-themes-" + family);
+      MB.THEMES[family].forEach(function (id) {
+        var card = document.createElement("button");
+        card.type = "button";
+        card.className = "theme-card";
+        card.dataset.themeId = id;
+        card.setAttribute("role", "radio");
+        card.innerHTML = '<span class="theme-preview" data-theme-preview="' + id + '" aria-hidden="true">' + MB.THEME_PREVIEW +
+          '</span><span class="theme-name" data-i18n="settings.appearance.themes.' + id + '"></span>';
+        card.addEventListener("click", function () {
+          var change = {};
+          change[FAMILIES[family]] = id;
+          changeLook(change);
+        });
+        grid.appendChild(card);
       });
-      grid.appendChild(btn);
+      MB.applyI18n(grid);
     });
   }
+
+  document.querySelectorAll('input[name="w-mode"]').forEach(function (el) {
+    el.addEventListener("change", function () { if (el.checked) changeLook({ colorMode: el.value }); });
+  });
+  $("w-follow").addEventListener("change", function () {
+    changeLook({ colorMode: this.checked ? "system" : systemDark ? "dark" : "light" });
+  });
 
   function buildSwatches() {
     var box = $("w-swatches");
@@ -403,17 +353,21 @@
   });
 
   function renderAppearance() {
-    var look = document.documentElement;
-    var theme = look.dataset.theme || "default-dark";
-    var accent = getComputedStyle(look).getPropertyValue("--accent").trim().toLowerCase();
-    var layout = (config && config.appearance && config.appearance.layout) || "standard";
+    var look = (config && config.appearance) || {};
+    var shown = config ? shownFamily() : "dark";
+    var accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim().toLowerCase();
+    var layout = look.layout || "standard";
 
-    document.querySelectorAll("#w-theme-grid .theme-card").forEach(function (card) {
-      var on = card.dataset.themeId === theme;
-      card.classList.toggle("selected", on);
-      card.setAttribute("aria-checked", on ? "true" : "false");
-      var label = card.querySelector(".theme-name");
-      if (label) label.textContent = MB.t("settings.appearance.themes." + card.dataset.themeId);
+    document.querySelectorAll('input[name="w-mode"]').forEach(function (el) { el.checked = el.value === shown; });
+    $("w-follow").checked = look.colorMode === "system";
+    Object.keys(FAMILIES).forEach(function (family) {
+      var grid = $("w-themes-" + family);
+      grid.hidden = family !== shown;
+      grid.querySelectorAll(".theme-card").forEach(function (card) {
+        var on = card.dataset.themeId === (look[FAMILIES[family]] || (family === "dark" ? "default-dark" : "clean-light"));
+        card.classList.toggle("selected", on);
+        card.setAttribute("aria-checked", String(on));
+      });
     });
     document.querySelectorAll("#w-swatches .swatch").forEach(function (sw) {
       sw.classList.toggle("selected", sw.dataset.color === accent);
@@ -748,13 +702,16 @@
     ensureConfig(config);
     if (msg.powerStatus) powerStatus = msg.powerStatus;
     if (Array.isArray(msg.availableEnergyModes)) availableEnergyModes = msg.availableEnergyModes;
-    MB.applyAppearance(msg.appearance || config.appearance);
+    if (msg.appearance) systemDark = msg.appearance.systemDark !== false;
+    // An older answer must not bring back what was changed meanwhile.
+    if (knowsAll) MB.applyAppearance(msg.appearance || config.appearance);
+    else applyLook();
     renderAllText();
   };
 
   MB.applyI18n();
   document.title = MB.t("welcome.title");
-  buildThemeGrid();
+  buildThemeGrids();
   buildSwatches();
   renderLanguages();
   renderAppearance();

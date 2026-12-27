@@ -672,8 +672,8 @@
         '<section class="ntp-drawer-sec">' +
           '<div class="ntp-drawer-label" id="ntp-presets-label" data-i18n="newtab.presetsLabel"></div>' +
           '<div class="ntp-presets" role="group" aria-labelledby="ntp-presets-label">' +
-            Object.keys(NT.PRESETS).map(function (name) {
-              return '<button type="button" class="drawer-btn" data-preset="' + name + '" data-i18n="newtab.preset' + name[0].toUpperCase() + name.slice(1) + '"></button>';
+            NT.PRESETS.map(function (name) {
+              return '<button type="button" class="preset-card" data-preset="' + name + '" data-i18n-title="newtab.preset' + name[0].toUpperCase() + name.slice(1) + 'Note">' + NT.presetCard(name) + "</button>";
             }).join("") +
           "</div>" +
         "</section>" +
@@ -739,7 +739,7 @@
     el.addEventListener("click", function (e) {
       var preset = e.target.closest("[data-preset]");
       var pick = e.target.closest("[data-pick]");
-      if (preset) savePrefs(NT.PRESETS[preset.dataset.preset]);
+      if (preset) savePrefs(NT.start(prefs, preset.dataset.preset));
       if (pick) savePrefs(patch(pick.dataset.pick, pick.dataset.value));
     });
     el.addEventListener("change", function (e) {
@@ -770,7 +770,7 @@
   function syncDrawer() {
     if (!drawer || drawer.el.hidden) return;
     var press = function (btn, on) {
-      btn.classList.toggle("active", on);
+      btn.classList.toggle(btn.dataset.preset ? "selected" : "active", on);
       btn.setAttribute("aria-pressed", String(on));
     };
     drawer.el.querySelectorAll("[data-needs]").forEach(function (row) { row.hidden = !meets(row.dataset.needs); });

@@ -117,6 +117,26 @@ fn every_theme_can_be_read() {
 }
 
 /// A preset that Settings offers but tokens.css doesn't know would silently look like the usual one.
+/// The miniature in Settings and in the welcome page shows the colours that the theme really has.
+#[test]
+fn the_miniature_has_the_colours_of_the_theme() {
+    let pages = include_str!("../ui/pages/pages.css");
+    for theme in presets() {
+        let block = pages.split_once(&format!("[data-theme-preview=\"{}\"] {{", id(theme))).expect("a miniature").1;
+        let block = block.split_once('}').unwrap().0;
+        for (small, real) in [
+            ("--tp-bg", "--bg-chrome"),
+            ("--tp-page", "--bg-page"),
+            ("--tp-tab", "--bg-elevated"),
+            ("--tp-omni", "--bg-surface"),
+            ("--tp-ink", "--text-primary"),
+            ("--tp-accent", "--theme-accent"),
+        ] {
+            assert!(block.contains(&format!("{small}: {};", token(theme, real))), "{theme:?}: {small} is not {real}");
+        }
+    }
+}
+
 #[test]
 fn every_theme_has_its_block_its_miniature_and_its_name() {
     let pages = include_str!("../ui/pages/pages.css");

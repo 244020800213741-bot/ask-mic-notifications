@@ -2675,7 +2675,12 @@ button.pill:hover {
   font-weight: 500;
 }
 
-.ntp-presets,
+.ntp-presets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
 .ntp-image-actions {
   display: flex;
   flex-wrap: wrap;
@@ -2688,7 +2693,6 @@ button.pill:hover {
   gap: 8px;
 }
 
-.ntp-presets > *,
 .ntp-image-actions > * {
   flex: 1 1 auto;
 }

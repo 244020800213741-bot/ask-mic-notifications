@@ -362,8 +362,10 @@
     });
   }
 
-  // Rows that only matter while something else is chosen.
+  // Rows that only matter while something else is chosen. A group that has nothing to do with the
+  // choice goes away.
   function renderDependencies(section) {
+    section.querySelectorAll("[data-shown-for]").forEach(function (part) { part.hidden = !meets(part.dataset.shownFor); });
     section.querySelectorAll("[data-requires]").forEach(function (row) {
       // A row in a group that is off is off too.
       var on = meets(row.dataset.requires) && !row.parentElement.closest("[data-requires].disabled");
@@ -718,13 +720,6 @@
   };
   var MAX_SAVED_THEMES = 30;
 
-  // Miniature browser window, coloured per theme in pages.css.
-  var THEME_PREVIEW =
-    '<span class="tp-tabs"><span class="tp-dots"><i></i><i></i><i></i></span><span class="tp-tab"><span class="tp-tab-icon"></span>' +
-    '<span class="tp-tab-bar"></span><span class="tp-tab-x"></span></span><span class="tp-plus"></span></span>' +
-    '<span class="tp-nav"><span class="tp-arrows"><i></i><i></i></span><span class="tp-omni"></span>' +
-    '<span class="tp-tools"><i></i><i></i></span></span>';
-
   SECTIONS.appearance = function () {
     var renderLanguage = bindLanguage($("language-select"));
     var renderZoom = bindRange("default-zoom", "defaultZoom", MB.percent);
@@ -772,7 +767,7 @@
         });
         var preview = el("span", "theme-preview");
         preview.dataset.themePreview = id;
-        preview.innerHTML = THEME_PREVIEW;
+        preview.innerHTML = MB.THEME_PREVIEW;
         card.dataset.themeId = id;
         card.setAttribute("role", "radio");
         card.appendChild(preview);
@@ -1134,15 +1129,23 @@
       bindRange("nt-image-position", "newTab.imagePosition", MB.percent, renderPreview),
     ];
 
-    root.querySelectorAll("[data-preset]").forEach(function (btn) {
-      btn.addEventListener("click", function () {
+    var presets = MB.newTab.PRESETS.map(function (name) {
+      var card = button("preset-card", null, function () {
         if (!config) return;
-        Object.assign(config.newTab, MB.newTab.PRESETS[btn.dataset.preset]);
+        Object.assign(config.newTab, MB.newTab.start(config.newTab, name));
         renderControls(root);
         render();
         save();
       });
+      card.innerHTML = MB.newTab.presetCard(name, true);
+      $("nt-presets").appendChild(card);
+      return function () {
+        var on = MB.newTab.follows(config.newTab, name);
+        card.classList.toggle("selected", on);
+        card.setAttribute("aria-pressed", String(on));
+      };
     });
+    MB.applyI18n($("nt-presets"));
 
     address.addEventListener("change", function () {
       if (!config) return;
@@ -1313,16 +1316,13 @@
 
     function render() {
       var nt = config.newTab;
-      root.querySelectorAll("[data-preset]").forEach(function (btn) {
-        btn.classList.toggle("active", MB.newTab.follows(nt, btn.dataset.preset));
-      });
       $("nt-address-row").hidden = nt.page !== "address";
       if (document.activeElement !== address) address.value = nt.customUrl;
       $("nt-gradient-row").hidden = nt.backgroundMode !== "gradient";
       $("nt-pattern-row").hidden = nt.backgroundMode !== "pattern";
       root.querySelectorAll(".nt-image").forEach(function (row) { row.hidden = nt.backgroundMode !== "image"; });
       $("nt-clear-image").hidden = !nt.hasWallpaper;
-      renderChoices.concat(renderRanges).forEach(function (each) { each(); });
+      renderChoices.concat(renderRanges, presets).forEach(function (each) { each(); });
       if (document.activeElement !== greeting) greeting.value = nt.greetingText || "";
       renderDependencies(root);
       renderPreview();

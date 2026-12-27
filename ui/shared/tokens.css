@@ -1021,3 +1021,75 @@ input[type="checkbox"].switch:disabled {
     animation: none !important;
   }
 }
+
+/* ---------- Pages to start from (New Tab drawer, Settings) ---------- */
+.preset-card {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 6px 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  transition: border-color var(--ease), background-color var(--ease);
+}
+
+.preset-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.preset-card:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.preset-card.selected {
+  border-color: var(--accent);
+}
+
+.preset-art {
+  width: 100%;
+  margin-bottom: 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-page);
+  color: var(--text-secondary);
+  fill: currentColor;
+  fill-opacity: 0.42;
+}
+
+.art-strong {
+  fill: var(--text-primary);
+  fill-opacity: 0.85;
+}
+
+.art-field {
+  fill: none;
+  stroke: var(--accent);
+}
+
+.art-faint {
+  fill: none;
+  stroke: currentColor;
+  stroke-opacity: 0.34;
+}
+
+.preset-name {
+  padding: 0 4px;
+  overflow: hidden;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preset-note {
+  padding: 0 4px;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}

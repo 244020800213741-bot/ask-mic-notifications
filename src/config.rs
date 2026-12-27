@@ -2122,6 +2122,10 @@ mod tests {
             assert_eq!((nt.page, nt.address()), (NewTabPage::Own, None), "{bad}");
         }
         assert_eq!(NewTabPrefs { page: NewTabPage::Blank, ..Default::default() }.address(), None, "ours, without a view");
+        // The empty page was a preset too. It wrote the same choice, so those profiles keep it.
+        let old = serde_json::json!({ "version": 2, "newTab": { "page": "blank", "showLinks": false, "backgroundMode": "waves?" } });
+        let old = read_config(old).new_tab;
+        assert_eq!((old.page, old.show_links, old.background_mode), (NewTabPage::Blank, false, NtpBackgroundMode::Solid));
         let mut c = Config { home_page: "https://example.com/home".into(), ..Default::default() };
         assert_eq!(c.new_tab_url(), branding::internal_url("newtab"), "the Home button has its own page");
         c.new_tab = NewTabPrefs { page: NewTabPage::Address, custom_url: "https://example.org/".into(), ..Default::default() };

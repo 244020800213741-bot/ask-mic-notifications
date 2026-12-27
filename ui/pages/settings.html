@@ -23,6 +23,7 @@
       data-label / data-hint     text of a .setting or .choice row
       data-switch="path"         on/off switch bound to a config path
       data-requires="path …"     off unless these switches are on (path=a|b: one of these is chosen)
+      data-shown-for="path=a"    not there at all unless this is chosen
       data-segmented="path"      segmented control; data-select="path" a dropdown,
       data-options="value=key …" with these options
       data-choice="path=value"   radio row
@@ -317,16 +318,11 @@
               </div>
             </div>
 
-            <div class="group" data-title="settings.newtab.presets" data-note="settings.newtab.presetsHint">
-              <div class="btn-row">
-                <button class="btn" data-preset="zen" type="button" data-i18n="newtab.presetZen"></button>
-                <button class="btn" data-preset="classic" type="button" data-i18n="newtab.presetClassic"></button>
-                <button class="btn" data-preset="dashboard" type="button" data-i18n="newtab.presetDashboard"></button>
-                <button class="btn" data-preset="blank" type="button" data-i18n="newtab.presetBlank"></button>
-              </div>
+            <div class="group" data-shown-for="newTab.page=own" data-title="settings.newtab.presets" data-note="settings.newtab.presetsHint">
+              <div class="preset-grid" id="nt-presets"></div>
             </div>
 
-            <div class="group" data-requires="newTab.page=own" data-title="newtab.background">
+            <div class="group" data-shown-for="newTab.page=own" data-title="newtab.background">
               <div class="card">
                 <div class="setting" data-segmented="newTab.backgroundMode" data-label="settings.newtab.backgroundType" data-options="solid=newtab.bgSolid gradient=newtab.bgGradient pattern=newtab.bgPattern image=newtab.bgImage" data-search="settings.words.background"></div>
                 <div class="setting" id="nt-gradient-row" hidden>
@@ -364,7 +360,7 @@
               </div>
             </div>
 
-            <div class="group" data-requires="newTab.page=own" data-title="settings.newtab.content">
+            <div class="group" data-shown-for="newTab.page=own" data-title="settings.newtab.content">
               <div class="card">
                 <label class="setting" data-switch="newTab.showBrand" data-label="newtab.showBrand" data-hint="settings.newtab.brandHint"></label>
                 <label class="setting" data-switch="newTab.showClock" data-label="newtab.showClock" data-search="settings.words.clock"></label>
@@ -382,7 +378,7 @@
               </div>
             </div>
 
-            <div class="group" data-requires="newTab.page=own" data-title="newtab.quickLinks" data-note="settings.newtab.linksHint">
+            <div class="group" data-shown-for="newTab.page=own" data-title="newtab.quickLinks" data-note="settings.newtab.linksHint">
               <div class="card">
                 <label class="setting" data-switch="newTab.showLinks" data-label="newtab.showLinks" data-search="settings.words.quickLinks"></label>
                 <div class="setting" data-segmented="newTab.linksColumns" data-requires="newTab.showLinks" data-number data-label="newtab.linksColumns" data-options="4=4 5=5 6=6 8=8" data-search="settings.words.quickLinks"></div>
@@ -392,7 +388,7 @@
             </div>
           </div>
 
-          <div class="nt-side">
+          <div class="nt-side" data-shown-for="newTab.page=own">
             <div class="nt-stage" id="nt-preview-stage" data-bg="solid" aria-hidden="true">
               <div class="nt-stage-bg" id="nt-pv-bg"></div>
               <div class="nt-stage-dim" id="nt-pv-dim"></div>

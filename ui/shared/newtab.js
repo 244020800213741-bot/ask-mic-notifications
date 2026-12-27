@@ -21,16 +21,65 @@
       '><g fill="none" stroke="currentColor">' + tile[2] + '</g></pattern><rect width="100%" height="100%" fill="url(#' + id + ')"/></svg>';
   }
 
-  // What the page shows. The background and the looks of the links stay as they are.
+  // Three pages to start from. `is`: what makes a page this one, so that a button can say which one is
+  // in use. `also`: what else it brings, which the person can change without leaving it.
   var PRESETS = {
-    zen: { page: "own", showBrand: false, showClock: false, showGreeting: false, showSearch: true, showLinks: false, showSummary: false, showNotes: false },
-    classic: { page: "own", showBrand: true, showClock: false, showGreeting: false, showSearch: true, showLinks: true, showSummary: false, showNotes: false },
-    dashboard: { page: "own", showClock: true, showDate: true, showGreeting: true, showSearch: true, showLinks: true, showSummary: true, showNotes: true },
-    blank: { page: "blank" },
+    zen: {
+      is: { page: "own", showClock: true, showSearch: true, showLinks: false, showSummary: false, showNotes: false },
+      also: { showDate: true, showGreeting: false, backgroundMode: "pattern", pattern: "contours" },
+      art: '<g class="art-faint"><path d="M-2 40q14-10 30-7t34-5 36-9"/><path d="M-2 49q16-9 32-6t34-6 34-7"/><path d="M-2 31q12-11 28-8t36-6 36-11"/></g>' +
+        '<rect class="art-strong" x="35" y="13" width="26" height="8" rx="2"/><rect x="40" y="25" width="16" height="2" rx="1"/>' +
+        '<rect class="art-field" x="24" y="33" width="48" height="8" rx="4"/>',
+    },
+    classic: {
+      is: { page: "own", showClock: false, showSearch: true, showLinks: true, showSummary: false, showNotes: false },
+      also: { showGreeting: true, backgroundMode: "solid" },
+      art: '<rect class="art-strong" x="34" y="9" width="28" height="4" rx="2"/><rect class="art-field" x="24" y="18" width="48" height="8" rx="4"/>' +
+        [0, 1].map(function (row) {
+          return [0, 1, 2, 3].map(function (at) { return '<rect x="' + (27 + at * 11.4) + '" y="' + (32 + row * 10) + '" width="7.8" height="6.6" rx="1.6"/>'; }).join("");
+        }).join(""),
+    },
+    dashboard: {
+      is: { page: "own", showClock: true, showGreeting: true, showSearch: true, showLinks: true, showSummary: true, showNotes: true },
+      also: { showDate: true, backgroundMode: "solid" },
+      art: '<rect class="art-strong" x="38" y="5" width="20" height="6" rx="1.6"/><rect x="36" y="13.5" width="24" height="2" rx="1"/>' +
+        '<rect class="art-field" x="24" y="19" width="48" height="7" rx="3.5"/>' +
+        [0, 1, 2, 3, 4].map(function (at) { return '<rect x="' + (24 + at * 10.3) + '" y="30" width="6.8" height="6" rx="1.5"/>'; }).join("") +
+        '<rect x="33" y="39.6" width="30" height="1.8" rx=".9"/><g class="art-faint"><rect x="24.5" y="44.5" width="47" height="9" rx="1.6"/></g><rect x="28" y="48" width="22" height="1.8" rx=".9"/>',
+    },
   };
 
+  function all(prefs, wanted) {
+    return Object.keys(wanted).every(function (key) { return prefs[key] === wanted[key]; });
+  }
+
   function follows(prefs, preset) {
-    return Object.keys(PRESETS[preset]).every(function (key) { return prefs[key] === PRESETS[preset][key]; });
+    return all(prefs, PRESETS[preset].is);
+  }
+
+  // What changes to start from a preset. A background that the person chose stays: only a plain one,
+  // or the one of another preset, gives way.
+  function start(prefs, preset) {
+    if (follows(prefs, preset)) return {};
+    var wanted = PRESETS[preset];
+    var plain = prefs.backgroundMode === "solid" || Object.keys(PRESETS).some(function (name) {
+      var also = PRESETS[name].also;
+      return all(prefs, { backgroundMode: also.backgroundMode, pattern: also.pattern || prefs.pattern });
+    });
+    var change = Object.assign({}, wanted.also, wanted.is);
+    if (!plain) {
+      delete change.backgroundMode;
+      delete change.pattern;
+    }
+    return change;
+  }
+
+  // The inside of its button: the page in small, its name and, where there is room, what is on it.
+  function presetCard(name, note) {
+    var key = "newtab.preset" + name[0].toUpperCase() + name.slice(1);
+    return '<svg class="preset-art" viewBox="0 0 96 58" aria-hidden="true">' + PRESETS[name].art + '</svg>' +
+      '<span class="preset-name" data-i18n="' + key + '"></span>' +
+      (note ? '<span class="preset-note" data-i18n="' + key + 'Note"></span>' : "");
   }
 
   // Large enough to cover a screen, and never more than 2.5 million pixels (`kept_size` in wallpaper.rs).
@@ -56,5 +105,5 @@
     });
   }
 
-  window.MB.newTab = { pattern: pattern, PATTERNS: Object.keys(PATTERNS), PRESETS: PRESETS, follows: follows, picture: picture };
+  window.MB.newTab = { pattern: pattern, PATTERNS: Object.keys(PATTERNS), PRESETS: Object.keys(PRESETS), follows: follows, start: start, presetCard: presetCard, picture: picture };
 })();
