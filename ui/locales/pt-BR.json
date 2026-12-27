@@ -1121,6 +1121,8 @@
     "shieldPaused": "Pausado em {host}",
     "shieldOff": "O bloqueador está desativado",
     "shieldLists": "Faltam algumas listas de filtros, por isso passam mais anúncios.",
+    "shieldWindow": "Este site tentou abrir uma janela sozinho: {host}",
+    "shieldWindowOpen": "Abrir",
     "shieldBlockedOne": "{count} anúncio ou rastreador bloqueado nesta página",
     "shieldBlockedOther": "{count} anúncios e rastreadores bloqueados nesta página",
     "shieldSession": "Bloqueados nesta sessão",

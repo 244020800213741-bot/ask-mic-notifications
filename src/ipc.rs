@@ -584,6 +584,8 @@ pub enum IpcMessage {
     },
     /// Shield popover one-click button: pause protections on site & reload.
     ReloadWithoutProtections,
+    /// Shield popover: open the window that the site tried to open by itself.
+    OpenRefusedWindow,
     // --- keyboard shortcuts (any sender; websites need the token) ----------
     Shortcut {
         action: Shortcut,
@@ -1061,6 +1063,7 @@ impl IpcMessage {
             | Self::FindClose
             | Self::ZoomReset
             | Self::ReloadWithoutProtections
+            | Self::OpenRefusedWindow
             | Self::ErrorPageAction { .. }
             | Self::HttpsWarningAction { .. }
             | Self::LoginEvent { .. } => true,
@@ -1277,6 +1280,7 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::SetSitePaused { .. }
                 | M::SetSiteException { .. }
                 | M::ReloadWithoutProtections
+                | M::OpenRefusedWindow
                 | M::OpenDownload { .. }
                 | M::ShowDownload { .. }
                 | M::RemoveDownload { .. }
@@ -1570,6 +1574,7 @@ mod tests {
             r#"{"cmd":"removeDownload","id":"d1"}"#,
             r#"{"cmd":"clearDownloads"}"#,
             r#"{"cmd":"setSitePaused","paused":true}"#,
+            r#"{"cmd":"openRefusedWindow"}"#,
             r#"{"cmd":"find","text":"password"}"#,
             r#"{"cmd":"findClose"}"#,
             r#"{"cmd":"zoomReset"}"#,

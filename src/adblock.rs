@@ -1818,6 +1818,11 @@ impl AdBlocker {
         self.blocked_cosmetic.get()
     }
 
+    /// A window that a page tried to open by itself counts as a request that was stopped.
+    pub fn record_refused_window(&self) {
+        self.blocked_network.set(self.blocked_network.get().saturating_add(1));
+    }
+
     /// Adds `count` hidden cosmetic elements to the session counter.
     pub fn record_cosmetic_hidden(&self, count: u64) {
         self.blocked_cosmetic.set(self.blocked_cosmetic.get().saturating_add(count));

@@ -605,6 +605,7 @@ fn page_of_a_tab(
             size: LogicalSize::new(800, 600).into(),
         })
         .with_html(PAGE)
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_on_page_load_handler(move |event, _| {
             if matches!(event, wry::PageLoadEvent::Finished) {
                 tell.send(()).unwrap_or_default();
@@ -742,7 +743,7 @@ fn ads(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&str, 
 
     const FRONT: &str = "<!doctype html><style>* { border: 0 }</style><img src='/ad/picture' width=80 height=60>\
         <iframe src='/ad/frame' width=80 height=60></iframe><iframe src='/frame' width=80 height=60></iframe>\
-        <img src='/picture' width=80 height=60>";
+        <img src='/picture' width=80 height=60><script>setTimeout(() => open('/window'), 100)</script>";
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
     let address = format!("http://{}", listener.local_addr().expect("its address"));
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -771,6 +772,7 @@ fn ads(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&str, 
     let into = Rc::clone(&stopped);
     let mut hooks = failure_hooks(Told::default(), |_| {});
     hooks.block = Rc::new(|url, _, _| Some(url.contains("/ad/")));
+    hooks.filter_active = Rc::new(|_| true);
     hooks.signal = Rc::new(move |signal| {
         if let TabSignal::Blocked { shown: Some(url), .. } = signal {
             into.borrow_mut().push(url);
@@ -789,6 +791,11 @@ fn ads(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&str, 
         wait_for(Duration::from_secs(1), || false);
         let loaded: Vec<String> = asked.lock().expect("the list").iter().filter(|place| place.starts_with("/ad/")).cloned().collect();
         check("and nothing of them is asked for", &loaded.join(" "), "");
+        let gesture = |place: &str| format!("{:?}", platform::gesture_for(&format!("{address}/{place}")));
+        check("a page that opens a window by itself is told", &gesture("window"), "None");
+        view.evaluate_script("open('/ours')").expect("the page runs scripts");
+        wait_for(Duration::from_secs(1), || false);
+        check("and the engine takes a script of ours for a gesture", &gesture("ours"), "InPage");
     } else {
         wait_for(Duration::from_secs(10), || asked.lock().expect("the list").iter().any(|place| place == "/ad/inner"));
         wait_for(Duration::from_secs(1), || false);

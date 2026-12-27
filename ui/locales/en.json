@@ -1121,6 +1121,8 @@
     "shieldPaused": "Paused on {host}",
     "shieldOff": "The blocker is turned off",
     "shieldLists": "Some filter lists are missing, so more ads get through.",
+    "shieldWindow": "This site tried to open a window by itself: {host}",
+    "shieldWindowOpen": "Open it",
     "shieldBlockedOne": "{count} ad or tracker blocked on this page",
     "shieldBlockedOther": "{count} ads and trackers blocked on this page",
     "shieldSession": "Blocked this session",

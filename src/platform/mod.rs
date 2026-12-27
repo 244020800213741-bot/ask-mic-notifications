@@ -245,6 +245,22 @@ pub fn ending_download() -> Option<u64> {
 #[cfg(not(target_os = "windows"))]
 pub fn keep_hooks_out() {}
 
+/// Whether a click or a key of the person was behind a window that a website opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gesture {
+    /// The website opens it by itself.
+    None,
+    /// The engine saw one in the page of the tab, and takes our own scripts for one too.
+    InPage,
+    Seen,
+}
+
+/// WebKit answers for the windows that nobody asked for by itself.
+#[cfg(not(target_os = "windows"))]
+pub fn gesture_for(_: &str) -> Gesture {
+    Gesture::Seen
+}
+
 /// Only on Windows the event loop has a window that others could close.
 #[cfg(not(target_os = "windows"))]
 pub fn keep_event_window() {}
@@ -428,6 +444,8 @@ pub enum TabSignal {
         /// The address, when it was of a picture or a frame: its box stays on the page.
         shown: Option<String>,
     },
+    /// A website tried to open this address in a window, without a click or a key of the person.
+    WindowRefused(String),
     /// User right-clicked inside a website tab (rendered in the Gunwale overlay).
     ContextMenu(WebContextMenuInfo),
     /// Ctrl+Scroll: +1 zoom in, -1 zoom out.

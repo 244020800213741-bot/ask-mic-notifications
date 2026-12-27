@@ -680,6 +680,7 @@ impl Browser {
                     "blockedCosmetic": self.blocked_cosmetic_by_tab.get(&active.id).copied().unwrap_or(0),
                     "blockedTotal": self.adblock.blocked_count(),
                     "listsMissing": self.lists_are_missing(),
+                    "refusedWindow": self.refused_windows.get(&active.id).and_then(|url| navigation::host_of(url)),
                     "protections": {
                         "resistFingerprinting": p.resist_fingerprinting,
                         "blockWebgl": p.block_webgl,

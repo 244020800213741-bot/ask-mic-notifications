@@ -459,6 +459,7 @@
     var on = m.state === "on";
     panel.dataset.state = m.state;
     refs = { key: m.key, status: el("p", "note"), lists: el("p", "note warn"), also: el("p", "note"), toggles: [], counts: null };
+    refs.refused = { row: el("div", "refused"), text: el("p", "note") };
 
     var body = el("div", "body");
     body.appendChild(refs.status);
@@ -487,7 +488,10 @@
       }
       body.appendChild(actions);
     }
-    body.append(refs.lists, refs.also);
+    refs.refused.row.append(refs.refused.text, button("btn", MB.t("overlay.shieldWindowOpen"), function () {
+      MB.send({ cmd: "openRefusedWindow" });
+    }));
+    body.append(refs.refused.row, refs.lists, refs.also);
     panel.append(head(icon("shield"), MB.t("overlay.shieldTitle")), body);
 
     if (m.fields.length) {
@@ -517,6 +521,8 @@
     if (refs.key !== m.key) return false;
     setText(refs.status, m.state === "off" ? MB.t("overlay.shieldOff")
       : MB.t(m.state === "paused" ? "overlay.shieldPaused" : "overlay.shieldOn", { host: m.host }));
+    refs.refused.row.hidden = !content.refusedWindow;
+    setText(refs.refused.text, content.refusedWindow ? MB.t("overlay.shieldWindow", { host: content.refusedWindow }) : "");
     refs.lists.hidden = m.state !== "on" || !content.listsMissing;
     setText(refs.lists, MB.t("overlay.shieldLists"));
     refs.also.hidden = !m.active.length;

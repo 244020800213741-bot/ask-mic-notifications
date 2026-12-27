@@ -33,6 +33,7 @@ use webview2_com::{
     DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler, GetCookiesCompletedHandler,
     GetNonDefaultPermissionSettingsCompletedHandler, GetProcessExtendedInfosCompletedHandler, HistoryChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler,
     PermissionRequestedEventHandler, SetPermissionStateCompletedHandler, SourceChangedEventHandler,
     TrySuspendCompletedHandler,
     WebResourceRequestedEventHandler, WebResourceResponseReceivedEventHandler, WindowCloseRequestedEventHandler,
@@ -101,7 +102,7 @@ use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use wry::{MemoryUsageLevel, ScrollBarStyle, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
 use super::{
-    AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, EngineSwitches, Enough, FilesDone, LinkClick, MemoryDone, NativeFilterFn,
+    AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, EngineSwitches, Enough, FilesDone, Gesture, LinkClick, MemoryDone, NativeFilterFn,
     OWN_WORLD, PageText, PendingDownload, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal, TitlebarMetrics, WebContextMenuInfo, WindowEventSignal, WindowThemeColors,
 };
 use crate::adblock::ResourceType;
@@ -2496,6 +2497,30 @@ fn blocked(url: &str, kind: ResourceType) -> TabSignal {
     }
 }
 
+thread_local! {
+    /// The windows that websites ask for, until [`gesture_for`] is asked about them.
+    static WINDOWS_ASKED: RefCell<Vec<(String, Gesture)>> = RefCell::default();
+}
+
+/// Whether the person asked for the window with this address. The blocker of pop-ups of Chromium is
+/// off in WebView2, which leaves it to the program: a page could open tabs without end. `wry` doesn't
+/// tell, but it answers the engine in a later turn of the event loop, when this is known.
+pub fn gesture_for(url: &str) -> Gesture {
+    let told = WINDOWS_ASKED.with_borrow_mut(|all| Some(all.swap_remove(all.iter().position(|(one, _)| one == url)?)));
+    told.map_or(Gesture::Seen, |(_, gesture)| gesture)
+}
+
+/// Whether the page of the tab asks for a window, and not one of its frames.
+fn is_from_main_frame(args: &ICoreWebView2NewWindowRequestedEventArgs) -> windows::core::Result<bool> {
+    let mut kind = COREWEBVIEW2_FRAME_KIND::default();
+    // SAFETY: live COM objects of the event, on the UI thread.
+    unsafe {
+        let args: ICoreWebView2NewWindowRequestedEventArgs3 = args.cast()?;
+        args.OriginalSourceFrameInfo()?.cast::<ICoreWebView2FrameInfo2>()?.FrameKind(&mut kind)?;
+    }
+    Ok(kind == COREWEBVIEW2_FRAME_KIND_MAIN_FRAME)
+}
+
 /// The page that a request belongs to: the address that the tab loads or shows.
 fn page_of(view: &ICoreWebView2, loading: &RefCell<String>) -> String {
     let is_web = |url: &String| url.starts_with("http://") || url.starts_with("https://");
@@ -2688,6 +2713,29 @@ fn attach(
             })),
             &mut token,
         )?;
+
+        {
+            let (filter_active, doc_url) = (Rc::clone(&hooks.filter_active), Rc::clone(&current_doc_url));
+            webview.add_NewWindowRequested(
+                &NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
+                    let (Some(sender), Some(args)) = (sender, args) else { return Ok(()) };
+                    let (mut by_person, mut uri) = (BOOL::default(), PWSTR::null());
+                    args.IsUserInitiated(&mut by_person)?;
+                    args.Uri(&mut uri)?;
+                    let uri = take_pwstr(uri);
+                    if filter_active(&page_of(&sender, &doc_url)) {
+                        let gesture = match by_person.as_bool() {
+                            false => Gesture::None,
+                            true if is_from_main_frame(&args).unwrap_or(false) => Gesture::InPage,
+                            true => Gesture::Seen,
+                        };
+                        WINDOWS_ASKED.with_borrow_mut(|all| all.push((uri, gesture)));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
 
         // Permissions guard: silently deny invasive prompts and clipboard reads
         // when enabled, else let WebView2 ask (wry allows every clipboard read).

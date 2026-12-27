@@ -504,6 +504,16 @@ body::after {
   color: var(--text-primary);
 }
 
+.refused {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.refused .note {
+  flex: 1;
+}
+
 #panel[data-panel="shield"] .actions .btn {
   flex: 1 1 auto;
 }

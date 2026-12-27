@@ -46,7 +46,7 @@ use crate::i18n;
 use crate::ipc::Source;
 use crate::navigation;
 use crate::platform::{
-    self, ClearKinds, DownloadHooks, Engine, EngineOptions, EngineSwitches, NativeFilterFn, PrivacyRequestPolicy, TabHooks, TabSignal,
+    self, ClearKinds, DownloadHooks, Engine, EngineOptions, EngineSwitches, Gesture, NativeFilterFn, PrivacyRequestPolicy, TabHooks, TabSignal,
     WebViewHost, WindowThemeColors,
 };
 use crate::protocol::{self, InternalPage, SavedPage};
@@ -189,6 +189,7 @@ struct TabView {
     cut: Cell<platform::Cut>,
     /// Whether it has [`crate::video_ads::script`].
     has_video_script: bool,
+    gestures: Rc<Gestures>,
 }
 
 /// What a minimized window does, where the engine doesn't see it by itself
@@ -349,25 +350,50 @@ const LINK_CLICK_SCRIPT: &str = r#"
   window.addEventListener("click", clicked, true);
   window.addEventListener("auxclick", clicked, true);"#;
 
-/// Part of [`shortcut_script`] where the program doesn't see the clicks, keys and scrolling of a page
-/// (`platform::SEES_INPUT`): the page tells, at most once a second and only `until` that time (Unix
-/// milliseconds). After it no update restarts the browser by itself any more.
+/// Part of [`shortcut_script`] where the program doesn't see the clicks and keys of a page
+/// (`platform::SEES_INPUT`): the page tells, at most once in [`TOLD_EVERY`]. Scrolling counts only
+/// `until` that time (Unix milliseconds): after it no update restarts the browser by itself any more.
 fn used_script(until: u64) -> String {
     format!(
         r#"
-  var now = Date.now, off = window.removeEventListener.bind(window), told = 0;
-  var types = ["pointerdown", "keydown", "wheel"], how = {{ capture: true, passive: true }};
+  var now = Date.now, on = window.addEventListener.bind(window), off = window.removeEventListener.bind(window);
+  var told = 0, how = {{ capture: true, passive: true }};
   function used(e) {{
     var at = now();
-    if (at > {until}) {{
-      for (var i = 0; i < 3; i++) off(types[i], used, how);
-    }} else if (e.isTrusted && at - told >= 1000) {{
+    if (e.isTrusted && at - told >= {every}) {{
       told = at;
       send('{{"cmd":"pageUsed","token":"' + TOKEN + '"}}');
     }}
   }}
-  for (var i = 0; i < 3; i++) window.addEventListener(types[i], used, how);"#
+  function scrolled(e) {{
+    if (now() < {until}) used(e); else off("wheel", scrolled, how);
+  }}
+  on("pointerdown", used, how);
+  on("keydown", used, how);
+  on("click", used, how);
+  if (now() < {until}) on("wheel", scrolled, how);"#,
+        every = TOLD_EVERY.as_millis()
     )
+}
+
+const TOLD_EVERY: Duration = Duration::from_secs(4);
+/// How long Chromium lets a page open a window after a click or a key.
+const GESTURE_LASTS: Duration = Duration::from_secs(5);
+
+/// The engine takes the scripts that we run in a page for a gesture of the person, so a page that had
+/// just loaded could open windows by itself.
+#[derive(Default)]
+struct Gestures {
+    script: Cell<Option<Instant>>,
+    input: Cell<Option<Instant>>,
+}
+
+impl Gestures {
+    /// Whether the only gesture that a page can have now is a script of ours.
+    fn are_ours(&self) -> bool {
+        let since = |at: &Cell<Option<Instant>>| at.get().map_or(Duration::MAX, |at| at.elapsed());
+        since(&self.script) < GESTURE_LASTS && since(&self.input) > GESTURE_LASTS + TOLD_EVERY
+    }
 }
 
 fn unix_millis() -> u64 {
@@ -391,7 +417,7 @@ fn new_tab_handler(
 /// the native message function at document start, so later page scripts cannot intercept the
 /// token, and it ignores synthetic (untrusted) key events. It tells when Escape is pressed, which
 /// pages use too; the other shortcuts never reach a page (`crate::keys`). Popup windows (which have an
-/// opener) get nothing. `used_until`: see [`used_script`]; nothing is added once it is over.
+/// opener) get nothing. `used_until`: see [`used_script`].
 /// The first key that writes in a field is told too, once for each page and without the key: the Memory
 /// Saver has to know that there may be something to lose.
 /// Where the engine doesn't say how a link was clicked, the page does ([`LINK_CLICK_SCRIPT`]).
@@ -429,7 +455,7 @@ fn shortcut_script(token: &str, used_until: u64) -> String {
 }})();"#,
         clicks = if platform::TELLS_LINK_CLICKS { "" } else { LINK_CLICK_SCRIPT },
         drawn = if platform::SHOWS_BEFORE_DRAWING { DRAWN_SCRIPT } else { "" },
-        used = if used_until > unix_millis() { used_script(used_until) } else { String::new() }
+        used = if platform::SEES_INPUT { String::new() } else { used_script(used_until) }
     )
 }
 
@@ -784,9 +810,11 @@ impl Views {
         let load_url = protocol::to_load_url(display_url);
         let window_id = self.window_id;
 
+        let gestures = Rc::<Gestures>::default();
+        let (seen, page_used) = (Rc::clone(&gestures), format!(r#"{{"cmd":"pageUsed","token":"{token}"}}"#));
         let (ipc_proxy, ipc_owner) = (self.proxy.clone(), Rc::clone(&owner));
         let (title_proxy, title_owner) = (self.proxy.clone(), Rc::clone(&owner));
-        let (load_proxy, load_owner) = (self.proxy.clone(), Rc::clone(&owner));
+        let (load_proxy, load_owner, fresh) = (self.proxy.clone(), Rc::clone(&owner), Rc::clone(&gestures));
         let (nav_proxy, nav_owner) = (self.proxy.clone(), Rc::clone(&owner));
 
         // Websites get nothing from it, and WebView2 would answer every address that starts with
@@ -815,6 +843,9 @@ impl Views {
             .with_background_color(view_bg)
             .with_clipboard(true)
             .with_ipc_handler(move |req| {
+                if *req.body() == page_used {
+                    seen.input.set(Some(Instant::now()));
+                }
                 let _ = ipc_proxy.send_event(UserEvent::Ipc {
                     window: window_id,
                     source: Source::Tab(ipc_owner.get()),
@@ -828,6 +859,10 @@ impl Views {
             })
             .with_on_page_load_handler(move |event, url| {
                 let finished = matches!(event, PageLoadEvent::Finished);
+                if !finished {
+                    // The click that led here was for the page before.
+                    fresh.input.set(None);
+                }
                 let tab = load_owner.get();
                 let _ = load_proxy.send_event(UserEvent::PageLoad { window: window_id, tab, finished, url });
             });
@@ -856,7 +891,17 @@ impl Views {
                 if !platform::NATIVE_POPUPS {
                     let signal = Rc::clone(&hooks.signal);
                     let new_tab = new_tab_handler(self.proxy.clone(), window_id, Rc::clone(&owner));
+                    let gestures = Rc::clone(&gestures);
                     builder = builder.with_new_window_req_handler(move |url, features| {
+                        let refused = match platform::gesture_for(&url) {
+                            Gesture::Seen => false,
+                            Gesture::InPage => gestures.are_ours(),
+                            Gesture::None => true,
+                        };
+                        if refused {
+                            signal(TabSignal::WindowRefused(url));
+                            return NewWindowResponse::Deny;
+                        }
                         // A sized window.open() (sign-in popups) keeps a real
                         // popup with window.opener; everything else is a tab. WebView2 writes the
                         // address of the page above it, which no page can change.
@@ -922,6 +967,7 @@ impl Views {
                 cut: Cell::default(),
                 bounds: Cell::new(bounds),
                 has_video_script: !video_script.is_empty(),
+                gestures,
             },
         );
         if let Some(o) = &mut self.overlay {
@@ -1322,9 +1368,9 @@ impl Views {
     }
 
     pub fn eval_tab(&self, id: TabId, js: &str) {
-        if let Some(t) = self.tabs.get(&id)
-            && let Err(e) = t.view.evaluate_script(js)
-        {
+        let Some(t) = self.tabs.get(&id) else { return };
+        t.gestures.script.set(Some(Instant::now()));
+        if let Err(e) = t.view.evaluate_script(js) {
             tracing::warn!("tab {id} script failed: {e}");
         }
     }
@@ -1333,6 +1379,7 @@ impl Views {
     /// `UserEvent::Script`. Returns false if the tab has no view.
     pub fn eval_tab_with_result(&self, id: TabId, js: &str, kind: ScriptKind) -> bool {
         let Some(t) = self.tabs.get(&id) else { return false };
+        t.gestures.script.set(Some(Instant::now()));
         let proxy = self.proxy.clone();
         let window_id = self.window_id;
         let result = t.view.evaluate_script_with_callback(js, move |result| {
@@ -1785,10 +1832,18 @@ mod tests {
         assert!(s.contains("\"abc123\""));
         assert!(s.contains("isTrusted"));
         assert!(s.contains("window.opener"), "popups get no shortcuts");
-        // Nothing listens for clicks once no update may restart the browser by itself.
-        for (until, tells) in [(0, false), (unix_millis() - 1, false), (unix_millis() + 60_000, true)] {
-            assert_eq!(shortcut_script("abc123", until).contains("pageUsed"), tells, "{until}");
-        }
+        assert_eq!(s.contains("pageUsed"), !platform::SEES_INPUT);
+    }
+
+    #[test]
+    fn a_script_of_ours_is_no_gesture_of_the_person() {
+        let (now, ago) = (Instant::now(), |secs| Instant::now().checked_sub(Duration::from_secs(secs)));
+        let ours = |script, input| Gestures { script: Cell::new(script), input: Cell::new(input) }.are_ours();
+        assert!(ours(Some(now), None));
+        assert!(ours(Some(now), ago(60)), "a click long ago");
+        assert!(!ours(Some(now), ago(8)), "it may have been told up to 4 s before the last one");
+        assert!(!ours(ago(6), None), "the engine saw another gesture");
+        assert!(!ours(None, None));
     }
 
     /// An editor can add thousands of elements for one paste. What we put in a page must not look at

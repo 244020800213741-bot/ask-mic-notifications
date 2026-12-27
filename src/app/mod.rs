@@ -645,6 +645,8 @@ pub struct Browser {
     /// Pages that finished loading before the blocker had its rules.
     unhidden: HashSet<TabId>,
     settling: HashMap<TabId, Settling>,
+    /// The last window that a page tried to open by itself.
+    refused_windows: HashMap<TabId, String>,
     /// Pictures and frames that the blocker stopped, and when their boxes are hidden.
     boxes: HashMap<TabId, (Instant, Vec<String>)>,
     overlay: OverlayState,
@@ -1121,6 +1123,7 @@ impl Browser {
             unhidden: HashSet::new(),
             settling: HashMap::new(),
             boxes: HashMap::new(),
+            refused_windows: HashMap::new(),
             overlay: OverlayState::default(),
             find: FindState::default(),
             leaving: Leaving::default(),
@@ -3124,6 +3127,20 @@ impl Browser {
                     }
                 }
             }
+            TabSignal::WindowRefused(url) => {
+                if let Some(t) = self.tabs.get_mut(id) {
+                    t.blocked = t.blocked.saturating_add(1);
+                }
+                *self.blocked_network_by_tab.entry(id).or_insert(0) += 1;
+                self.adblock.record_refused_window();
+                if is_web(&url) {
+                    self.refused_windows.insert(id, url);
+                }
+                if self.tabs.active_id() == Some(id) {
+                    self.chrome_dirty = true;
+                    self.overlay.data_changed(overlay::PanelKind::Shield);
+                }
+            }
             TabSignal::ContextMenu(info) => {
                 self.show_web_context_menu(id, info);
             }
@@ -3387,6 +3404,7 @@ impl Browser {
         self.blocked_network_by_tab.remove(&tab);
         self.blocked_cosmetic_by_tab.remove(&tab);
         self.boxes.remove(&tab);
+        self.refused_windows.remove(&tab);
     }
 
     fn hide_boxes(&mut self, now: Instant) -> Option<Instant> {
@@ -4082,6 +4100,12 @@ impl Browser {
                 self.set_site_exception(pause_adblock, allow_fingerprinting, allow_webgl, allow_http);
             }
             IpcMessage::ReloadWithoutProtections => self.reload_without_protections(),
+            IpcMessage::OpenRefusedWindow => {
+                if let Some((id, url)) = self.tabs.active_id().and_then(|id| Some((id, self.refused_windows.remove(&id)?))) {
+                    self.hide_overlay();
+                    self.on_new_window(id, &url, None);
+                }
+            }
             IpcMessage::Shortcut { action, .. } => self.shortcut(action),
             IpcMessage::GetState => {
                 if let Some(id) = source_tab {
