@@ -121,6 +121,9 @@ const SETTLES_IN: Duration = Duration::from_millis(1500);
 /// From a click that asks for a tab until the engine, or the page itself, opens it.
 const CLICK_OPENS_WITHIN: Duration = Duration::from_secs(1);
 
+/// The vault closes after this long without a use, so that its key isn't in memory all day.
+const VAULT_REST: Duration = Duration::from_secs(5 * 60);
+
 /// Longest time the previous tab stays on screen while the next one is drawn.
 const LEAVING_LIMIT: Duration = Duration::from_millis(250);
 /// From a page's word that it drew a frame until the frame is on the screen.
@@ -614,6 +617,8 @@ pub struct Browser {
     system_dark: bool,
     /// Local encrypted vault — opened lazily on first Vault command ONLY (0 RAM when unused).
     vault: Option<Vault>,
+    /// It closes some time after this, and its key leaves memory.
+    vault_used: Instant,
     keyring_request: KeyringRequest,
     /// A login to save as soon as the keyring that protects the vault is unlocked.
     login_to_save: Option<PasswordEntry>,
@@ -1127,6 +1132,7 @@ impl Browser {
             next_power_check: now + POWER_CHECK_INTERVAL,
             system_dark,
             vault: None,
+            vault_used: Instant::now(),
             keyring_request: KeyringRequest::default(),
             login_to_save: None,
             tab_has_saved_passwords: HashSet::new(),
@@ -4032,9 +4038,9 @@ impl Browser {
                     self.vault_wipe_all(id, cap, &confirm);
                 }
             }
-            IpcMessage::CopySecret { text } => {
-                if let Some(id) = source_tab {
-                    self.copy_secret(id, cap, text);
+            IpcMessage::VaultSecret { kind, id, copy } => {
+                if let Some(tab) = source_tab {
+                    self.vault_secret(tab, cap, kind, id, copy);
                 }
             }
             IpcMessage::TabContextMenu { id, x, y } => self.show_tab_menu(id, x, y),
@@ -5719,6 +5725,15 @@ impl Browser {
                 }
             } else {
                 push_deadline(*clear_at);
+            }
+        }
+
+        if self.vault.is_some() {
+            let closes = self.vault_used + VAULT_REST;
+            if now >= closes {
+                self.vault = None;
+            } else {
+                push_deadline(closes);
             }
         }
 

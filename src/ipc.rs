@@ -20,7 +20,7 @@ use crate::tabs::{DraftField, SplitOrientation, TabGroupColor, TabGroupId, TabId
 use crate::timemachine::ask::Ask;
 use crate::updater::UpdateChannel;
 use crate::userscripts::UserScriptRule;
-use crate::vault::{ContactProfile, DocumentEntry, PasswordEntry, PaymentMethod};
+use crate::vault::{ContactProfile, DocumentEntry, PasswordEntry, PaymentMethod, SecretKind};
 
 /// Which web view a message came from (set by Rust, not by the page).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -542,8 +542,12 @@ pub enum IpcMessage {
     VaultWipeAll {
         confirm: String,
     },
-    CopySecret {
-        text: String,
+    /// The secret of one entry, for the page or, with `copy`, only for the clipboard.
+    VaultSecret {
+        kind: SecretKind,
+        id: i64,
+        #[serde(default)]
+        copy: bool,
     },
     // --- top bar + overlay --------------------------------------------------
     /// Omnibox / search box / suggestion submission.
@@ -1145,7 +1149,7 @@ impl IpcMessage {
             | Self::DetectBrowsers
             | Self::PreviewBrowser { .. }
             | Self::VaultList
-            | Self::CopySecret { .. }
+            | Self::VaultSecret { .. }
             | Self::ExportTheme { .. }
             | Self::OpenDefaultApps
             | Self::CheckForUpdates
@@ -1417,7 +1421,7 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::VaultSaveDocument { .. }
                 | M::VaultDeleteDocument { .. }
                 | M::VaultWipeAll { .. }
-                | M::CopySecret { .. }
+                | M::VaultSecret { .. }
                 | M::UninstallApp { .. }
         ),
         Capability::History => {
@@ -1487,7 +1491,7 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::VaultClearPasswords { .. }
                 | M::VaultExportPasswordsCsv
                 | M::VaultImportPasswordsCsv { .. }
-                | M::CopySecret { .. }
+                | M::VaultSecret { .. }
                 | M::OpenPage { .. }
         ),
         Capability::ErrorPage => {
@@ -1938,7 +1942,8 @@ mod tests {
             r#"{"cmd":"vaultImportPasswordsCsv","csv":"url,username,password"}"#,
             r#"{"cmd":"vaultClearPasswords","confirm":"DELETE"}"#,
             r#"{"cmd":"vaultWipeAll","confirm":"RESET"}"#,
-            r#"{"cmd":"copySecret","text":"s3cr3t"}"#,
+            r#"{"cmd":"vaultSecret","kind":"password","id":1,"copy":true}"#,
+            r#"{"cmd":"vaultSecret","kind":"payment","id":1}"#,
             r#"{"cmd":"setAutostart","enabled":true}"#,
             r#"{"cmd":"pickDownloadFolder"}"#,
             r#"{"cmd":"useOpenPagesForStartup"}"#,

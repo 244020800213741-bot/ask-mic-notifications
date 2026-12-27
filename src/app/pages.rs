@@ -30,7 +30,7 @@ use crate::storage::{
 use crate::tabs::{Placement, TabId};
 use crate::uninstaller::{self, UninstallError};
 use crate::userscripts::UserScriptRule;
-use crate::vault::{ContactProfile, DocumentEntry, OpenError, PasswordEntry, PaymentMethod, Vault, VaultCounts};
+use crate::vault::{SecretKind, ContactProfile, DocumentEntry, OpenError, PasswordEntry, PaymentMethod, Vault, VaultCounts};
 
 /// History entries per page (the History page loads more on scroll).
 pub(super) const HISTORY_PAGE: usize = 100;
@@ -75,6 +75,17 @@ pub(super) fn record_json(record: &DownloadRecord) -> serde_json::Value {
 enum DownloadRef {
     Session(u64),
     Stored(i64),
+}
+
+/// An entry of the vault for the list of a page: whether it has a secret, never which.
+fn without_secret(entry: &impl serde::Serialize, field: &str) -> serde_json::Value {
+    let mut entry = json!(entry);
+    if let Some(fields) = entry.as_object_mut() {
+        let secret = fields.remove(field);
+        let has = secret.as_ref().and_then(|s| s.as_str()).is_some_and(|s| !s.is_empty());
+        fields.insert("hasSecret".into(), has.into());
+    }
+    entry
 }
 
 fn export_result(kind: &str, saved: std::io::Result<PathBuf>) -> serde_json::Value {
@@ -2016,6 +2027,7 @@ impl Browser {
             })?;
             self.vault = Some(opened);
         }
+        self.vault_used = Instant::now();
         self.vault.as_ref().ok_or_else(String::new)
     }
 
@@ -2098,14 +2110,15 @@ impl Browser {
             let counts = v.counts();
             let saved = counts.passwords + if all { counts.payments + counts.contacts + counts.documents } else { 0 };
             let read = passwords.len() + payments.len() + contacts.len() + documents.len();
+            // The page asks for each secret when the person wants to see it.
             Ok(json!({
                 "type": "vaultData",
                 "ok": true,
                 "isPrivate": is_private,
-                "passwords": passwords,
-                "payments": payments,
+                "passwords": passwords.iter().map(|e| without_secret(e, "password")).collect::<Vec<_>>(),
+                "payments": payments.iter().map(|e| without_secret(e, "number")).collect::<Vec<_>>(),
                 "contacts": contacts,
-                "documents": documents,
+                "documents": documents.iter().map(|e| without_secret(e, "number")).collect::<Vec<_>>(),
                 "counts": counts,
                 "damaged": saved > read,
             }))
@@ -2122,7 +2135,7 @@ impl Browser {
         }
         let payload = match self.with_vault(|v| Ok((v.save_password(&entry)?, v.counts()))) {
             Ok((saved, counts)) => {
-                json!({ "type": "vaultSaved", "kind": "password", "ok": true, "entry": saved, "counts": counts })
+                json!({ "type": "vaultSaved", "kind": "password", "ok": true, "entry": without_secret(&saved, "password"), "counts": counts })
             }
             Err(e) => json!({ "type": "vaultSaved", "kind": "password", "ok": false, "error": e }),
         };
@@ -2170,7 +2183,16 @@ impl Browser {
         }
         let csv = self.with_vault(Vault::export_passwords_csv).map_err(std::io::Error::other);
         let marked = csv.as_ref().map_or(0, |(_, marked)| *marked);
-        let saved = csv.and_then(|(csv, _)| self.save_export("passwords.csv", csv.as_bytes(), true));
+        // Everybody who can read the file can read them: the person chooses the place.
+        let saved = match csv {
+            Err(e) => Err(e),
+            Ok((csv, _)) => {
+                let folder = downloads::download_dir(&self.config.downloads.folder);
+                let folder = folder.is_dir().then_some(folder.as_path());
+                let Some(path) = self.views.pick_save_file(folder, "passwords.csv") else { return };
+                downloads::save_secret(&path, csv.as_bytes()).map(|()| path)
+            }
+        };
         let mut answer = export_result("vaultExportResult", saved);
         answer["marked"] = marked.into();
         self.send_to_page(tab, cap, &answer);
@@ -2203,7 +2225,7 @@ impl Browser {
         }
         let payload = match self.with_vault(|v| Ok((v.save_payment(&entry)?, v.counts()))) {
             Ok((saved, counts)) => {
-                json!({ "type": "vaultSaved", "kind": "payment", "ok": true, "entry": saved, "counts": counts })
+                json!({ "type": "vaultSaved", "kind": "payment", "ok": true, "entry": without_secret(&saved, "number"), "counts": counts })
             }
             Err(e) => json!({ "type": "vaultSaved", "kind": "payment", "ok": false, "error": e }),
         };
@@ -2255,7 +2277,7 @@ impl Browser {
         }
         let payload = match self.with_vault(|v| Ok((v.save_document(&entry)?, v.counts()))) {
             Ok((saved, counts)) => {
-                json!({ "type": "vaultSaved", "kind": "document", "ok": true, "entry": saved, "counts": counts })
+                json!({ "type": "vaultSaved", "kind": "document", "ok": true, "entry": without_secret(&saved, "number"), "counts": counts })
             }
             Err(e) => json!({ "type": "vaultSaved", "kind": "document", "ok": false, "error": e }),
         };
@@ -2312,10 +2334,24 @@ impl Browser {
         self.send_to_page(tab, cap, &payload);
     }
 
-    pub(super) fn copy_secret(&mut self, tab: TabId, cap: Capability, text: String) {
-        if !matches!(cap, Capability::Settings | Capability::Passwords) {
+    /// The page of the passwords has only passwords, Settings has all.
+    pub(super) fn vault_secret(&mut self, tab: TabId, cap: Capability, kind: SecretKind, id: i64, copy: bool) {
+        if cap != Capability::Settings && !(cap == Capability::Passwords && kind == SecretKind::Password) {
             return;
         }
+        match self.with_vault(|v| v.secret(kind, id)) {
+            Ok(Some(secret)) if copy => self.copy_secret(tab, cap, secret),
+            answer => {
+                let error = answer.as_ref().err().cloned();
+                let secret = answer.ok().flatten();
+                let ok = secret.is_some();
+                let answer = json!({ "type": "vaultSecret", "ok": ok, "kind": kind, "id": id, "secret": secret, "error": error });
+                self.send_to_page(tab, cap, &answer);
+            }
+        }
+    }
+
+    fn copy_secret(&mut self, tab: TabId, cap: Capability, text: String) {
         if !platform::copy_secret(&self.views.window, &text) {
             tracing::warn!("could not write to the clipboard");
             let failed = json!({ "type": "secretCopied", "ok": false });
@@ -2446,6 +2482,19 @@ fn finish_job(db_id: i64, item: &DownloadItem) -> Job {
 mod tests {
     use super::*;
     use crate::branding;
+
+    #[test]
+    fn a_list_says_that_there_is_a_secret_and_not_which() {
+        let entry = |password: &str| crate::vault::PasswordEntry {
+            username: "ana".into(),
+            password: password.into(),
+            ..Default::default()
+        };
+        let sent = without_secret(&entry("s3cret"), "password");
+        assert!(!sent.to_string().contains("s3cret"));
+        assert_eq!((&sent["username"], &sent["hasSecret"]), (&json!("ana"), &json!(true)));
+        assert_eq!(without_secret(&entry(""), "password")["hasSecret"], false);
+    }
 
     #[test]
     fn download_ids_are_parsed_strictly() {

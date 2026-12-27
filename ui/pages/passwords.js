@@ -12,6 +12,7 @@
   var entries = [];
   var text = "";
   var editingId = 0;
+  var asked = {};
   var toastTimer = null;
 
   var searchInput = $("pw-search");
@@ -136,12 +137,18 @@
   // Form & List Rendering
   // ------------------------------------------------------------------
 
-  function openForm(entry) {
+  /// Secrets come one at a time, when they are asked for.
+  function askSecret(id, then) {
+    asked[id] = then;
+    MB.send({ cmd: "vaultSecret", kind: "password", id: id });
+  }
+
+  function openForm(entry, secret) {
     if (isPrivate) return;
     editingId = entry ? entry.id : 0;
     originInput.value = entry ? (entry.origin || "") : "";
     userInput.value = entry ? (entry.username || "") : "";
-    passInput.value = entry ? (entry.password || "") : "";
+    passInput.value = secret || "";
     passInput.type = "password";
     passToggle.textContent = MB.t("settings.autofill.reveal");
     noteInput.value = entry ? (entry.note || "") : "";
@@ -188,15 +195,20 @@
 
     var shown = false;
     var actions = el("span", "row-actions");
-    var reveal = L.iconButton("eye", "settings.autofill.reveal", function () { show(!shown); });
+    var reveal = L.iconButton("eye", "settings.autofill.reveal", function () {
+      if (shown) show(false);
+      else askSecret(item.id, function (value) { show(true, value); });
+    });
     var copy = L.iconButton("copy", "settings.autofill.copy", function () {
-      if (!item.password) return;
-      MB.send({ cmd: "copySecret", text: item.password });
+      MB.send({ cmd: "vaultSecret", kind: "password", id: item.id, copy: true });
       copy.replaceChildren(L.icon("check"));
       clearTimeout(copy._t);
       copy._t = setTimeout(function () { copy.replaceChildren(L.icon("copy")); }, 1400);
     });
-    var edit = L.iconButton("edit", "settings.autofill.edit", function () { openForm(item); });
+    var edit = L.iconButton("edit", "settings.autofill.edit", function () {
+      if (!item.hasSecret) return openForm(item);
+      askSecret(item.id, function (value) { openForm(item, value); });
+    });
     var remove = L.iconButton("trash", "settings.autofill.delete", function () {
       openModal({
         title: MB.t("modal.deleteItemTitle", { name: host }),
@@ -206,12 +218,13 @@
       });
     });
     edit.disabled = remove.disabled = isPrivate;
+    reveal.disabled = copy.disabled = !item.hasSecret;
     [reveal, copy, edit, remove].forEach(function (b) { actions.appendChild(b); });
     node.appendChild(actions);
 
-    function show(on) {
+    function show(on, value) {
       shown = on;
-      secret.textContent = on ? (item.password || "") : "••••••••••";
+      secret.textContent = on ? value : item.hasSecret ? "••••••••••" : "";
       secret.classList.toggle("revealed", on);
       reveal.title = MB.t(on ? "settings.autofill.hide" : "settings.autofill.reveal");
       reveal.setAttribute("aria-label", reveal.title);
@@ -408,6 +421,14 @@
       } else {
         toast(MB.t("settings.migration.exportFailed", { error: msg.error || "" }));
       }
+      return;
+    }
+
+    if (msg.type === "vaultSecret") {
+      var then = asked[msg.id];
+      delete asked[msg.id];
+      if (msg.ok && then) then(msg.secret);
+      else if (!msg.ok) toast(msg.error || MB.t("settings.autofill.actionFailed"));
       return;
     }
 

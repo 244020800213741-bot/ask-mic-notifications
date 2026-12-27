@@ -2132,12 +2132,14 @@
 
   // One entry per tab. `fields`: [id suffix, label key, entry key, attributes].
   // `read` turns trimmed form values into an entry, or names the field to fix.
-  // `row` describes an entry in the list; `secret` can be shown and copied.
+  // `row` describes an entry in the list. Its secret (`secret` names the field) is asked for when the
+  // person shows, copies or edits it.
   var VAULT = {
     passwords: {
       kind: "password",
       cmd: "Password",
       prefix: "vp",
+      secret: "password",
       fields: [
         ["origin", "siteUrl", "origin", { placeholder: "https://example.com" }],
         ["username", "username", "username", {}],
@@ -2152,13 +2154,14 @@
       search: ["origin", "username", "note"],
       row: function (item) {
         var host = MB.hostOf(item.origin) || item.origin || "";
-        return { site: item.origin, title: host, sub: item.username, note: item.note, secret: item.password };
+        return { site: item.origin, title: host, sub: item.username, note: item.note };
       },
     },
     payments: {
       kind: "payment",
       cmd: "Payment",
       prefix: "vpay",
+      secret: "number",
       fields: [
         ["nickname", "cardNickname", "nickname", {}],
         ["holder", "cardholder", "cardholder", {}],
@@ -2188,7 +2191,6 @@
           title: item.nickname || item.cardholder || masked,
           sub: [item.brand, masked].filter(Boolean).join(" "),
           note: expiry && MB.t("settings.autofill.expiresOn", { date: expiry }),
-          secret: item.number,
           copyOnly: true,
         };
       },
@@ -2221,6 +2223,7 @@
       kind: "document",
       cmd: "Document",
       prefix: "vdoc",
+      secret: "number",
       fields: [
         ["label", "docLabel", "label", {}],
         ["type", "docType", "docType", {}],
@@ -2241,7 +2244,6 @@
           title: item.label || item.docType || "",
           sub: [item.label && item.docType, item.country, item.expiresAt && MB.t("settings.autofill.expiresOn", { date: item.expiresAt })].filter(Boolean).join(", "),
           note: item.notes,
-          secret: item.number,
         };
       },
     },
@@ -2257,7 +2259,20 @@
     var panes = {}; // built the first time their tab opens
     var entries = {};
     var counts = {};
+    var asked = {};
     VAULT_TABS.forEach(function (tab) { entries[tab] = []; });
+
+    function askSecret(kind, id, then) {
+      asked[kind + id] = then;
+      MB.send({ cmd: "vaultSecret", kind: kind, id: id });
+    }
+
+    handlers.vaultSecret = function (msg) {
+      var then = asked[msg.kind + msg.id];
+      delete asked[msg.kind + msg.id];
+      if (msg.ok && then) then(msg.secret);
+      else if (!msg.ok) toast(msg.error || MB.t("settings.autofill.actionFailed"));
+    };
 
     [0, 15, 30, 60].forEach(function (secs) {
       var option = el("option");
@@ -2367,9 +2382,10 @@
         inputs[spec.fields[0][0]].focus();
       }
 
-      // Secrets never linger in a hidden form.
+      // Secrets never linger in a hidden form, and a saved one is no longer the one that is shown.
       function closeForm() {
         editing = 0;
+        revealed = {};
         form.hidden = true;
         spec.fields.forEach(function (field) { inputs[field[0]].value = ""; });
       }
@@ -2389,25 +2405,36 @@
         var text = el("div", "text");
         text.appendChild(el("div", "label", info.title));
         if (info.sub) text.appendChild(el("div", "hint", info.sub));
-        if (info.secret && revealed[item.id]) text.appendChild(el("div", "hint secret", info.secret));
+        if (revealed[item.id]) text.appendChild(el("div", "hint secret", revealed[item.id]));
         if (info.note) text.appendChild(el("div", "hint", info.note));
         row.appendChild(text);
 
         var tools = el("div", "row-tools");
-        if (info.secret && !info.copyOnly) {
+        if (item.hasSecret && !info.copyOnly) {
           tools.appendChild(iconButton(revealed[item.id] ? "hide" : "show", revealed[item.id] ? "settings.autofill.hide" : "settings.autofill.reveal", function () {
-            revealed[item.id] = !revealed[item.id];
-            var next = buildRow(item);
-            row.replaceWith(next);
-            next.querySelector(".row-action").focus();
+            var show = function (value) {
+              revealed[item.id] = value;
+              var next = buildRow(item);
+              row.replaceWith(next);
+              next.querySelector(".row-action").focus();
+            };
+            if (revealed[item.id]) show(null);
+            else askSecret(spec.kind, item.id, show);
           }));
         }
-        if (info.secret) {
+        if (item.hasSecret) {
           tools.appendChild(iconButton("copy", "settings.autofill.copy", function () {
-            MB.send({ cmd: "copySecret", text: info.secret });
+            MB.send({ cmd: "vaultSecret", kind: spec.kind, id: item.id, copy: true });
           }));
         }
-        var edit = iconButton("edit", "settings.autofill.edit", function () { openForm(item); });
+        var edit = iconButton("edit", "settings.autofill.edit", function () {
+          if (!item.hasSecret) return openForm(item);
+          askSecret(spec.kind, item.id, function (value) {
+            var whole = Object.assign({}, item);
+            whole[spec.secret] = value;
+            openForm(whole);
+          });
+        });
         var remove = iconButton("remove", "settings.autofill.delete", function () {
           confirmAction({
             title: MB.t("modal.deleteItemTitle", { name: info.title }),

@@ -14,6 +14,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use aes_gcm::aead::rand_core::RngCore;
 use serde::Serialize;
 
 use crate::downloader::{SpeedTracker, part_path_for};
@@ -256,6 +257,22 @@ pub fn save_new(dir: &Path, file_name: &str, bytes: &[u8], secret: bool) -> io::
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Write a file that only this person may read, also over the one that is there. For a place that the
+/// person has just chosen in a dialog.
+pub fn save_secret(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let name = path.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
+    let mut hidden = std::ffi::OsString::from(".");
+    hidden.push(name);
+    let beside = path.with_file_name(hidden).with_extension(format!("{:016x}.tmp", aes_gcm::aead::OsRng.next_u64()));
+    let written = create_new(&beside, true)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+        .and_then(|()| std::fs::rename(&beside, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    written
 }
 
 /// Make sure that files can be saved in `dir`, creating it if it is missing.
@@ -816,6 +833,22 @@ mod tests {
         std::fs::write(dir.path().join("file"), "x").unwrap();
         assert!(prepare_folder(&dir.path().join("file")).is_err());
         assert!(prepare_folder(&dir.path().join("file/inside")).is_err());
+    }
+
+    #[test]
+    fn a_secret_file_replaces_the_one_that_was_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("passwords.csv");
+        std::fs::write(&path, "an older and longer one").unwrap();
+        save_secret(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "nothing is left beside it");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(save_secret(&dir.path().join("missing/passwords.csv"), b"x").is_err());
     }
 
     #[test]

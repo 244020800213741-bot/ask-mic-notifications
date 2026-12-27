@@ -116,6 +116,15 @@ pub struct DocumentEntry {
     pub created_at: i64,
 }
 
+/// Which entries have something that the lists leave out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SecretKind {
+    Password,
+    Payment,
+    Document,
+}
+
 /// Item counts across all four vault categories.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -379,6 +388,16 @@ impl Vault {
         // Someone who can write to the file can change the column, but not what is encrypted.
         found.retain(|p| autofill::origin_matches(&p.origin, page_url));
         Ok(found)
+    }
+
+    /// What is secret in one entry. `None` when it is gone or has none.
+    pub fn secret(&self, kind: SecretKind, id: i64) -> Result<Option<String>, String> {
+        let found = match kind {
+            SecretKind::Password => self.list_passwords()?.into_iter().find(|e| e.id == id).map(|e| e.password),
+            SecretKind::Payment => self.list_payments()?.into_iter().find(|e| e.id == id).map(|e| e.number),
+            SecretKind::Document => self.list_documents()?.into_iter().find(|e| e.id == id).map(|e| e.number),
+        };
+        Ok(found.filter(|secret| !secret.is_empty()))
     }
 
     fn passwords(&self, origin: Option<&str>) -> Result<Vec<PasswordEntry>, String> {
@@ -1998,6 +2017,22 @@ Site,https://brave.com/login,user1,pass1,note1\n";
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].username, "bob");
         assert_eq!(list[0].password, "dpapi-protected-secret");
+    }
+
+    #[test]
+    fn a_secret_is_given_by_kind_and_number() {
+        let dir = tempdir().expect("tempdir");
+        let vault = Vault::open_in(dir.path(), false, None).expect("open");
+        let entry = PasswordEntry { origin: "https://a.test".into(), password: "s3cret".into(), ..Default::default() };
+        let password = vault.save_password(&entry).expect("save").id;
+        let empty = vault.save_password(&PasswordEntry { origin: "https://b.test".into(), ..Default::default() });
+        let card = vault.save_payment(&PaymentMethod { number: "4242424242424242".into(), ..Default::default() });
+        let card = card.expect("save").id;
+
+        assert_eq!(vault.secret(SecretKind::Password, password).expect("read").as_deref(), Some("s3cret"));
+        assert_eq!(vault.secret(SecretKind::Payment, card).expect("read").as_deref(), Some("4242424242424242"));
+        assert_eq!(vault.secret(SecretKind::Password, card).expect("read"), None, "the kind counts too");
+        assert_eq!(vault.secret(SecretKind::Password, empty.expect("save").id).expect("read"), None);
     }
 
     #[test]
