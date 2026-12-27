@@ -84,23 +84,44 @@ mod unix {
 mod windows_pipe {
     use std::fs::File;
     use std::io::{self, Read, Write};
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use windows::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE};
-    use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+    use aes_gcm::aead::OsRng;
+    use aes_gcm::aead::rand_core::RngCore;
+    use windows::Win32::Foundation::{
+        ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, LocalFree,
+    };
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+        SE_KERNEL_OBJECT,
+    };
+    use windows::Win32::Security::{
+        GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+    };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
         PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe,
     };
-    use windows::core::HSTRING;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::{HSTRING, PWSTR};
+
+    /// The name of the pipe, in the folder of the profile. Pipes have one list for the whole computer:
+    /// another person could take a name that they can guess, and get the addresses that are opened.
+    const NAME_FILE: &str = "instance.pipe";
 
     /// How long the pipe may be busy: for a moment after each connection, until there is a new end.
     const BUSY_LIMIT: Duration = Duration::from_millis(250);
 
     pub struct InstanceListener {
         name: HSTRING,
+        who: OnlyMe,
         /// The pipe end the next copy connects to.
         next: File,
     }
@@ -144,18 +165,101 @@ mod windows_pipe {
         }
     }
 
-    fn pipe_name(profile: &Path) -> String {
-        format!(r"\\.\pipe\{}", super::channel_name(profile))
+    fn new_name() -> String {
+        format!("{}-{:016x}{:016x}", crate::branding::APP_ID, OsRng.next_u64(), OsRng.next_u64())
     }
 
-    fn create_pipe(name: &HSTRING, first: bool) -> io::Result<File> {
+    fn pipe_path(name: &str) -> String {
+        format!(r"\\.\pipe\{name}")
+    }
+
+    /// The account of a security id as Windows writes it, `S-1-5-21-…`.
+    ///
+    /// # Safety
+    /// `sid` is valid.
+    unsafe fn account(sid: PSID) -> io::Result<String> {
+        let mut text = PWSTR::null();
+        // SAFETY: the text belongs to us and is freed once it was copied.
+        unsafe {
+            ConvertSidToStringSidW(sid, &mut text)?;
+            let account = text.to_string();
+            LocalFree(Some(HLOCAL(text.0.cast())));
+            account.map_err(io::Error::other)
+        }
+    }
+
+    /// The account that this process runs as.
+    fn own_account() -> io::Result<String> {
+        let mut token = HANDLE::default();
+        // As large as an id can be, and laid out for the structure in front of it.
+        let mut user = [0u64; 32];
+        let mut size = 0;
+        // SAFETY: the handle gets one owner; the buffer is as large as it says and outlives its pointers.
+        unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+            let _token = OwnedHandle::from_raw_handle(token.0);
+            let (buffer, length) = (user.as_mut_ptr().cast(), size_of_val(&user) as u32);
+            GetTokenInformation(token, TokenUser, Some(buffer), length, &mut size)?;
+            account((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid)
+        }
+    }
+
+    /// Whose pipe this is. Nobody can make one that belongs to another person.
+    fn owner(pipe: &File) -> io::Result<String> {
+        let (mut sid, mut descriptor) = (PSID::default(), PSECURITY_DESCRIPTOR::default());
+        // SAFETY: an open handle; `sid` points into the descriptor, which is freed after its last use.
+        unsafe {
+            let handle = HANDLE(pipe.as_raw_handle());
+            let what = OWNER_SECURITY_INFORMATION;
+            GetSecurityInfo(handle, SE_KERNEL_OBJECT, what, Some(&mut sid), None, None, None, Some(&mut descriptor))
+                .ok()?;
+            let owner = account(sid);
+            LocalFree(Some(HLOCAL(descriptor.0)));
+            owner
+        }
+    }
+
+    /// Lets the person use what is made with it, and nobody else.
+    struct OnlyMe(PSECURITY_DESCRIPTOR);
+
+    // SAFETY: memory that nothing changes, freed once.
+    unsafe impl Send for OnlyMe {}
+
+    impl OnlyMe {
+        fn new() -> io::Result<Self> {
+            let me = own_account()?;
+            let rules = HSTRING::from(format!("O:{me}D:P(A;;GA;;;{me})"));
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            // SAFETY: the text outlives the call, and the descriptor is freed with `self`.
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(&rules, SDDL_REVISION_1, &mut descriptor, None)?;
+            }
+            Ok(Self(descriptor))
+        }
+    }
+
+    impl Drop for OnlyMe {
+        fn drop(&mut self) {
+            // SAFETY: Windows made it for us with `LocalAlloc`.
+            unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
+        }
+    }
+
+    fn create_pipe(name: &HSTRING, who: &OnlyMe, first: bool) -> io::Result<File> {
         let mut access = PIPE_ACCESS_DUPLEX;
         if first {
             access |= FILE_FLAG_FIRST_PIPE_INSTANCE;
         }
         let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-        // SAFETY: `name` outlives the call; the default security lets only this user write.
-        let handle = unsafe { CreateNamedPipeW(name, access, mode, PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, None) };
+        let security = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: who.0.0,
+            bInheritHandle: false.into(),
+        };
+        // SAFETY: `name`, `security` and what it points to outlive the call.
+        let handle = unsafe {
+            CreateNamedPipeW(name, access, mode, PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, Some(&security))
+        };
         if handle.is_invalid() {
             return Err(io::Error::last_os_error());
         }
@@ -165,9 +269,12 @@ mod windows_pipe {
 
     impl InstanceListener {
         pub fn bind(profile: &Path) -> io::Result<Self> {
-            let name = HSTRING::from(pipe_name(profile));
-            let next = create_pipe(&name, true)?;
-            Ok(Self { name, next })
+            let (name, who) = (new_name(), OnlyMe::new()?);
+            let path = HSTRING::from(pipe_path(&name));
+            let next = create_pipe(&path, &who, true)?;
+            // Only now can another copy find it.
+            crate::owner_only::create_file(&profile.join(NAME_FILE))?.write_all(name.as_bytes())?;
+            Ok(Self { name: path, who, next })
         }
 
         pub fn accept(&mut self) -> io::Result<InstanceStream> {
@@ -178,26 +285,58 @@ mod windows_pipe {
             {
                 return Err(e.into());
             }
-            let next = create_pipe(&self.name, false)?;
+            let next = create_pipe(&self.name, &self.who, false)?;
             Ok(InstanceStream(std::mem::replace(&mut self.next, next)))
         }
     }
 
     pub fn connect_instance(profile: &Path) -> io::Result<InstanceStream> {
-        let name = pipe_name(profile);
+        let name = std::fs::read_to_string(profile.join(NAME_FILE))?;
+        // It is a name and not the path of something else.
+        if !name.starts_with(crate::branding::APP_ID) || name.contains(['\\', '/']) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let deadline = Instant::now() + BUSY_LIMIT;
+        // The other side may see who we are, and not act as us.
+        let mut options = File::options();
+        options.read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION.0);
         loop {
-            match File::options().read(true).write(true).open(&name) {
+            match options.open(pipe_path(&name)) {
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
+                Ok(pipe) if owner(&pipe)? != own_account()? => return Err(io::ErrorKind::PermissionDenied.into()),
                 result => return result.map(InstanceStream),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_pipe_is_ours_and_its_name_is_only_in_the_profile() {
+            let dir = tempfile::tempdir().unwrap();
+            let name = || std::fs::read_to_string(dir.path().join(NAME_FILE)).unwrap();
+            let first = InstanceListener::bind(dir.path()).unwrap();
+            let old = name();
+            assert_eq!(owner(&first.next).unwrap(), own_account().unwrap());
+            assert!(own_account().unwrap().starts_with("S-1-"));
+            assert!(connect_instance(dir.path()).is_ok());
+            drop(first);
+            let _second = InstanceListener::bind(dir.path()).unwrap();
+            assert_ne!(name(), old, "nobody can take the name before us");
+            for odd in ["", "other", "..\\pipe\\x"] {
+                std::fs::write(dir.path().join(NAME_FILE), odd).unwrap();
+                assert!(connect_instance(dir.path()).is_err(), "{odd}");
             }
         }
     }
 }
 
-/// A name for the channel that is different for every profile.
+/// A name for the socket that is different for every profile.
+#[cfg(unix)]
 fn channel_name(profile: &std::path::Path) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
