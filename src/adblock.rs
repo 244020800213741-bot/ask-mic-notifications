@@ -2472,7 +2472,7 @@ impl AdBlocker {
         let block = self.with_engine(|e| e.should_block(url, source_url, kind)).unwrap_or(false);
         if block {
             self.blocked_network.set(self.blocked_network.get().saturating_add(1));
-            tracing::debug!("blocked {url}");
+            tracing::debug!("blocked {}", crate::navigation::redact_url_for_log(url));
         }
         block
     }

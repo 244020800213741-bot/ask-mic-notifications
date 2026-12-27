@@ -254,7 +254,9 @@ fn main() {
         tracing::warn!("still running as administrator: {e}");
     }
     if !unknown.is_empty() {
-        tracing::warn!("ignored arguments: {}", unknown.join(" "));
+        // An address with its keys can be among them.
+        let named: Vec<_> = unknown.iter().map(|arg| arg.split(['?', '#']).next().unwrap_or_default()).collect();
+        tracing::warn!("ignored arguments: {}", named.join(" "));
     }
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();

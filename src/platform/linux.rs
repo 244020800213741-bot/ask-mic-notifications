@@ -1384,19 +1384,7 @@ impl Engine {
 
         // Permission guard: silently deny invasive permission requests when enabled, else ask.
         // (WebKitGTK has no prompt of its own: what nobody answers is refused.)
-        let privacy_policy = Rc::clone(&hooks.privacy_policy);
-        let text = Rc::clone(&hooks.text);
-        let answers = Rc::clone(&self.permissions);
-        wv.connect_permission_request(move |wv, request| {
-            // The engine decides the rest: the pointer lock of games works, the others are refused.
-            let Some(question) = permission_question(request) else { return false };
-            if (privacy_policy)().clipboard_permissions_guard {
-                request.deny();
-            } else {
-                ask_permission(wv, request, question, &text, &answers);
-            }
-            true
-        });
+        guard_permissions(&wv, &hooks, &self.permissions);
 
         // Our own error page on TLS or load errors.
         // WebKit has no ids for loads: count the ones that start. It reports the main frame only.
@@ -1542,8 +1530,8 @@ impl Engine {
         wv.connect_close(move |_| signal(TabSignal::CloseRequested));
 
         // New windows: links open as tabs; scripted popups get a real window.
-        let (signal, text) = (Rc::clone(&hooks.signal), Rc::clone(&hooks.text));
-        wv.connect_create(move |wv, action| on_create(wv, action, &signal, &text));
+        let answers = Rc::clone(&self.permissions);
+        wv.connect_create(move |wv, action| on_create(wv, action, &hooks, &answers));
     }
 
     /// Re-evaluate the content filter on every tab (blocker switched on/off, a
@@ -1711,37 +1699,89 @@ fn swipe_when_used(wv: &webkit2gtk::WebView) {
     });
 }
 
+fn guard_permissions(wv: &webkit2gtk::WebView, hooks: &TabHooks, answers: &PermissionAnswers) {
+    let (policy, text, answers) = (Rc::clone(&hooks.privacy_policy), Rc::clone(&hooks.text), Rc::clone(answers));
+    wv.connect_permission_request(move |wv, request| {
+        // The engine decides the rest: the pointer lock of games works, the others are refused.
+        let Some(question) = permission_question(request) else { return false };
+        if (policy)().clipboard_permissions_guard {
+            request.deny();
+        } else {
+            ask_permission(wv, request, question, &text, &answers);
+        }
+        true
+    });
+}
+
 /// `create` signal: `target="_blank"` links become tabs; `window.open()`
 /// becomes a small window if the page asked for a sized popup (sign-in
 /// flows), otherwise a tab.
 fn on_create(
     opener: &webkit2gtk::WebView,
     action: &webkit2gtk::NavigationAction,
-    signal: &Rc<dyn Fn(TabSignal)>,
-    text: &Rc<dyn Fn(&str) -> String>,
+    hooks: &TabHooks,
+    answers: &PermissionAnswers,
 ) -> Option<gtk::Widget> {
     let action = action.clone();
     let url = action.request().and_then(|r| r.uri()).map(|u| u.to_string()).unwrap_or_default();
     if action.navigation_type() == NavigationType::LinkClicked {
         if !url.is_empty() {
-            signal(TabSignal::OpenTab(url));
+            (hooks.signal)(TabSignal::OpenTab(url));
         }
         return None;
     }
-    Some(create_popup(opener, Rc::clone(signal), Rc::clone(text), url).upcast())
+    if !crate::navigation::may_open_window(&url) {
+        return None;
+    }
+    Some(create_popup(opener, hooks.clone(), Rc::clone(answers), url).upcast())
 }
 
 /// A scripted popup. It shares the opener's web process (and content filter),
 /// so `window.opener` keeps working. Shown once WebKit knows the requested
 /// window features; a plain `window.open(url)` turns into a tab instead.
+///
+/// It has no address bar, so its title starts with the site, and permissions, messages and
+/// certificates are treated as in a tab.
 fn create_popup(
     opener: &webkit2gtk::WebView,
-    signal: Rc<dyn Fn(TabSignal)>,
-    text: Rc<dyn Fn(&str) -> String>,
+    hooks: TabHooks,
+    answers: PermissionAnswers,
     requested: String,
 ) -> webkit2gtk::WebView {
     let popup = webkit2gtk::WebView::with_related_view(opener);
-    linux_chooser::attach(&popup, Rc::clone(&text));
+    linux_chooser::attach(&popup, Rc::clone(&hooks.text));
+    guard_permissions(&popup, &hooks, &answers);
+    limit_dialogs(&popup, &hooks);
+    let text = Rc::clone(&hooks.text);
+    popup.connect_load_failed_with_tls_errors(move |popup, url, _, _| {
+        let host = crate::navigation::host_of(url).unwrap_or_default();
+        let part = |key: &str| glib::markup_escape_text(&text(key).replace("{host}", &host)).to_string();
+        let (title, body) = (part("errorPage.certTitle"), part("errorPage.certBody"));
+        let page = format!(
+            "<!doctype html><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light dark\">\
+             <title>{title}</title><body style=\"font:15px sans-serif;margin:32px;line-height:1.5\">\
+             <h1 style=\"font-size:20px\">{title}</h1><p>{body}</p>"
+        );
+        popup.load_alternate_html(&page, url, None);
+        true
+    });
+    // The address of a load that has shown nothing yet would name a site next to the page of another.
+    let shown = Rc::new(RefCell::new(String::new()));
+    let name = move |popup: &webkit2gtk::WebView, shown: &str| {
+        if let Some(window) = popup.toplevel().and_then(|w| w.downcast::<gtk::Window>().ok()) {
+            window.set_title(&crate::navigation::window_title(shown, popup.title().as_deref().unwrap_or("")));
+        }
+    };
+    let address = Rc::clone(&shown);
+    popup.connect_load_changed(move |popup, event| {
+        if event == LoadEvent::Committed {
+            address.replace(popup.uri().unwrap_or_default().to_string());
+            name(popup, &address.borrow());
+        }
+    });
+    let address = Rc::clone(&shown);
+    popup.connect_title_notify(move |popup| name(popup, &address.borrow()));
+    let signal = Rc::clone(&hooks.signal);
     let toplevel = opener.toplevel().and_then(|w| w.downcast::<gtk::Window>().ok());
     let opener_size = (opener.allocated_width(), opener.allocated_height());
     let tab_signal = Rc::clone(&signal);
@@ -1781,14 +1821,13 @@ fn create_popup(
         window.add(popup);
         let w = window.clone();
         popup.connect_close(move |_| w.close());
-        let w = window.clone();
-        popup.connect_title_notify(move |p| w.set_title(p.title().as_deref().unwrap_or("")));
+        name(popup, &shown.borrow());
         window.show_all();
         tab_signal(TabSignal::PopupOpened);
     });
     // Nested popups from the popup itself.
-    decide_navigation_of(&popup, Rc::new(|url| !crate::protocol::is_internal(url)), Rc::clone(&signal));
-    popup.connect_create(move |p, action| on_create(p, action, &signal, &text));
+    decide_navigation_of(&popup, Rc::new(|url| !crate::protocol::is_internal(url)), signal);
+    popup.connect_create(move |p, action| on_create(p, action, &hooks, &answers));
     popup
 }
 

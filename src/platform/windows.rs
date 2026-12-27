@@ -2517,7 +2517,8 @@ fn attach(
                     let ctype = get_response_header(&headers, "Content-Type");
                     if is_download_response(disp.as_deref(), ctype.as_deref()) {
                         tracing::debug!(
-                            "download response detected pre-abort: uri={req_uri} disp={disp:?} ctype={ctype:?}"
+                            "download response detected pre-abort: uri={} disp={disp:?} ctype={ctype:?}",
+                            crate::navigation::redact_url_for_log(&req_uri)
                         );
                         let mut recent = recent_downloads_resp.borrow_mut();
                         recent.retain(|(_, at)| now.saturating_duration_since(*at) <= Duration::from_secs(5));
@@ -2719,7 +2720,10 @@ fn attach(
                     if suggested_name.is_empty() {
                         suggested_name = crate::downloads::file_name_from_url(&uri);
                     }
-                    tracing::debug!("DownloadStarting: uri={uri} suggested={suggested_name}");
+                    tracing::debug!(
+                        "DownloadStarting: uri={} suggested={suggested_name}",
+                        crate::navigation::redact_url_for_log(&uri)
+                    );
 
                     let mut total_raw = 0i64;
                     let total_bytes = (op.TotalBytesToReceive(&mut total_raw).is_ok() && total_raw > 0)

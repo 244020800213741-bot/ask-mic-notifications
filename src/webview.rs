@@ -43,6 +43,7 @@ use crate::config::Paths;
 use crate::favicons::SharedFavicons;
 use crate::i18n;
 use crate::ipc::Source;
+use crate::navigation;
 use crate::platform::{
     self, ClearKinds, DownloadHooks, Engine, EngineOptions, EngineSwitches, NativeFilterFn, PrivacyRequestPolicy, TabHooks, TabSignal,
     WebViewHost, WindowThemeColors,
@@ -794,8 +795,12 @@ impl Views {
                     let new_tab = new_tab_handler(self.proxy.clone(), window_id, Rc::clone(&owner));
                     builder = builder.with_new_window_req_handler(move |url, features| {
                         // A sized window.open() (sign-in popups) keeps a real
-                        // popup with window.opener; everything else is a tab.
-                        if features.size.is_some() && cfg!(target_os = "windows") {
+                        // popup with window.opener; everything else is a tab. WebView2 writes the
+                        // address of the page above it, which no page can change.
+                        if features.size.is_some()
+                            && cfg!(target_os = "windows")
+                            && navigation::may_open_window(&url)
+                        {
                             signal(TabSignal::PopupOpened);
                             return NewWindowResponse::Allow;
                         }

@@ -12,6 +12,7 @@ use url::Url;
 
 use crate::branding::PROTOCOL_SCHEME;
 use crate::config::Search;
+use crate::downloads::is_direction_mark;
 
 /// Search engines offered in Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -213,6 +214,37 @@ pub fn can_open(url: &str) -> bool {
         || (is(PROTOCOL_SCHEME) && url[PROTOCOL_SCHEME.len()..].starts_with(':'))
 }
 
+/// Whether a site may open a window of its own at this address: a website, or an empty page that it
+/// fills in itself. Our pages, files and addresses with a page inside them get none.
+pub fn may_open_window(url: &str) -> bool {
+    // `window.open("")` is an empty page too.
+    url.is_empty()
+        || Url::parse(url).is_ok_and(|u| match u.scheme() {
+            "http" | "https" => u.has_host() && !crate::protocol::is_internal(url),
+            "about" => u.path() == "blank",
+            _ => false,
+        })
+}
+
+/// Title of a window that a site opened: the site first, then what the page calls itself. A page that
+/// says "Your bank" in its title can't take the place of the site.
+pub fn window_title(url: &str, title: &str) -> String {
+    let site = match Url::parse(url) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => {
+            let host = u.host_str().unwrap_or_default();
+            let scheme = if u.scheme() == "https" { "" } else { "http://" };
+            u.port().map_or_else(|| format!("{scheme}{host}"), |port| format!("{scheme}{host}:{port}"))
+        }
+        _ => "about:blank".to_string(),
+    };
+    let title: String =
+        title.chars().map(|c| if c.is_control() { ' ' } else { c }).filter(|&c| !is_direction_mark(c)).collect();
+    match crate::tabs::cut(title.trim(), crate::tabs::TITLE_LIMIT) {
+        "" => site,
+        title => format!("{site} \u{2014} {title}"),
+    }
+}
+
 /// The address without the user name and the password it may carry (`https://user:password@site/`).
 /// Only the engine gets those: they are never shown nor saved.
 pub fn without_credentials(url: &str) -> Cow<'_, str> {
@@ -228,6 +260,23 @@ pub fn without_credentials(url: &str) -> Cow<'_, str> {
             Cow::Owned(parsed.to_string())
         }
         _ => Cow::Borrowed(url),
+    }
+}
+
+/// An address as it may go to the log or to a terminal: without the user name, the password, the query
+/// and the fragment, where sites put their keys.
+pub fn redact_url_for_log(url: &str) -> String {
+    let Ok(mut parsed) = Url::parse(url) else { return "(unreadable address)".into() };
+    match parsed.scheme() {
+        "http" | "https" | "ws" | "wss" | "ftp" | "file" | PROTOCOL_SCHEME => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.into()
+        }
+        // `data:`, `blob:` and the rest are all content.
+        scheme => format!("{scheme}:\u{2026}"),
     }
 }
 
@@ -431,6 +480,68 @@ pub fn host_of(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_websites_get_a_window() {
+        let ours = |rest: &str| format!("{PROTOCOL_SCHEME}{rest}");
+        for url in ["https://exemplo.com", "http://exemplo.com:8080/a?b", "about:blank", "about:blank#x", ""] {
+            assert!(may_open_window(url), "{url}");
+        }
+        for url in [
+            &ours("://settings"),
+            &format!("https://{}", ours(".passwords")),
+            &format!("https://x@{}", ours(".settings/")),
+            &format!("https://{}", ours(".%73ettings/")),
+            "file:///etc/passwd",
+            "file:///C:/Windows/win.ini",
+            "data:text/html,<h1>x</h1>",
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            " java\tscript:alert(1)",
+            "about:config",
+            "blob:https://exemplo.com/1",
+            "view-source:https://exemplo.com",
+            "ms-settings:privacy",
+            "https://",
+            "exemplo.com",
+        ] {
+            assert!(!may_open_window(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_site_comes_first_in_the_title_of_its_window() {
+        for (url, title, shown) in [
+            ("https://exemplo.com/a?b", "T\u{ed}tulo da p\u{e1}gina", "exemplo.com \u{2014} T\u{ed}tulo da p\u{e1}gina"),
+            ("http://exemplo.com/", "x", "http://exemplo.com \u{2014} x"),
+            ("https://exemplo.com:8443/", "", "exemplo.com:8443"),
+            ("https://exemplo.com:443/", " ", "exemplo.com"),
+            ("https://user:key@evil.com/", "accounts.google.com", "evil.com \u{2014} accounts.google.com"),
+            ("https://\u{430}pple.com/", "", "xn--pple-43d.com"),
+            ("https://evil.com/", "\u{202e}moc.knab\n\t", "evil.com \u{2014} moc.knab"),
+            ("about:blank", "Your bank", "about:blank \u{2014} Your bank"),
+            ("", "Your bank", "about:blank \u{2014} Your bank"),
+        ] {
+            assert_eq!(window_title(url, title), shown, "{url}");
+        }
+        assert!(window_title("https://a.b/", &"\u{e9}".repeat(5000)).len() < 600);
+    }
+
+    #[test]
+    fn the_log_gets_no_keys() {
+        for (url, logged) in [
+            ("https://site.com/login?token=SECRET&a=1#SECRET", "https://site.com/login"),
+            ("https://user:SECRET@site.com:8443/a%20b/c?", "https://site.com:8443/a%20b/c"),
+            ("http://[::1]:80/x#SECRET", "http://[::1]/x"),
+            ("wss://site.com/live?key=SECRET", "wss://site.com/live"),
+            ("data:text/html,SECRET", "data:\u{2026}"),
+            ("blob:https://site.com/SECRET", "blob:\u{2026}"),
+            ("SECRET not an address?SECRET", "(unreadable address)"),
+            ("", "(unreadable address)"),
+        ] {
+            assert_eq!(redact_url_for_log(url), logged);
+        }
+    }
     use crate::config::KeywordEngine;
 
     fn url(input: &str) -> Option<String> {
