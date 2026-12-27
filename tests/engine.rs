@@ -268,8 +268,10 @@ fn main() {
                         let order = told.borrow().join(", ");
                         check("and known as an error page before it ends", &order, "error page, finished, failed");
                     }
-                    tab_card(&view, &mut check);
-                    drawer(&window, &view, &mut check);
+                    let page = page_of_a_tab(&engine, &host, &window, &mut context, options);
+                    tab_card(&page, &mut check);
+                    drawer(&window, &page, &mut check);
+                    drop(page);
                     if std::env::var_os("MB_KEEP_CLIPBOARD").is_none() {
                         clipboard(&window, &view, &mut check);
                     }
@@ -574,6 +576,26 @@ fn clearing(engine: &Engine, view: &WebView, check: &mut dyn FnMut(&str, &str, &
 
 /// The card of a tab says what its process takes and shows its page. The number was missing on all
 /// three systems until 1.0-b8, and nothing said so.
+/// A page as a tab has it, with everything that the engine gets for one.
+fn page_of_a_tab(engine: &Engine, host: &WebViewHost, window: &Window, context: &mut WebContext, options: EngineOptions) -> WebView {
+    let (tell, told) = std::sync::mpsc::channel();
+    let builder = WebViewBuilder::new_with_web_context(context)
+        .with_bounds(wry::Rect {
+            position: tao::dpi::LogicalPosition::new(0, 0).into(),
+            size: LogicalSize::new(800, 600).into(),
+        })
+        .with_html(PAGE)
+        .with_on_page_load_handler(move |event, _| {
+            if matches!(event, wry::PageLoadEvent::Finished) {
+                tell.send(()).unwrap_or_default();
+            }
+        });
+    let page = host.build(window, platform::configure_builder(builder, options)).expect("the page of a tab");
+    engine.attach_tab(&page, failure_hooks(Told::default(), |_| {}));
+    wait_for(Duration::from_secs(10), || told.try_recv().is_ok());
+    page
+}
+
 fn tab_card(view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
     let (tell, told) = std::sync::mpsc::channel();
     platform::tab_memory(view, false, Box::new(move |memory| tell.send(memory).expect("the test waits")));
@@ -1207,6 +1229,7 @@ mod fall {
                 for frame in &frames[..count as usize] {
                     println!("   {}", place(*frame));
                 }
+                println!("{}", std::backtrace::Backtrace::force_capture());
             }
         }
         0
