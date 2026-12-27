@@ -40,6 +40,8 @@
     clock: circle(8, 8, 5.5) + "M8 5v3.2l2 1.3",
     star: "M8 2.6l1.6 3.4 3.7.4-2.8 2.5.8 3.7L8 10.7l-3.3 1.9.8-3.7-2.8-2.5 3.7-.4Z",
     shield: "M8 2.3 3.3 4.1v3.6c0 3 2 5.2 4.7 6 2.7-.8 4.7-3 4.7-6V4.1Z",
+    lock: box(3.8, 7, 8.4, 6.2, 1.2) + "M5.7 7V5.3a2.3 2.3 0 0 1 4.6 0V7",
+    warning: "M8 2.8 14 13H2ZM8 6.8v2.8M8 11.3h.01",
     key: circle(5.4, 8, 2.6) + "M8 8h5.5M11.5 8v2.2M13.5 8v1.6",
     user: circle(8, 5.4, 2.4) + "M3.2 13.2a4.8 4.8 0 0 1 9.6 0",
     file: "M4.5 2.5h4.6l2.4 2.4v8.6h-7ZM9 2.5V5h2.5",
@@ -910,25 +912,71 @@
   // ------------------------------------------------------------------
 
   function renderHoverCard(content) {
-    var url = displayUrl(content.url);
-    if (content.picture) {
-      var picture = el("img", "hc-picture");
-      picture.alt = "";
-      picture.src = content.picture;
-      panel.appendChild(picture);
-    }
-    panel.appendChild(el("div", "hc-title", content.title || url || MB.t("chrome.untitled")));
-    if (url) panel.appendChild(el("div", "hc-line", url));
+    refs = {
+      id: content.id,
+      picture: el("div", "hc-picture"),
+      title: el("div", "hc-title"),
+      address: el("div", "hc-address"),
+      meta: el("div", "hc-meta"),
+    };
+    panel.append(refs.picture, refs.title, refs.address, refs.meta);
+    patchHoverCard(content);
+  }
 
-    var hasMemory = typeof content.memoryMb === "number" && isFinite(content.memoryMb);
-    var meta = el("div", "hc-meta");
-    if (content.muted || content.audio) meta.appendChild(icon(content.muted ? "muted" : "audio"));
-    meta.appendChild(el("span", "hc-line",
-      content.state === "sleeping" ? MB.t("overlay.hoverSleeping")
-        : hasMemory ? MB.t("overlay.hoverMemory", { mb: Math.round(content.memoryMb) })
-        : MB.t(content.state === "active" ? "overlay.hoverActive" : "overlay.hoverBackground")));
-    if (content.groupName || content.groupColor) meta.appendChild(groupLabel(content));
-    panel.appendChild(meta);
+  // The memory and the picture come a moment after the card: only what changed is drawn again.
+  function patchHoverCard(content) {
+    if (refs.id !== content.id) return false;
+    var url = displayUrl(content.url);
+
+    var shows = typeof content.picture === "string";
+    refs.picture.hidden = !shows;
+    if (shows && refs.shown !== content.picture) {
+      refs.shown = content.picture;
+      if (content.picture) {
+        var picture = el("img");
+        picture.alt = "";
+        picture.src = content.picture;
+        refs.picture.replaceChildren(picture);
+      } else {
+        var mark = MB.isInternal(content.url) ? el("span", "ship-mark") : monogram(content.title, content.url);
+        refs.picture.replaceChildren(siteIcon(content.favicon, mark));
+      }
+    }
+
+    refs.title.textContent = content.title || url || MB.t("chrome.untitled");
+
+    refs.address.hidden = !url;
+    refs.address.replaceChildren();
+    if (url) {
+      if (content.security === "secure") refs.address.appendChild(icon("lock"));
+      if (content.security === "insecure") {
+        refs.address.classList.add("is-insecure");
+        refs.address.appendChild(icon("warning"));
+      }
+      var host = MB.isInternal(content.url) ? "" : MB.hostOf(content.url);
+      var line = el("span", "hc-line", host || url);
+      if (host && url.indexOf(host) === 0) line.appendChild(el("span", "hc-path", url.slice(host.length)));
+      refs.address.appendChild(line);
+    }
+
+    var sleeping = content.state === "sleeping";
+    var memory = content.memory;
+    refs.meta.replaceChildren();
+    if (sleeping) refs.meta.appendChild(icon("moon"));
+    else if (content.muted || content.audio) refs.meta.appendChild(icon(content.muted ? "muted" : "audio"));
+    refs.meta.appendChild(el("span", "hc-line", MB.t(
+      sleeping ? (memory ? "overlay.hoverSleepingFreed" : "overlay.hoverSleeping")
+        : content.muted ? "overlay.hoverMuted"
+        : content.state === "active" ? "overlay.hoverActive" : "overlay.hoverBackground")));
+    if (memory && !sleeping) {
+      var known = memory.is === "known";
+      refs.meta.appendChild(el("span", known ? "hc-memory" : "hc-memory is-text",
+        known ? MB.t(memory.shared ? "overlay.hoverMemoryShared" : "overlay.hoverMemory", { mb: Math.max(1, Math.round(memory.mb)) })
+          : memory.is === "none" ? MB.t("overlay.hoverMemoryNone")
+          : memory.is === "unknown" ? MB.t("overlay.hoverMemoryUnknown") : "…"));
+    }
+    if (content.groupName || content.groupColor) refs.meta.appendChild(groupLabel(content));
+    report();
   }
 
   // ------------------------------------------------------------------
@@ -1299,7 +1347,7 @@
     shield: { render: renderShield, patch: patchShield, fade: true },
     downloads: { render: renderDownloads, patch: patchDownloads, fade: true },
     tabSearch: { render: renderTabSearch, patch: patchTabSearch },
-    hoverCard: { render: renderHoverCard },
+    hoverCard: { render: renderHoverCard, patch: patchHoverCard },
     contextMenu: { render: renderContextMenu },
     passwordPrompt: { render: renderPasswordPrompt, fade: true },
     passwordAutofill: { render: renderPasswordAutofill, fade: true },

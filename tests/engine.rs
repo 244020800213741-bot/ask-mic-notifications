@@ -253,6 +253,8 @@ fn main() {
                         let order = told.borrow().join(", ");
                         check("and known as an error page before it ends", &order, "error page, finished, failed");
                     }
+                    tab_card(&view, &mut check);
+                    drawer(&window, &view, &mut check);
                     if std::env::var_os("MB_KEEP_CLIPBOARD").is_none() {
                         clipboard(&window, &view, &mut check);
                     }
@@ -420,7 +422,7 @@ fn page_menu(_: &Window, view: &WebView, check: &mut dyn FnMut(&str, &str, &str)
 
 /// Let the engine work until `done`.
 #[cfg(target_os = "linux")]
-fn wait_for(longest: Duration, done: impl Fn() -> bool) {
+fn wait_for(longest: Duration, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + longest;
     while !done() && Instant::now() < deadline {
         gtk::main_iteration_do(false);
@@ -429,7 +431,7 @@ fn wait_for(longest: Duration, done: impl Fn() -> bool) {
 }
 
 #[cfg(windows)]
-fn wait_for(longest: Duration, done: impl Fn() -> bool) {
+fn wait_for(longest: Duration, mut done: impl FnMut() -> bool) {
     use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
 
     let limit = Instant::now() + longest;
@@ -447,7 +449,7 @@ fn wait_for(longest: Duration, done: impl Fn() -> bool) {
 }
 
 #[cfg(target_os = "macos")]
-fn wait_for(longest: Duration, done: impl Fn() -> bool) {
+fn wait_for(longest: Duration, mut done: impl FnMut() -> bool) {
     use objc2_foundation::{NSDate, NSRunLoop};
 
     let limit = Instant::now() + longest;
@@ -553,6 +555,109 @@ fn clearing(engine: &Engine, view: &WebView, check: &mut dyn FnMut(&str, &str, &
     clear(ClearKinds { everything: true, ..Default::default() });
     check("and with the profile", &answers(), "Some(0)");
     check("clearing the whole profile changes no choice of the browser", &choices(), &before);
+}
+
+/// The card of a tab says what its process takes and shows its page. The number was missing on all
+/// three systems until 1.0-b8, and nothing said so.
+fn tab_card(view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
+    let (tell, told) = std::sync::mpsc::channel();
+    platform::tab_memory(view, false, Box::new(move |memory| tell.send(memory).expect("the test waits")));
+    let mut memory = None;
+    wait_for(Duration::from_secs(10), || {
+        memory = memory.or(told.try_recv().ok());
+        memory.is_some()
+    });
+    let plausible = matches!(memory, Some(Some(now)) if now.mb > 5.0 && now.mb < 2000.0 && !now.shared);
+    let said = if plausible { "a number".to_string() } else { format!("{memory:?}") };
+    check("the process of a page says what it takes", &said, "a number");
+
+    let (tell, told) = std::sync::mpsc::channel();
+    platform::take_picture(view, false, Box::new(move |file| tell.send(file).expect("the test waits")));
+    let mut picture = None;
+    wait_for(Duration::from_secs(10), || {
+        picture = picture.take().or(told.try_recv().ok());
+        picture.is_some()
+    });
+    let small = picture.flatten().and_then(|file| gunwale::pictures::for_card(&file)).unwrap_or_default();
+    let size = if (500..40_000).contains(&small.len()) { "small".to_string() } else { format!("{} bytes", small.len()) };
+    check("and the page has a small picture", &size, "small");
+}
+
+/// The sidebar opens over a page: the part under it is neither seen nor gets the pointer, and the page
+/// has the size it had.
+fn drawer(window: &Window, view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
+    view.evaluate_script("document.body.style.background = 'rgb(0, 255, 0)'").expect("the page runs scripts");
+    let size = window.inner_size();
+    let at = |x: f64| (x * window.scale_factor()) as u32;
+    let mut there = |name: &str, x: f64, expected: &str| {
+        let mut seen = "";
+        wait_for(Duration::from_secs(5), || {
+            seen = seen_at(window, view, x);
+            seen == expected
+        });
+        check(name, seen, expected);
+    };
+    there("the page fills its view", 60.0, "page");
+    let cut = platform::Cut { left: at(120.0), right: 0, width: size.width, height: size.height };
+    platform::cut(view, cut);
+    there("under the open sidebar there is no page", 60.0, "no page");
+    there("and beside it there is", 200.0, "page");
+    platform::cut(view, platform::Cut { left: 0, right: at(120.0), ..cut });
+    there("the same on the right side", 740.0, "no page");
+    there("where the left one is the page's again", 60.0, "page");
+    platform::cut(view, platform::Cut::default());
+    there("closed, the page has all of its view", 740.0, "page");
+    let (sent, told) = std::sync::mpsc::channel();
+    let ask = move |width| sent.send(width).expect("the test waits");
+    view.evaluate_script_with_callback("innerWidth", ask).expect("the page runs scripts");
+    let mut width = None;
+    wait_for(Duration::from_secs(5), || {
+        width = width.take().or(told.try_recv().ok());
+        width.is_some()
+    });
+    check("and never had another size", &width.unwrap_or_default(), "800");
+}
+
+#[cfg(windows)]
+fn seen_at(window: &Window, view: &WebView, x: f64) -> &'static str {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, RGN_ERROR};
+    use wry::WebViewExtWindows;
+    let (mut part, x) = (RECT::default(), (x * window.scale_factor()) as i32);
+    // SAFETY: the live window of the view.
+    let whole = unsafe { GetWindowRgnBox(view.hwnd(), &mut part) } == RGN_ERROR;
+    if whole || (part.left..part.right).contains(&x) { "page" } else { "no page" }
+}
+
+/// The window as GTK draws it: the page is green.
+#[cfg(target_os = "linux")]
+fn seen_at(window: &Window, _: &WebView, x: f64) -> &'static str {
+    use gtk::prelude::WidgetExt;
+    use tao::platform::unix::WindowExtUnix;
+    let mut surface =
+        gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 800, 600).expect("memory for a picture");
+    {
+        let canvas = gtk::cairo::Context::new(&surface).expect("a canvas");
+        window.gtk_window().draw(&canvas);
+    }
+    let row = surface.stride() as usize * 400;
+    let data = surface.data().expect("nobody else has the picture");
+    let pixel = &data[row + x as usize * 4..][..3];
+    if pixel[1] > 200 && pixel[0] < 40 && pixel[2] < 40 { "page" } else { "no page" }
+}
+
+#[cfg(target_os = "macos")]
+fn seen_at(window: &Window, view: &WebView, x: f64) -> &'static str {
+    use objc2_app_kit::{NSView, NSWindow};
+    use objc2_foundation::NSPoint;
+    use tao::platform::macos::WindowExtMacOS;
+    use wry::WebViewExtMacOS;
+    // SAFETY: the live window of the test, on its main thread.
+    let window = unsafe { &*window.ns_window().cast::<NSWindow>() };
+    let page = view.webview();
+    let hit = window.contentView().and_then(|all| all.hitTest(NSPoint::new(x, 200.0)));
+    let page: &NSView = &page;
+    if hit.is_some_and(|hit| hit.isDescendantOf(page)) { "page" } else { "no page" }
 }
 
 /// What a site does to open a window, for example to sign in.

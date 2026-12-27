@@ -13,6 +13,47 @@ use crate::tabs::{Tab, TabId, TabState};
 /// How often the event loop checks for tabs to put to sleep.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
+/// What the process of a page takes now. `shared`: it draws pages of other tabs too.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageMemory {
+    pub mb: f32,
+    pub shared: bool,
+}
+
+/// How long the card of a tab shows the same number before it asks again.
+const FRESH_FOR: Duration = Duration::from_millis(2500);
+
+/// The memory of pages, asked only while a person looks at the card of a tab. `None`: the engine
+/// could not tell.
+#[derive(Debug, Default)]
+pub struct Measured {
+    kept: Vec<(TabId, Instant, Option<PageMemory>)>,
+    asked: Option<(TabId, Instant)>,
+}
+
+impl Measured {
+    pub fn of(&self, tab: TabId, now: Instant) -> Option<Option<PageMemory>> {
+        let fresh = |at: Instant| now.saturating_duration_since(at) < FRESH_FOR;
+        self.kept.iter().find(|(t, at, _)| *t == tab && fresh(*at)).map(|(.., memory)| *memory)
+    }
+
+    /// Whether to ask the engine about `tab`: not twice for one look.
+    pub fn ask(&mut self, tab: TabId, now: Instant) -> bool {
+        let waits = self.asked.is_some_and(|(t, at)| t == tab && now.saturating_duration_since(at) < FRESH_FOR);
+        if waits || self.of(tab, now).is_some() {
+            return false;
+        }
+        self.asked = Some((tab, now));
+        true
+    }
+
+    pub fn keep(&mut self, tab: TabId, memory: Option<PageMemory>, now: Instant) {
+        self.kept.retain(|(t, at, _)| *t != tab && now.saturating_duration_since(*at) < FRESH_FOR);
+        self.kept.push((tab, now, memory));
+        self.asked.take_if(|(t, _)| *t == tab);
+    }
+}
+
 /// "Sleep inactive tabs after" choices shown in Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SleepAfter {
@@ -162,6 +203,23 @@ pub fn tabs_to_sleep_now(tabs: &[Tab], policy: &SleepPolicy) -> Vec<TabId> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_card_asks_once_for_the_memory_of_its_tab() {
+        let (start, memory) = (Instant::now(), Some(PageMemory { mb: 42.0, shared: false }));
+        let mut measured = Measured::default();
+        assert!(measured.ask(1, start));
+        assert!(!measured.ask(1, start + Duration::from_millis(100)), "the answer is on its way");
+        assert!(measured.ask(2, start), "the neighbour is another question");
+        measured.keep(1, memory, start);
+        assert_eq!(measured.of(1, start + Duration::from_secs(1)), Some(memory));
+        assert!(!measured.ask(1, start + Duration::from_secs(1)));
+        assert_eq!(measured.of(1, start + Duration::from_secs(3)), None, "too old");
+        assert!(measured.ask(1, start + Duration::from_secs(3)));
+        measured.keep(3, None, start + Duration::from_secs(4));
+        assert_eq!(measured.of(3, start + Duration::from_secs(4)), Some(None), "the engine could not tell");
+        assert_eq!(measured.kept.len(), 1, "old numbers are not collected");
+    }
+
     use super::*;
     use crate::tabs::{Placement, TabManager};
 

@@ -779,14 +779,35 @@ body::after {
   pointer-events: none;
 }
 
-/* As wide as the card, at the size that `pictures::CARD` in Rust has. */
+/* As wide as the card, with the shape that `pictures::CARD` in Rust has. Its place is there before the
+   picture is, so the card doesn't move when it comes. */
 .hc-picture {
+  display: grid;
+  place-items: center;
   width: calc(100% + 30px);
   margin: -12px -15px 8px;
-  aspect-ratio: 5 / 3;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  background: var(--bg-page);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.hc-picture > img {
+  width: 100%;
+  height: 100%;
   object-fit: cover;
   object-position: top;
-  border-bottom: 1px solid var(--border-subtle);
+}
+
+.hc-picture .site-icon,
+.hc-picture .site-icon > * {
+  width: 32px;
+  height: 32px;
+  font-size: var(--text-md);
+}
+
+.hc-picture .ship-mark {
+  color: var(--text-tertiary);
 }
 
 .hc-title {
@@ -809,16 +830,48 @@ body::after {
   font-size: var(--text-sm);
 }
 
+.hc-address,
 .hc-meta {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: 6px;
   color: var(--text-secondary);
+}
+
+.hc-address .icon {
+  width: 12px;
+  height: 12px;
+  color: var(--text-tertiary);
+}
+
+.hc-address.is-insecure .icon {
+  color: var(--warning);
+}
+
+.hc-path {
+  color: var(--text-tertiary);
+}
+
+.hc-meta {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .hc-meta .hc-line {
   flex: 1;
+}
+
+.hc-memory {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+.hc-memory.is-text {
+  color: var(--text-secondary);
+  font-family: inherit;
 }
 
 /* ---------- Context menus ---------- */

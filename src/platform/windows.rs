@@ -29,7 +29,7 @@ use webview2_com::{
     AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler, CapturePreviewCompletedHandler,
     ClearBrowsingDataCompletedHandler, ContentLoadingEventHandler, ContextMenuRequestedEventHandler,
     DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler, GetCookiesCompletedHandler,
-    GetNonDefaultPermissionSettingsCompletedHandler, HistoryChangedEventHandler,
+    GetNonDefaultPermissionSettingsCompletedHandler, GetProcessExtendedInfosCompletedHandler, HistoryChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
     PermissionRequestedEventHandler, SetPermissionStateCompletedHandler, SourceChangedEventHandler,
     StateChangedEventHandler, TrySuspendCompletedHandler,
@@ -37,11 +37,11 @@ use webview2_com::{
     ZoomFactorChangedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{
-    ERROR_SUCCESS, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, ERROR_SUCCESS, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
+use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmFlush};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, ScreenToClient,
+    CreateRectRgn, GetMonitorInfoW, SetWindowRgn, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, ScreenToClient,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -58,12 +58,14 @@ use windows::Win32::System::Power::{
     GetSystemPowerStatus, HPOWERNOTIFY, RegisterPowerSettingNotification, SYSTEM_POWER_STATUS,
     UnregisterPowerSettingNotification,
 };
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::SystemServices::{
     GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING, PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, ProcessExtensionPointDisablePolicy, SetProcessMitigationPolicy, SetProcessWorkingSetSize,
+    GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, ProcessExtensionPointDisablePolicy,
+    SetProcessMitigationPolicy, SetProcessWorkingSetSize,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::MARGINS;
@@ -96,7 +98,7 @@ use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use wry::{MemoryUsageLevel, ScrollBarStyle, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
 use super::{
-    AddressWatch, ClearKinds, DownloadHooks, EngineOptions, EngineSwitches, LinkClick, NativeFilterFn, PictureDone, PrivacyRequestPolicy, TabHooks,
+    AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, EngineSwitches, LinkClick, NativeFilterFn, MemoryDone, PictureDone, PrivacyRequestPolicy, TabHooks,
     TabSignal,
     TitlebarMetrics, WebContextMenuInfo, WindowEventSignal, WindowThemeColors,
 };
@@ -105,7 +107,7 @@ use crate::config::Paths;
 use crate::energy::PowerStatus;
 use crate::keys::{self, Combo, Key};
 use crate::loads::{LoadEnd, LoadTracker};
-use crate::memory::Pressure;
+use crate::memory::{PageMemory, Pressure};
 
 /// Popups use wry's handler (WebView2 opens real popups with `window.opener`).
 pub const NATIVE_POPUPS: bool = false;
@@ -1413,6 +1415,37 @@ fn restack(view: &WebView, after: HWND) {
     }
 }
 
+/// Leave out a part of a view. Its window gets a region: the engine draws the page as before, and the
+/// system neither shows that part nor sends the pointer to it.
+pub fn cut(view: &WebView, cut: Cut) {
+    // SAFETY: wry's container window for a live web view. It owns the region from the call on.
+    unsafe {
+        let region = (cut != Cut::default())
+            .then(|| CreateRectRgn(cut.left as i32, 0, (cut.width - cut.right) as i32, cut.height as i32));
+        if SetWindowRgn(view.hwnd(), region, true) == 0 {
+            tracing::debug!("could not leave out a part of a view");
+        }
+    }
+}
+
+/// Call `tell` once for each picture of the screen, for `lasts`, or until it returns false.
+pub fn each_frame(_window: &Window, lasts: Duration, tell: impl Fn() -> bool + Send + 'static) {
+    std::thread::spawn(move || {
+        let end = Instant::now() + lasts;
+        while Instant::now() < end {
+            let before = Instant::now();
+            // SAFETY: plain call. It returns after the next picture, or at once when there is none.
+            let waited = unsafe { DwmFlush() }.is_ok() && before.elapsed() > Duration::from_millis(1);
+            if !waited {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !tell() {
+                break;
+            }
+        }
+    });
+}
+
 /// Pointer position inside the window, in physical pixels.
 pub fn pointer_in_window(window: &Window) -> Option<(f64, f64)> {
     let pointer = window.cursor_position().ok()?;
@@ -1682,12 +1715,101 @@ pub fn pick_save_file_off_thread(
     }
 }
 
-/// On-demand per-tab renderer memory estimate in MiB.
-/// WebView2 does not expose a per-tab renderer PID (`BrowserProcessId` is the
-/// shared browser manager process), so this returns `None` to avoid reporting
-/// misleading numbers.
-pub fn tab_memory_mb(_view: &WebView) -> Option<f32> {
-    None
+/// The private bytes of the processes that draw the page: the one of the page itself, and those that
+/// have only frames of this tab. Asks the engine once, and keeps nothing.
+pub fn tab_memory(view: &WebView, _ours: bool, done: MemoryDone) {
+    let done = Rc::new(Cell::new(Some(done)));
+    let answer = Rc::clone(&done);
+    // SAFETY: live COM objects of the view, on the UI thread. The engine calls the handler there too.
+    let asked = unsafe {
+        (|| {
+            let mut page = 0;
+            view.webview().cast::<ICoreWebView2_20>()?.FrameId(&mut page)?;
+            let engine = view.environment().cast::<ICoreWebView2Environment13>()?;
+            engine.GetProcessExtendedInfos(&GetProcessExtendedInfosCompletedHandler::create(Box::new(
+                move |result, processes| {
+                    let memory = result.ok().and(processes).and_then(|all| memory_of_page(&all, page));
+                    if let Some(done) = answer.take() {
+                        done(memory);
+                    }
+                    Ok(())
+                },
+            )))
+        })()
+    };
+    if let Err(e) = asked {
+        tracing::debug!("no memory of the page: {e}");
+        if let Some(done) = done.take() {
+            done(None);
+        }
+    }
+}
+
+fn memory_of_page(processes: &ICoreWebView2ProcessExtendedInfoCollection, page: u32) -> Option<PageMemory> {
+    let mut found: Option<PageMemory> = None;
+    let mut frames_elsewhere = 0.0;
+    // SAFETY: live COM objects that the engine handed over, on the UI thread.
+    unsafe {
+        let mut count = 0;
+        processes.Count(&mut count).ok()?;
+        for i in 0..count {
+            let Ok(process) = processes.GetValueAtIndex(i) else { continue };
+            let Ok(info) = process.ProcessInfo() else { continue };
+            let (mut kind, mut id) = (COREWEBVIEW2_PROCESS_KIND::default(), 0);
+            if info.Kind(&mut kind).is_err() || kind != COREWEBVIEW2_PROCESS_KIND_RENDERER || info.ProcessId(&mut id).is_err() {
+                continue;
+            }
+            let Ok(frames) = process.AssociatedFrameInfos().and_then(|frames| frames.GetIterator()) else { continue };
+            let (mut main, mut ours, mut others) = (false, false, false);
+            let mut more = BOOL(0);
+            while frames.HasCurrent(&mut more).is_ok() && more.as_bool() {
+                if let Some((top, is_main)) = frames.GetCurrent().ok().and_then(|frame| page_of_frame(&frame)) {
+                    main |= top == page && is_main;
+                    ours |= top == page;
+                    others |= top != page;
+                }
+                if frames.MoveNext(&mut more).is_err() {
+                    break;
+                }
+            }
+            let mb = || private_mb(u32::try_from(id).ok()?);
+            if main {
+                found = mb().map(|mb| PageMemory { mb, shared: others });
+            } else if ours && !others {
+                frames_elsewhere += mb().unwrap_or(0.0);
+            }
+        }
+    }
+    found.map(|page| PageMemory { mb: page.mb + frames_elsewhere, ..page })
+}
+
+/// The id of the page that a frame belongs to, and whether the frame is the page itself.
+fn page_of_frame(frame: &ICoreWebView2FrameInfo) -> Option<(u32, bool)> {
+    let mut frame: ICoreWebView2FrameInfo2 = frame.cast().ok()?;
+    let mut is_main = true;
+    // SAFETY: a live COM object of the engine. No page has frames this deep.
+    unsafe {
+        for _ in 0..64 {
+            let Some(parent) = frame.ParentFrameInfo().ok().and_then(|parent| parent.cast().ok()) else { break };
+            (frame, is_main) = (parent, false);
+        }
+        let mut id = 0;
+        frame.FrameId(&mut id).ok()?;
+        Some((id, is_main))
+    }
+}
+
+fn private_mb(process: u32) -> Option<f32> {
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: the handle lives until `CloseHandle`, and the call gets the size of the structure it fills.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
+        let read = GetProcessMemoryInfo(handle, (&raw mut counters).cast(), size);
+        let _ = CloseHandle(handle);
+        read.ok()?;
+    }
+    (counters.PrivateUsage > 0).then(|| (counters.PrivateUsage as f64 / 1_048_576.0) as f32)
 }
 
 pub struct Engine {

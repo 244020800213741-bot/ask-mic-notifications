@@ -97,7 +97,11 @@ pub use linux_engine_end::engine_ended;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
+mod windows_edge;
+#[cfg(target_os = "windows")]
 pub use windows::*;
+#[cfg(target_os = "windows")]
+pub use windows_edge::DrawerEdge;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -193,9 +197,36 @@ pub fn close_popups(_view: &wry::WebView) -> usize {
     0
 }
 
+/// What is left out of a view, at its left and right side, and the size it has (physical pixels). The
+/// top bar under it shows there and gets the pointer. Nothing in the view is laid out again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Cut {
+    pub left: u32,
+    pub right: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Here [`cut`] draws the edge of the open sidebar on the page itself.
+#[cfg(not(target_os = "windows"))]
+pub struct DrawerEdge;
+
+#[cfg(not(target_os = "windows"))]
+impl DrawerEdge {
+    pub fn new(_window: &tao::window::Window, _look: &crate::drawer::EdgeLook) -> Option<Self> {
+        None
+    }
+
+    pub fn place(&self, _x: i32, _y: i32) {}
+}
+
 /// Gets the image file (PNG or JPEG), or nothing when the engine could not draw it. Another thread
 /// may call it.
 pub type PictureDone = Box<dyn FnOnce(Option<Vec<u8>>) + Send>;
+
+/// Gets what the process of a page takes, or nothing when the system can't tell. Another thread may
+/// call it.
+pub type MemoryDone = Box<dyn FnOnce(Option<crate::memory::PageMemory>) + Send>;
 
 /// What the engine reads only when it starts: a change waits for the next start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

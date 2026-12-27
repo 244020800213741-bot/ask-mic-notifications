@@ -33,7 +33,7 @@ use webkit2gtk::{
     HitTestResultExt, LoadEvent,
     NavigationPolicyDecision, NavigationPolicyDecisionExt, NavigationType, NetworkError, PermissionRequestExt, PluginError, PolicyDecisionExt, PolicyDecisionType,
     PolicyError, ResponsePolicyDecision, ResponsePolicyDecisionExt, ScriptDialogType, SettingsExt, URIRequestExt, URIResponseExt,
-    UserContentManagerExt, UserMediaPermissionRequestExt, UserMessage, WebContextExt,
+    UserContentManagerExt, UserMediaPermissionRequestExt, UserMessage, UserMessageExt, WebContextExt,
     WebProcessTerminationReason,
     WebViewExt, WebsiteDataManagerExtManual, WebsiteDataTypes, WindowPropertiesExt,
 };
@@ -41,16 +41,17 @@ use wry::{WebView, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
 
 use super::update::as_launched;
 use super::{
-    AddressWatch, ClearKinds, DownloadHooks, EngineOptions, LinkClick, NativeFilterFn, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal,
+    AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, LinkClick, NativeFilterFn, MemoryDone, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal,
     TitlebarMetrics, WebContextMenuInfo, WindowEventSignal, WindowThemeColors, linux_chooser, linux_egl,
 };
 use crate::adblock::NativeFilter;
 use crate::config::Paths;
 use crate::dialogs::{self, Dialog, DialogGuard};
+use crate::drawer;
 use crate::energy::PowerStatus;
 use crate::keys::{self, Combo, Key};
 use crate::loads::{LoadEnd, LoadTracker};
-use crate::memory::Pressure;
+use crate::memory::{PageMemory, Pressure};
 
 /// WebKitGTK popups are created natively (see [`Engine::attach_tab`]).
 pub const NATIVE_POPUPS: bool = true;
@@ -107,6 +108,86 @@ impl WebViewHost {
     pub fn build<'a>(&'a self, _window: &'a Window, builder: WebViewBuilder<'a>) -> wry::Result<WebView> {
         builder.build_gtk(&self.fixed)
     }
+}
+
+/// Where the page of a view keeps what is left out of it.
+const CUT: &str = "gw-cut";
+
+/// Let the open sidebar, which the top bar draws under the page, show through it: the page leaves that
+/// part out, and draws the edge and the shadow of the sidebar beside it.
+fn leave_room(wv: &webkit2gtk::WebView) {
+    let room = Rc::new(Cell::new((0.0, 0.0)));
+    // SAFETY: only this file uses the key, always with this type.
+    unsafe { wv.set_data(CUT, Rc::clone(&room)) };
+    let clip = Rc::clone(&room);
+    wv.connect_draw(move |wv, cr| {
+        let (left, right) = clip.get();
+        if left + right > 0.0 {
+            let (width, height) = (f64::from(wv.allocated_width()), f64::from(wv.allocated_height()));
+            cr.rectangle(left, 0.0, (width - left - right).max(0.0), height);
+            cr.clip();
+        }
+        glib::Propagation::Proceed
+    });
+    let wv = wv.clone();
+    let weak = wv.downgrade();
+    wv.connect_local("draw", true, move |args| {
+        let (left, right) = room.get();
+        if left + right > 0.0
+            && let Some(wv) = weak.upgrade()
+            && let Some(cr) = args.get(1).and_then(|cr| cr.get::<gtk::cairo::Context>().ok())
+        {
+            let (edge, way) = if left > 0.0 { (left, 1.0) } else { (f64::from(wv.allocated_width()) - right, -1.0) };
+            let shadow = gtk::cairo::LinearGradient::new(edge, 0.0, edge + way * drawer::SHADE, 0.0);
+            for step in 0..=6 {
+                let part = f64::from(step) / 6.0;
+                shadow.add_color_stop_rgba(part, 0.0, 0.0, 0.0, drawer::shade(part * drawer::SHADE));
+            }
+            let _ = cr.set_source(&shadow).and_then(|()| cr.paint());
+            cr.set_source_rgba(0.5, 0.5, 0.5, 0.45);
+            cr.rectangle(if way > 0.0 { edge } else { edge - 1.0 }, 0.0, 1.0, f64::from(wv.allocated_height()));
+            let _ = cr.fill();
+        }
+        Some(false.to_value())
+    });
+}
+
+/// Leave out a part of a view: the sidebar under it shows there and gets the pointer.
+pub fn cut(view: &WebView, cut: Cut) {
+    let wv = view.webview();
+    let scale = f64::from(wv.scale_factor().max(1));
+    let (left, right) = (f64::from(cut.left) / scale, f64::from(cut.right) / scale);
+    // SAFETY: see `leave_room`, which put it there with this type.
+    if let Some(room) = unsafe { wv.data::<Rc<Cell<(f64, f64)>>>(CUT) } {
+        // SAFETY: the view holds it, and is alive here.
+        unsafe { room.as_ref() }.set((left, right));
+    }
+    if let Some(window) = wv.window() {
+        if cut == Cut::default() {
+            // SAFETY: a live window; without a region all of it gets the pointer again.
+            unsafe {
+                gtk::gdk::ffi::gdk_window_input_shape_combine_region(window.as_ptr(), std::ptr::null_mut(), 0, 0);
+            }
+        } else {
+            let (width, height) = (f64::from(cut.width) / scale, f64::from(cut.height) / scale);
+            let part = gtk::cairo::Region::create_rectangle(&gtk::cairo::RectangleInt::new(
+                left.round() as i32,
+                0,
+                (width - left - right).round() as i32,
+                height.round() as i32,
+            ));
+            window.input_shape_combine_region(&part, 0, 0);
+        }
+    }
+    wv.queue_draw();
+}
+
+/// Call `tell` once for each picture of the screen, for `lasts`, or until it returns false.
+pub fn each_frame(window: &Window, lasts: Duration, tell: impl Fn() -> bool + Send + 'static) {
+    let end = Instant::now() + lasts;
+    window.gtk_window().add_tick_callback(move |_, _| {
+        if tell() && Instant::now() < end { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+    });
 }
 
 /// How long a page may take to answer when its tab closes.
@@ -494,12 +575,15 @@ pub fn stop_loading(view: &WebView) {
 }
 
 /// The engine draws it here; another thread makes the file (PNG).
-pub fn take_picture(view: &WebView, _sharp: bool, done: PictureDone) {
+pub fn take_picture(view: &WebView, sharp: bool, done: PictureDone) {
     let options = webkit2gtk::SnapshotOptions::NONE;
     let region = webkit2gtk::SnapshotRegion::Visible;
     view.webview().snapshot(region, options, gio::Cancellable::NONE, move |drawn| {
         let pixels = drawn.map_err(|e| tracing::warn!("no picture of the page: {e}")).ok().and_then(pixels_of);
-        std::thread::spawn(move || done(pixels.as_ref().and_then(png_of)));
+        std::thread::spawn(move || {
+            let pixels = pixels.map(|page| if sharp { page } else { crate::pictures::small(page) });
+            done(pixels.as_ref().and_then(png_of));
+        });
     });
 }
 
@@ -811,11 +895,25 @@ pub fn pick_save_file(window: &Window, default_dir: Option<&Path>, suggested_nam
     linux_chooser::pick(Some(parent), gtk::FileChooserAction::Save, default_dir, suggested_name)
 }
 
-/// On-demand per-tab renderer memory estimate in MiB.
-/// WebKitGTK does not expose a per-tab web process PID on `WebView`, so this
-/// returns `None`.
-pub fn tab_memory_mb(_view: &WebView) -> Option<f32> {
-    None
+/// What the web process of the page takes. Only that process knows its number, and
+/// `linux_extension.c` answers for it. Our own pages (`ours`) share the one of the top bar.
+pub fn tab_memory(view: &WebView, ours: bool, done: MemoryDone) {
+    let question = UserMessage::new("process", None);
+    view.webview().send_message_to_page(&question, gio::Cancellable::NONE, move |answer| {
+        let process = answer.ok().and_then(|m| m.parameters()).and_then(|p| p.get::<i32>());
+        // Adding up the pages of a large process takes some milliseconds.
+        std::thread::spawn(move || {
+            let mb = process.and_then(|id| proportional_mb(&format!("/proc/{id}")));
+            done(mb.map(|mb| PageMemory { mb, shared: ours }));
+        });
+    });
+}
+
+/// The memory of a process, with its part of what it shares with others.
+fn proportional_mb(process: &str) -> Option<f32> {
+    let all = std::fs::read_to_string(format!("{process}/smaps_rollup")).ok()?;
+    let kb: f32 = all.lines().find_map(|line| line.strip_prefix("Pss:"))?.split_whitespace().next()?.parse().ok()?;
+    Some(kb / 1024.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1310,6 +1408,7 @@ impl Engine {
     /// Show the browser's own menu in a page instead of WebKit's, which ignores
     /// the theme and the language of the browser.
     pub fn attach_menu(&self, view: &WebView, signal: Rc<dyn Fn(TabSignal)>) {
+        leave_room(&view.webview());
         view.webview().connect_context_menu(move |_, menu, event, hit| {
             // Opened with the keyboard there is no pointer to follow.
             let (x, y) = event.coords().unwrap_or((8.0, 8.0));
@@ -1335,6 +1434,7 @@ impl Engine {
         let options = LAST_OPTIONS.with(Cell::take);
         let wv = view.webview();
         tune_settings(&wv, options);
+        leave_room(&wv);
         draw_when_ready(&wv);
         swipe_when_used(&wv);
         if let Some(opts) = options

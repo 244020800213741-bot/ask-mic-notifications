@@ -845,6 +845,7 @@
     flushNotesSave();
     if (saveTimer !== null) sendPrefs();
     ntpEl.hidden = true;
+    delete document.documentElement.dataset.ntp;
     shown = false;
     linksStale = linksStale || editing;
     editing = false;
@@ -875,6 +876,7 @@
       if (!shown) {
         shown = true;
         ntpEl.hidden = false;
+        document.documentElement.dataset.ntp = "";
       }
       if (tabId !== searchTab) {
         searchTab = tabId;

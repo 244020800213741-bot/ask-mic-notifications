@@ -44,6 +44,7 @@ use crate::config::{
 };
 use crate::downloader::DownloadControl;
 use crate::downloads::{self, Downloads};
+use crate::drawer::Drawer;
 use crate::energy::{self, PowerStatus};
 use crate::favicons::{self, SharedFavicons};
 use crate::i18n;
@@ -327,6 +328,16 @@ pub enum UserEvent {
         url: String,
         picture: Vec<u8>,
     },
+    /// What the process of a page takes, for the card of its tab.
+    TabMemory {
+        window: WindowId,
+        tab: TabId,
+        memory: Option<memory::PageMemory>,
+    },
+    /// The next picture of the screen, while the sidebar opens or closes.
+    DrawerMoves {
+        window: WindowId,
+    },
     /// The softened copy of the New Tab picture, for the `task` that asked for it.
     WallpaperSoftened {
         window: WindowId,
@@ -554,10 +565,12 @@ pub struct Browser {
     /// Present only while the Energy Saver follows the battery.
     power_watch: Option<platform::PowerWatch>,
     theme_watch: Option<platform::ThemeWatch>,
-    /// The pointer is over the narrow sidebar, which shows the names of the tabs meanwhile.
-    sidebar_open: bool,
+    /// The narrow sidebar, which opens while the pointer is on it.
+    drawer: Drawer,
     /// What the pages of tabs in the background look like, while the cards show it.
     pub(super) cards: pictures::Cards,
+    /// What their processes take, while a person looks at a card.
+    pub(super) measured: memory::Measured,
     next_power_check: Instant,
     /// OS dark mode preference (queried once at startup and when switching to System mode).
     system_dark: bool,
@@ -833,7 +846,7 @@ impl Browser {
             chrome_height: config.appearance.chrome_height_for(is_new_tab(&first_url)),
             sidebar_side: sidebar_side_for(config.appearance.layout),
             sidebar_width: config.appearance.sidebar_width_px(),
-            sidebar_peek: 0,
+            drawer: 0,
             fullscreen: false,
             expanded: is_new_tab(&first_url),
             covered: false,
@@ -1017,8 +1030,9 @@ impl Browser {
             power_status,
             power_watch: None,
             theme_watch: None,
-            sidebar_open: false,
+            drawer: Drawer::default(),
             cards: pictures::Cards::default(),
+            measured: memory::Measured::default(),
             next_power_check: now + POWER_CHECK_INTERVAL,
             system_dark,
             vault: None,
@@ -1314,11 +1328,32 @@ impl Browser {
             chrome_height: self.config.appearance.chrome_height_for(expanded),
             sidebar_side: sidebar_side_for(self.config.appearance.layout),
             sidebar_width: self.config.appearance.sidebar_width_px(),
-            sidebar_peek: if self.sidebar_open { self.config.appearance.sidebar_peek_px() } else { 0 },
+            drawer: self.drawer_px(Instant::now()),
             fullscreen: self.fullscreen,
             expanded,
             covered: self.leaving.new_tab,
         }
+    }
+
+    /// How much the narrow sidebar is open now, in physical pixels.
+    fn drawer_px(&self, now: Instant) -> u32 {
+        let whole = f64::from(self.config.appearance.sidebar_peek_px()) * self.views.window.scale_factor();
+        (whole * self.drawer.at(now)).round() as u32
+    }
+
+    /// The pointer rests on the narrow sidebar, or left it.
+    fn open_drawer(&mut self, open: bool) {
+        let now = Instant::now();
+        let saves_energy = self.energy_saver_active();
+        let Some(lasts) = self.drawer.set(open, self.config.appearance.motion, saves_energy, now) else { return };
+        if !lasts.is_zero() && self.config.appearance.sidebar_peek_px() > 0 {
+            let (proxy, window) = (self.proxy.clone(), self.views.window_id());
+            // A little longer, so that the last picture shows the end of the way.
+            platform::each_frame(&self.views.window, lasts + Duration::from_millis(30), move || {
+                proxy.send_event(UserEvent::DrawerMoves { window }).is_ok()
+            });
+        }
+        self.views.slide_drawer(self.layout());
     }
 
     pub fn sync_titlebar_metrics(&self) {
@@ -1696,9 +1731,13 @@ impl Browser {
         card.enabled && card.show_preview
     }
 
-    fn take_card_picture(&self, id: TabId) {
+    /// A new picture of a page that is on the screen, unless there is a recent one.
+    pub(super) fn take_card_picture(&mut self, id: TabId) {
         let Some(tab) = self.tabs.get(id).filter(|t| !t.loading) else { return };
         let Some(view) = self.views.view(id) else { return };
+        if !self.cards.ask(id, &tab.url, Instant::now()) {
+            return;
+        }
         let (proxy, window, url) = (self.proxy.clone(), self.views.window_id(), tab.url.clone());
         platform::take_picture(
             view,
@@ -2674,9 +2713,17 @@ impl Browser {
             UserEvent::Script { tab, kind, result, .. } => self.on_script(tab, kind, &result),
             UserEvent::Storage(event) => self.on_storage(event),
             UserEvent::Download { notice, .. } => self.on_download(notice),
+            UserEvent::DrawerMoves { .. } => {
+                self.views.slide_drawer(self.layout());
+            }
+            UserEvent::TabMemory { tab, memory, .. } => {
+                self.measured.keep(tab, memory, Instant::now());
+                self.overlay.card_changed(tab);
+            }
             UserEvent::CardPicture { tab, url, picture, .. } => {
                 if self.shows_card_pictures() && self.tabs.get(tab).is_some_and(|t| t.url == url) {
-                    self.cards.keep(tab, &url, picture);
+                    self.cards.keep(tab, &url, picture, Instant::now());
+                    self.overlay.card_changed(tab);
                 }
             }
             UserEvent::WallpaperSoftened { task, blur, picture, .. } => {
@@ -3586,10 +3633,7 @@ impl Browser {
             IpcMessage::ToggleSidebar => self.shortcut(Shortcut::ToggleSidebar),
             IpcMessage::CapturePage => self.capture_page(),
             IpcMessage::OpenSidebar { on } => {
-                if self.sidebar_open != on {
-                    self.sidebar_open = on;
-                    self.relayout();
-                }
+                self.open_drawer(on);
             }
             IpcMessage::SetSidebarWidth { width } => {
                 let mut next = self.config.clone();
@@ -5548,6 +5592,7 @@ impl Browser {
             ctrl.cancel();
         }
         self.active_downloads.clear();
+        self.cards.clear();
         let now = Instant::now();
         self.record_energy_elapsed(now);
         self.flush_stats(now);

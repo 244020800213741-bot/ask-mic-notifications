@@ -525,7 +525,7 @@ impl Default for ToolbarButtons {
             downloads: true,
             sleep_indicator: true,
             energy_indicator: true,
-            stats: true,
+            stats: false,
             bookmarks: false,
             split_view: false,
             sidebar: false,
@@ -1776,6 +1776,10 @@ pub fn migrate(json: &mut Value) {
     {
         privacy.entry("webrtcRelayOnly").or_insert(hidden);
     }
+    // The Statistics button is off for new profiles. In a file from before it could be hidden, it was on.
+    if let Some(buttons) = json.pointer_mut("/appearance/toolbarButtons").and_then(Value::as_object_mut) {
+        buttons.entry("stats").or_insert(Value::Bool(true));
+    }
     if version_of(json) >= 2 {
         return;
     }
@@ -2469,11 +2473,11 @@ mod tests {
     #[test]
     fn toolbar_buttons_serde_and_legacy_stats_default() {
         let defaults = ToolbarButtons::default();
-        assert!(defaults.stats);
+        assert!(!defaults.stats, "a new profile starts with fewer buttons");
         assert!(defaults.order.iter().any(|k| k == "stats"));
 
         let custom = ToolbarButtons {
-            stats: false,
+            stats: true,
             downloads: false,
             ..Default::default()
         };
@@ -2481,8 +2485,8 @@ mod tests {
         let back: ToolbarButtons = serde_json::from_str(&json).unwrap();
         assert_eq!(back, custom);
 
-        // Legacy config JSON omitting `stats` must default it to `true`.
-        let legacy = r#"{
+        // Who had the button before it could be hidden keeps it.
+        let legacy = r#"{ "version": 2, "appearance": { "toolbarButtons": {
             "backForward": true,
             "reload": true,
             "home": false,
@@ -2494,9 +2498,10 @@ mod tests {
             "sleepIndicator": true,
             "energyIndicator": true,
             "sidePanel": false
-        }"#;
-        let parsed: ToolbarButtons = serde_json::from_str(legacy).unwrap();
+        }}}"#;
+        let parsed = read_config(serde_json::from_str(legacy).unwrap()).appearance.toolbar_buttons;
         assert!(parsed.stats);
+        assert!(!read_config(serde_json::json!({ "version": 2 })).appearance.toolbar_buttons.stats);
         assert!(!parsed.private_window);
     }
 }

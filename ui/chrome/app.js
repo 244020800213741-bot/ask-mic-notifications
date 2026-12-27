@@ -149,7 +149,7 @@
   var lastMaximized = null;
   var lastPrivate = null;
   var lastLayoutMode = null;
-  var lastSidebarCollapsed = null;
+  var lastSidebarLook = null;
   var lastSidebarWidth = null;
   var lastMacPad = null;
   var lastUpdateVersion = null;
@@ -455,9 +455,16 @@
     return layout === "sidebarLeft" || layout === "sidebarRight";
   }
 
-  // The narrow sidebar opens while the pointer rests on it. Rust moves the page aside.
+  // The narrow sidebar opens over the page while the pointer rests on it. It is laid out open all the
+  // time and only its rail shows, so no icon moves. Rust uncovers the rest from under the page, and the
+  // styles do that over the New Tab page (`data-sidebar-rail`, `-open` and `-closing`).
+  var RAIL_ENTER = 90; // the pointer only crosses it: nothing opens
+  var RAIL_LEAVE = 170;
+  var RAIL_CLOSES = { smooth: 150, snappy: 95 }; // as in drawer.rs
   var sidebarOpen = false;
   var sidebarTimer = null;
+  var sidebarEnd = null;
+  var overSidebar = false;
 
   function opensOnHover() {
     var a = state && state.appearance;
@@ -466,40 +473,78 @@
 
   function openSidebar(on) {
     clearTimeout(sidebarTimer);
+    sidebarTimer = null;
     if (sidebarOpen === on) return;
     sidebarOpen = on;
-    MB.send({ cmd: "openSidebar", on: on });
-    paintSidebar();
+    clearTimeout(sidebarEnd);
+    var root = document.documentElement;
+    if (on) {
+      delete root.dataset.sidebarClosing;
+      root.dataset.sidebarOpen = "";
+      // The names have to be drawn before the page lets them be seen.
+      requestAnimationFrame(function () {
+        requestAnimationFrame(function () { if (sidebarOpen) MB.send({ cmd: "openSidebar", on: true }); });
+      });
+      return;
+    }
+    MB.send({ cmd: "openSidebar", on: false });
+    root.dataset.sidebarClosing = "";
+    delete root.dataset.sidebarOpen;
+    var still = root.dataset.energySaver === "true";
+    sidebarEnd = setTimeout(function () { delete root.dataset.sidebarClosing; },
+      still ? 0 : (RAIL_CLOSES[state.appearance.motion] || 80) + 40);
+  }
+
+  function closeSidebarSoon() {
+    clearTimeout(sidebarTimer);
+    sidebarTimer = setTimeout(function close() {
+      if (overSidebar) return;
+      // A tab is on its way, or its menu or card is open: the names stay.
+      if (drag || tipWatch) sidebarTimer = setTimeout(close, 200);
+      else openSidebar(false);
+    }, RAIL_LEAVE);
   }
 
   function paintSidebar() {
     var root = document.documentElement;
     var a = state.appearance || {};
-    var collapsed = !!a.sidebarCollapsed && !sidebarOpen;
-    if (collapsed !== lastSidebarCollapsed) {
-      lastSidebarCollapsed = collapsed;
-      if (collapsed) root.dataset.sidebarCollapsed = "true";
+    var rail = opensOnHover();
+    var look = rail ? "rail" : a.sidebarCollapsed ? "collapsed" : "";
+    if (look !== lastSidebarLook) {
+      lastSidebarLook = look;
+      if (look === "collapsed") root.dataset.sidebarCollapsed = "true";
       else delete root.dataset.sidebarCollapsed;
-      if (sidebarOpen) root.dataset.sidebarOpen = "";
-      else delete root.dataset.sidebarOpen;
+      if (rail) root.dataset.sidebarRail = MB.isMac ? "mac" : "";
+      else {
+        clearTimeout(sidebarEnd);
+        ["sidebarRail", "sidebarOpen", "sidebarClosing"].forEach(function (name) { delete root.dataset[name]; });
+      }
     }
-    var width = sidebarOpen ? a.sidebarWidth : state.sidebarWidth;
-    if (!sidebarDrag && typeof width === "number" && width !== lastSidebarWidth) {
-      lastSidebarWidth = width;
-      root.style.setProperty("--sidebar-w", width + "px");
+    if (rail) root.style.setProperty("--drawer-w", a.sidebarWidth + "px");
+    if (!sidebarDrag && typeof state.sidebarWidth === "number" && state.sidebarWidth !== lastSidebarWidth) {
+      lastSidebarWidth = state.sidebarWidth;
+      root.style.setProperty("--sidebar-w", state.sidebarWidth + "px");
     }
   }
 
+  // The part of the sidebar that shows, or will in a moment.
+  function sidebarEdges() {
+    var r = els.sidebar.getBoundingClientRect();
+    if (!opensOnHover() || sidebarOpen) return r;
+    return state.appearance.layout === "sidebarLeft"
+      ? { left: r.left, right: r.left + state.sidebarWidth }
+      : { left: r.right - state.sidebarWidth, right: r.right };
+  }
+
   els.sidebar.addEventListener("pointerenter", function () {
+    overSidebar = true;
     clearTimeout(sidebarTimer);
-    if (!sidebarOpen && opensOnHover()) sidebarTimer = setTimeout(function () { openSidebar(opensOnHover()); }, 140);
+    if (!sidebarOpen && opensOnHover()) sidebarTimer = setTimeout(function () { openSidebar(opensOnHover()); }, RAIL_ENTER);
   });
   els.sidebar.addEventListener("pointerleave", function () {
+    overSidebar = false;
     clearTimeout(sidebarTimer);
-    if (sidebarOpen) sidebarTimer = setTimeout(function close() {
-      if (drag) sidebarTimer = setTimeout(close, 200);
-      else openSidebar(false);
-    }, 180);
+    if (sidebarOpen) closeSidebarSoon();
   });
 
   function syncLayoutPlacement(layout) {
@@ -996,12 +1041,20 @@
   // Tab hover preview card
   // ------------------------------------------------------------------
 
+  // The first card waits for the pointer to rest. The next ones come at once, also over the small gap
+  // between two tabs.
+  var HOVER_CARD_WIDTH = 280; // as in overlay.rs
+  var HOVER_DELAY = 300;
+  var HOVER_STAYS_WARM = 400;
+  var hoverClosedAt = -Infinity;
+
   function cancelTabHover(sendEnd) {
     if (hoverTimer !== null) {
       clearTimeout(hoverTimer);
       hoverTimer = null;
     }
     if (sendEnd && hoverOpen) {
+      hoverClosedAt = performance.now();
       hoverOpen = false;
       hoverTabId = null;
       MB.send({ cmd: "tabHoverEnd" });
@@ -1030,29 +1083,29 @@
       clearTimeout(hoverTimer);
       hoverTimer = null;
     }
-    var r = tabEl.getBoundingClientRect();
-    var layout = state.appearance.layout || "standard";
-    var x = r.left;
-    var y = r.bottom;
-    if (layout === "sidebarLeft") {
-      x = r.right + 6;
-      y = Math.max(0, r.top - 6);
-    } else if (layout === "sidebarRight") {
-      x = Math.max(8, r.left - 268);
-      y = Math.max(0, r.top - 6);
-    }
     hoverTabId = id;
-    if (hoverOpen) {
-      MB.send({ cmd: "tabHover", id: id, x: x, y: y });
-    } else {
+    if (hoverOpen || performance.now() - hoverClosedAt < HOVER_STAYS_WARM) showTabCard(tabEl);
+    else {
       hoverTimer = setTimeout(function () {
         hoverTimer = null;
-        if (drag || hoverTabId !== id) return;
-        hoverOpen = true;
-        MB.send({ cmd: "tabHover", id: id, x: x, y: y });
-      }, 250);
+        if (!drag && hoverTabId === id && tabEl.isConnected) showTabCard(tabEl);
+      }, HOVER_DELAY);
     }
   });
+
+  // Under the tab, or beside the whole sidebar, which can be open over the page by now.
+  function showTabCard(tabEl) {
+    var r = tabEl.getBoundingClientRect();
+    var x = r.left;
+    var y = r.bottom;
+    if (isSidebarLayout(state.appearance.layout)) {
+      var bar = sidebarEdges();
+      x = state.appearance.layout === "sidebarLeft" ? bar.right : Math.max(8, bar.left - HOVER_CARD_WIDTH);
+      y = Math.max(0, r.top - 6);
+    }
+    hoverOpen = true;
+    MB.send({ cmd: "tabHover", id: Number(tabEl.dataset.id), x: x, y: y });
+  }
 
   els.tabs.addEventListener("pointerleave", function () { cancelTabHover(true); });
   els.sidebar.addEventListener("pointerleave", function () { cancelTabHover(true); });

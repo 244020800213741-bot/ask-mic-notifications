@@ -11,7 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::json;
 
-use super::{Browser, QueryTarget, is_new_tab, is_web};
+use super::{Browser, QueryTarget, UserEvent, is_new_tab, is_web};
 use crate::adblock::AdBlocker;
 use crate::config::{StartupBehavior, sanitize_hosts};
 use crate::ipc::{Capability, Panel};
@@ -20,7 +20,7 @@ use crate::page_scripts;
 use crate::platform;
 use crate::protocol::{self, InternalPage};
 use crate::storage::{Bookmark, InlineSuggestion, Job, Query, Suggestion, unix_now};
-use crate::tabs::TabId;
+use crate::tabs::{TabId, TabState};
 use crate::webview::LogicalRect;
 
 /// Suggestions from history and bookmarks (plus the typed text itself).
@@ -78,6 +78,8 @@ pub(super) struct OverlayState {
     tab_search_query: String,
     /// Where the suggestion list goes (under the address bar).
     anchor_hint: Option<LogicalRect>,
+    /// The tab that the hover card is about.
+    hover: Option<TabId>,
     /// The panel's data changed while it was open (re-render on flush).
     pub refresh_pending: bool,
     /// The top bar shows no tooltips for now.
@@ -99,6 +101,11 @@ impl OverlayState {
     /// What the `kind` panel shows is out of date.
     pub fn data_changed(&mut self, kind: PanelKind) {
         self.refresh_pending |= self.panel == Some(kind);
+    }
+
+    /// There is something new for the card of `tab`.
+    pub fn card_changed(&mut self, tab: TabId) {
+        self.refresh_pending |= self.panel == Some(PanelKind::HoverCard) && self.hover == Some(tab);
     }
 
     /// Until when the first list waits: a break counts from the last letter, not from the answer.
@@ -213,6 +220,11 @@ impl Browser {
         }
         self.overlay.last_height = height.min(900.0);
         let mut rect = LogicalRect { height: self.overlay.last_height, ..anchor };
+        if kind == PanelKind::HoverCard {
+            // Next to a tab at the end of a sidebar.
+            let bottom = self.views.window_size().1 - MARGIN;
+            rect.y = rect.y.min(bottom - rect.height).max(MARGIN);
+        }
         if kind == PanelKind::ContextMenu {
             let (w, h) = self.views.window_size();
             let max_h = (h - 2.0 * MARGIN).max(40.0);
@@ -586,6 +598,9 @@ impl Browser {
         if kind == PanelKind::TabSearch {
             return Some(self.tab_search_content(&self.overlay.tab_search_query));
         }
+        if kind == PanelKind::HoverCard {
+            return self.hover_content(self.overlay.hover?);
+        }
         let appearance = self.appearance_payload();
         if kind == PanelKind::Downloads {
             let model = self.downloads.borrow();
@@ -732,12 +747,9 @@ impl Browser {
             return;
         }
         let Some(tab) = self.tabs.get(id) else { return };
-        let memory_mb = if self.config.appearance.hover_card.show_memory && self.views.has_view(id) {
-            self.views.tab_memory_mb(id)
-        } else {
-            None
-        };
-        let group = tab.group_id.and_then(|gid| self.tabs.group(gid));
+        let on_screen = self.tabs.active_id() == Some(id) || self.tabs.is_in_split(id);
+        let awake = tab.state != TabState::Sleeping;
+        self.cards.used(id);
         let (w, h) = self.views.window_size();
         let width = HOVER_CARD_WIDTH.min((w - 2.0 * MARGIN).max(120.0));
         let anchor = LogicalRect {
@@ -746,29 +758,55 @@ impl Browser {
             width,
             height: 0.0,
         };
-        let content = json!({
+        if awake && self.config.appearance.hover_card.show_memory && self.measured.ask(id, Instant::now()) {
+            let (proxy, window) = (self.proxy.clone(), self.views.window_id());
+            self.views.tab_memory(
+                id,
+                Box::new(move |memory| {
+                    let _ = proxy.send_event(UserEvent::TabMemory { window, tab: id, memory });
+                }),
+            );
+        }
+        if on_screen && self.shows_card_pictures() {
+            self.take_card_picture(id);
+        }
+        let Some(content) = self.hover_content(id) else { return };
+        self.overlay.hover = Some(id);
+        self.show_panel(PanelKind::HoverCard, anchor, content);
+    }
+
+    fn hover_content(&self, id: TabId) -> Option<serde_json::Value> {
+        let tab = self.tabs.get(id)?;
+        let group = tab.group_id.and_then(|gid| self.tabs.group(gid));
+        let card = &self.config.appearance.hover_card;
+        // The New Tab page is part of the top bar and has no process of its own.
+        let memory = card.show_memory.then(|| match self.measured.of(id, Instant::now()) {
+            _ if tab.state == TabState::Sleeping => json!({ "is": "freed" }),
+            _ if !self.views.has_view(id) => json!({ "is": "none" }),
+            None => json!({ "is": "asked" }),
+            Some(None) => json!({ "is": "unknown" }),
+            Some(Some(now)) => json!({ "is": "known", "mb": now.mb, "shared": now.shared }),
+        });
+        // Without one the card shows the icon of the site in its place.
+        let picture = self.shows_card_pictures().then(|| {
+            let picture = self.cards.of(id, &tab.url);
+            picture.map(|jpeg| format!("data:image/jpeg;base64,{}", BASE64.encode(jpeg))).unwrap_or_default()
+        });
+        Some(json!({
             "panel": "hoverCard",
             "id": tab.id,
             "title": tab.title,
             "url": tab.url,
+            "security": crate::navigation::security_of(&tab.url),
             "state": tab.state,
-            "memoryMb": memory_mb,
+            "memory": memory,
             "audio": tab.playing_audio,
             "muted": tab.muted,
-            "pinned": tab.pinned,
             "favicon": tab.favicon.as_deref().map(protocol::favicon_url),
             "groupName": group.map(|g| g.name.as_str()),
             "groupColor": group.map(|g| g.color),
-            "picture": self.card_picture(id),
-        });
-        self.show_panel(PanelKind::HoverCard, anchor, content);
-    }
-
-    /// The active tab is on screen: nobody needs a picture of it.
-    fn card_picture(&self, id: TabId) -> Option<String> {
-        let tab = self.tabs.get(id).filter(|_| self.shows_card_pictures() && self.tabs.active_id() != Some(id))?;
-        let picture = self.cards.of(id, &tab.url)?;
-        Some(format!("data:image/jpeg;base64,{}", BASE64.encode(picture)))
+            "picture": picture,
+        }))
     }
 
     pub(super) fn hide_tab_hover(&mut self) {

@@ -4,7 +4,9 @@
 
 use std::collections::VecDeque;
 use std::io::Cursor;
+use std::time::{Duration, Instant};
 
+use image::RgbImage;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{self, FilterType};
 
@@ -14,26 +16,33 @@ use crate::stats;
 use crate::tabs::TabId;
 
 /// The card of a tab is 260 px wide: enough for a sharp picture on most screens.
-const CARD: (u32, u32) = (360, 216);
-const CARD_QUALITY: u8 = 72;
-/// What all small pictures together may take. The oldest go first.
-const CARDS_LIMIT: usize = 4 * 1024 * 1024;
+pub const CARD: (u32, u32) = (320, 180);
+const CARD_QUALITY: u8 = 70;
+/// How many small pictures there are, and what they may take together. The ones that nobody looked at
+/// for the longest time go first.
+const CARDS: usize = 24;
+const CARDS_LIMIT: usize = 1024 * 1024;
+/// A page on the screen gets a new picture only when its last one is older than this.
+const RECENT: Duration = Duration::from_secs(4);
 
 /// The top of a page, as small as the card of its tab shows it (JPEG).
 pub fn for_card(picture: &[u8]) -> Option<Vec<u8>> {
-    let page = image::load_from_memory(picture).ok()?.into_rgb8();
-    let (width, height) = page.dimensions();
-    let wanted = (u64::from(width) * u64::from(CARD.1) / u64::from(CARD.0)).clamp(1, u64::from(height)) as u32;
-    let top = imageops::crop_imm(&page, 0, 0, width, wanted).to_image();
-    let small = if width > CARD.0 {
-        let small_height = (u64::from(wanted) * u64::from(CARD.0) / u64::from(width)).max(1) as u32;
-        imageops::resize(&top, CARD.0, small_height, FilterType::Triangle)
-    } else {
-        top
-    };
+    let small = small(image::load_from_memory(picture).ok()?.into_rgb8());
     let mut out = Vec::new();
     small.write_with_encoder(JpegEncoder::new_with_quality(Cursor::new(&mut out), CARD_QUALITY)).ok()?;
     Some(out)
+}
+
+/// The part that the card shows, at its size.
+pub fn small(page: RgbImage) -> RgbImage {
+    let (width, height) = page.dimensions();
+    let wanted = (u64::from(width) * u64::from(CARD.1) / u64::from(CARD.0)).clamp(1, u64::from(height)) as u32;
+    let top = imageops::crop_imm(&page, 0, 0, width, wanted).to_image();
+    if width <= CARD.0 {
+        return top;
+    }
+    let small_height = (u64::from(wanted) * u64::from(CARD.0) / u64::from(width)).max(1) as u32;
+    imageops::resize(&top, CARD.0, small_height, FilterType::Triangle)
 }
 
 /// The name of the file: what the page is, and when.
@@ -55,40 +64,76 @@ pub fn file_name(title: &str, url: &str, local_seconds: i64) -> String {
     downloads::sanitize_file_name(format!("{} {stamp}.png", short.trim()).trim())
 }
 
-/// The small pictures of tabs that are not on screen.
+struct Card {
+    tab: TabId,
+    /// The address that was drawn.
+    url: String,
+    at: Instant,
+    picture: Vec<u8>,
+}
+
+/// The small pictures of tabs. In memory only, also for normal windows.
 #[derive(Default)]
 pub struct Cards {
-    /// The tab, the address that was drawn, and the picture; the newest at the end.
-    kept: VecDeque<(TabId, String, Vec<u8>)>,
+    /// The one that was used last at the end.
+    kept: VecDeque<Card>,
+    asked: Option<(TabId, Instant)>,
+}
+
+/// A page that only moved to another place in itself looks the same.
+fn page_of(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(page, _)| page)
 }
 
 impl Cards {
-    pub fn keep(&mut self, tab: TabId, url: &str, picture: Vec<u8>) {
+    pub fn keep(&mut self, tab: TabId, url: &str, picture: Vec<u8>, now: Instant) {
         self.forget(tab);
-        self.kept.push_back((tab, url.to_string(), picture));
-        while self.bytes() > CARDS_LIMIT {
+        self.kept.push_back(Card { tab, url: url.to_string(), at: now, picture });
+        while self.kept.len() > CARDS || self.bytes() > CARDS_LIMIT {
             self.kept.pop_front();
         }
     }
 
     /// None when the tab went to another address since.
     pub fn of(&self, tab: TabId, url: &str) -> Option<&[u8]> {
-        self.kept.iter().find(|(t, u, _)| *t == tab && u == url).map(|(_, _, picture)| picture.as_slice())
+        self.find(tab, url).map(|card| card.picture.as_slice())
+    }
+
+    fn find(&self, tab: TabId, url: &str) -> Option<&Card> {
+        self.kept.iter().find(|card| card.tab == tab && page_of(&card.url) == page_of(url))
+    }
+
+    /// Somebody looks at the card of `tab`: its picture goes last.
+    pub fn used(&mut self, tab: TabId) {
+        if let Some(card) = self.kept.iter().position(|card| card.tab == tab).and_then(|at| self.kept.remove(at)) {
+            self.kept.push_back(card);
+        }
+    }
+
+    /// Whether to draw the page again: there is no recent picture of it, and none on its way.
+    pub fn ask(&mut self, tab: TabId, url: &str, now: Instant) -> bool {
+        let recent = |at: Instant| now.saturating_duration_since(at) < RECENT;
+        if self.asked.is_some_and(|(t, at)| t == tab && recent(at)) || self.find(tab, url).is_some_and(|c| recent(c.at)) {
+            return false;
+        }
+        self.asked = Some((tab, now));
+        true
     }
 
     pub fn forget(&mut self, tab: TabId) {
-        self.kept.retain(|(t, ..)| *t != tab);
+        self.kept.retain(|card| card.tab != tab);
+        self.asked.take_if(|(t, _)| *t == tab);
         if self.kept.is_empty() {
             self.kept = VecDeque::new();
         }
     }
 
     pub fn clear(&mut self) {
-        self.kept = VecDeque::new();
+        *self = Self::default();
     }
 
     fn bytes(&self) -> usize {
-        self.kept.iter().map(|(.., picture)| picture.len()).sum()
+        self.kept.iter().map(|card| card.picture.len()).sum()
     }
 }
 
@@ -126,19 +171,37 @@ mod tests {
 
     #[test]
     fn few_small_pictures_are_kept() {
+        let now = Instant::now();
         let mut cards = Cards::default();
-        cards.keep(1, "https://a/", vec![1; 10]);
-        cards.keep(1, "https://b/", vec![2; 10]);
+        cards.keep(1, "https://a/", vec![1; 10], now);
+        cards.keep(1, "https://b/#top", vec![2; 10], now);
         assert!(cards.of(1, "https://a/").is_none(), "another address");
-        assert_eq!(cards.of(1, "https://b/"), Some([2; 10].as_slice()));
-        for tab in 2..8 {
-            cards.keep(tab, "https://c/", vec![0; 1024 * 1024]);
+        assert_eq!(cards.of(1, "https://b/#end"), Some([2; 10].as_slice()));
+        for tab in 2..=CARDS as TabId {
+            cards.keep(tab, "https://c/", vec![0; 10], now);
         }
+        cards.used(1);
+        cards.keep(99, "https://c/", vec![0; 10], now);
+        assert_eq!(cards.kept.len(), CARDS);
+        assert!(cards.of(1, "https://b/").is_some() && cards.of(2, "https://c/").is_none(), "the one nobody looked at goes");
+        cards.keep(100, "https://c/", vec![0; CARDS_LIMIT - 100], now);
         assert!(cards.bytes() <= CARDS_LIMIT);
-        assert!(cards.of(1, "https://b/").is_none() && cards.of(7, "https://c/").is_some(), "the oldest go");
-        cards.forget(7);
-        assert!(cards.of(7, "https://c/").is_none());
+        cards.forget(100);
+        assert!(cards.of(100, "https://c/").is_none());
         cards.clear();
         assert_eq!(cards.bytes(), 0);
+    }
+
+    #[test]
+    fn a_page_is_not_drawn_many_times_a_second() {
+        let start = Instant::now();
+        let later = |ms: u64| start + Duration::from_millis(ms);
+        let mut cards = Cards::default();
+        assert!(cards.ask(1, "https://a/", start));
+        assert!(!cards.ask(1, "https://a/", later(50)), "one is on its way");
+        cards.keep(1, "https://a/", vec![1; 10], later(80));
+        assert!(!cards.ask(1, "https://a/#b", later(900)));
+        assert!(cards.ask(1, "https://b/", later(4900)), "another page");
+        assert!(cards.ask(1, "https://a/", later(9000)), "it can look different by now");
     }
 }

@@ -4,6 +4,7 @@
  * once (WebView2 does both in the browser process, see `windows.rs`). Compiled
  * by `build.rs` and embedded in the browser.
  */
+#include <unistd.h>
 #include <webkit2/webkit-web-extension.h>
 #include <webkitdom/webkitdom.h>
 
@@ -107,9 +108,18 @@ static void on_window(WebKitScriptWorld *world, WebKitWebPage *page, WebKitFrame
 }
 G_GNUC_END_IGNORE_DEPRECATIONS
 
+/* The card of a tab shows what its process takes, and nobody else knows which process that is. */
+static gboolean on_question(WebKitWebPage *page, WebKitUserMessage *message, gpointer data) {
+    if (g_strcmp0(webkit_user_message_get_name(message), "process") != 0)
+        return FALSE;
+    webkit_user_message_send_reply(message, webkit_user_message_new("process", g_variant_new_int32(getpid())));
+    return TRUE;
+}
+
 static void on_page_created(WebKitWebExtension *extension, WebKitWebPage *page, gpointer data) {
     g_signal_connect(page, "context-menu", G_CALLBACK(on_context_menu), NULL);
     g_signal_connect(page, "send-request", G_CALLBACK(on_send_request), NULL);
+    g_signal_connect(page, "user-message-received", G_CALLBACK(on_question), NULL);
 }
 
 /* The settings changed while this process runs. */

@@ -666,6 +666,7 @@ button.pill:hover {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  line-height: 1.4;
 }
 
 .tab-group-count {
@@ -1586,14 +1587,207 @@ button.pill:hover {
   margin-left: 0;
 }
 
-/* The narrow sidebar while the pointer is on it. What lies beside it stays where it was. */
-:root[data-sidebar-open] #sidebar {
-  background: var(--bg-surface);
-  border-color: var(--border-strong);
+/* The narrow sidebar that opens over the page while the pointer rests on it. It is laid out open all
+   the time and only its rail shows: no icon moves when it opens. Under a page Rust uncovers the rest
+   (`drawer.rs`, with the same times); over the New Tab page the clip does. */
+:root {
+  --rail-in: 185ms;
+  --rail-out: 150ms;
+  --rail-text: 150ms;
+  --rail-shift: 6px;
+  --rail-ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-:root[data-sidebar-open] #sidebar-resizer {
+:root[data-motion="snappy"] {
+  --rail-in: 115ms;
+  --rail-out: 95ms;
+  --rail-text: 95ms;
+}
+
+:root[data-motion="reduced"] {
+  --rail-in: 0ms;
+  --rail-out: 0ms;
+  --rail-text: 80ms;
+  --rail-shift: 0px;
+}
+
+:root[data-motion="off"],
+:root[data-energy-saver="true"] {
+  --rail-in: 0ms;
+  --rail-out: 0ms;
+  --rail-text: 0ms;
+  --rail-shift: 0px;
+}
+
+:root[data-sidebar-rail] #sidebar {
+  --rail-rest: calc(100% - var(--sidebar-w));
+  width: var(--drawer-w, 224px);
+  border: 0;
+  clip-path: inset(0 var(--rail-rest) 0 0);
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar {
+  clip-path: inset(0 0 0 var(--rail-rest));
+}
+
+:root[data-sidebar-rail]:is([data-sidebar-open], [data-sidebar-closing]) #sidebar {
+  background: var(--bg-surface);
+}
+
+:root[data-sidebar-rail][data-sidebar-open] #sidebar,
+:root[data-sidebar-rail][data-sidebar-closing]:not([data-ntp]) #sidebar {
+  box-shadow: 0 0 20px rgb(0 0 0 / 0.28);
+  clip-path: inset(0 -24px 0 0);
+}
+
+:root[data-sidebar-rail][data-sidebar-open][data-layout="sidebarRight"] #sidebar,
+:root[data-sidebar-rail][data-sidebar-closing][data-layout="sidebarRight"]:not([data-ntp]) #sidebar {
+  clip-path: inset(0 0 0 -24px);
+}
+
+:root[data-ntp][data-sidebar-rail][data-sidebar-open] #sidebar {
+  transition: clip-path var(--rail-in) var(--rail-ease);
+}
+
+:root[data-ntp][data-sidebar-rail][data-sidebar-closing] #sidebar {
+  transition: clip-path var(--rail-out) var(--rail-ease);
+}
+
+/* On macOS the edge of the page lets a little of this through (`cut` in platform/macos.rs). */
+:root[data-sidebar-rail="mac"]:is([data-sidebar-open], [data-sidebar-closing]):not([data-ntp]) #sidebar {
+  box-shadow: 0 0 0 24px #000;
+}
+
+/* The edge moves with it. Over a page, Rust draws the one that moves (`drawer_edge`). */
+:root[data-sidebar-rail] #sidebar::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--sidebar-w) - 1px);
+  width: 1px;
+  background: var(--border-subtle);
+  pointer-events: none;
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar::after {
+  left: auto;
+  right: calc(var(--sidebar-w) - 1px);
+}
+
+:root[data-sidebar-rail][data-sidebar-open] #sidebar::after {
+  background: var(--border-strong);
+  transform: translateX(calc(var(--drawer-w, 224px) - var(--sidebar-w)));
+}
+
+:root[data-sidebar-rail][data-sidebar-open][data-layout="sidebarRight"] #sidebar::after {
+  transform: translateX(calc(var(--sidebar-w) - var(--drawer-w, 224px)));
+}
+
+:root[data-ntp][data-sidebar-rail][data-sidebar-open] #sidebar::after {
+  transition: transform var(--rail-in) var(--rail-ease);
+}
+
+:root[data-ntp][data-sidebar-rail][data-sidebar-closing] #sidebar::after {
+  transition: transform var(--rail-out) var(--rail-ease);
+}
+
+:root[data-sidebar-rail] #sidebar-resizer {
   display: none;
+}
+
+/* Every row has its icon 18 px from the edge of the rail's middle, open or not. */
+:root[data-sidebar-rail] #sidebar :is(.tab, .tab.pinned, .tab.in-group, #new-tab, .tab-group-chip) {
+  width: 36px;
+  min-width: 0;
+  padding: 0 9px;
+  justify-content: flex-start;
+}
+
+:root[data-sidebar-rail] #sidebar .tab-group-chip {
+  padding: 0 9px 0 14px;
+  gap: 12px;
+}
+
+:root[data-sidebar-rail] #sidebar .tab.in-group::before {
+  left: 0;
+}
+
+:root[data-sidebar-rail]:is([data-sidebar-open], [data-sidebar-closing]) #sidebar :is(.tab, .tab.pinned, #new-tab, .tab-group-chip) {
+  width: 100%;
+}
+
+:root[data-sidebar-rail] #sidebar .tab .tab-audio {
+  position: absolute;
+  left: 22px;
+  right: auto;
+  top: -3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--strip-bg);
+}
+
+:root[data-sidebar-rail] #sidebar .tab .tab-audio .icon {
+  width: 10px;
+  height: 10px;
+}
+
+:root[data-sidebar-rail] #sidebar :is(.tab-title, .new-tab-label, .tab-group-label) {
+  transition: opacity var(--rail-text) linear, transform var(--rail-in) var(--rail-ease);
+}
+
+:root[data-sidebar-rail] #sidebar .tab-close {
+  transition: opacity var(--rail-text) linear;
+}
+
+:root[data-sidebar-rail]:not([data-sidebar-open]) #sidebar :is(.tab-title, .new-tab-label, .tab-group-label, .tab-close) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+:root[data-sidebar-rail]:not([data-sidebar-open]) #sidebar :is(.tab-title, .new-tab-label, .tab-group-label) {
+  transform: translateX(calc(-1 * var(--rail-shift)));
+}
+
+:root[data-sidebar-rail]:not([data-sidebar-open], [data-sidebar-closing]) #sidebar .tab-group-label {
+  display: none;
+}
+
+/* On the right everything is the other way round, so the icons stay at the edge of the window. */
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar :is(#tabs, #sidebar-footer) {
+  align-items: flex-end;
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar :is(.tab, #new-tab, .tab-group-chip) {
+  flex-direction: row-reverse;
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar .tab-group-chip {
+  padding: 0 14px 0 9px;
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar .tab-group-chip .tab-group-count {
+  margin-left: 0;
+  margin-right: auto;
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar .tab-title {
+  text-align: right;
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar .tab.in-group::before {
+  left: auto;
+  right: 0;
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar .tab .tab-audio {
+  left: auto;
+  right: 22px;
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"]:not([data-sidebar-open]) #sidebar :is(.tab-title, .new-tab-label, .tab-group-label) {
+  transform: translateX(var(--rail-shift));
 }
 
 /* ---------- Narrow windows ----------

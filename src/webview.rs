@@ -19,7 +19,7 @@
 //! privileged commands (see `ipc.rs`). Website tabs get native hooks plus a
 //! sealed keyboard-shortcut channel that requires a per-tab secret.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -40,6 +40,7 @@ use crate::loads::LoadSeq;
 use crate::app::{ScriptKind, UserEvent};
 use crate::branding::PROTOCOL_SCHEME;
 use crate::config::Paths;
+use crate::drawer;
 use crate::favicons::SharedFavicons;
 use crate::i18n;
 use crate::ipc::Source;
@@ -92,9 +93,8 @@ pub struct Layout {
     pub chrome_height: u32,
     pub sidebar_side: SidebarSide,
     pub sidebar_width: u32,
-    /// How far the narrow sidebar opens over the page while the pointer is on it. The page moves
-    /// aside by this much and keeps its size, so nothing in it is laid out again.
-    pub sidebar_peek: u32,
+    /// How much the narrow sidebar is open over the page (see `drawer`), in physical pixels.
+    pub drawer: u32,
     pub fullscreen: bool,
     /// The top bar fills the window (New Tab page).
     pub expanded: bool,
@@ -116,12 +116,19 @@ impl Layout {
         }
     }
 
-    /// Where the page starts, in physical pixels: `side` is the sidebar, `peek` what it shows more.
-    fn content_x(&self, side: u32, peek: u32) -> i32 {
+    /// Where the page starts, in physical pixels: `side` is the sidebar.
+    fn content_x(&self, side: u32) -> i32 {
+        if self.sidebar_side == SidebarSide::Left { side as i32 } else { 0 }
+    }
+
+    /// The part of the window that the open sidebar takes from the pages, from left to right.
+    fn drawer_span(&self, window: u32, side: u32) -> (i32, i32) {
+        let (window, side, drawer) = (window as i32, side as i32, self.drawer as i32);
         match self.sidebar_side {
-            SidebarSide::Left => (side + peek) as i32,
-            SidebarSide::Right if side > 0 => -(peek as i32),
-            SidebarSide::Right | SidebarSide::None => 0,
+            _ if side == 0 || drawer == 0 => (0, 0),
+            SidebarSide::Left => (side, (side + drawer).min(window)),
+            SidebarSide::Right => ((window - side - drawer).max(0), window - side),
+            SidebarSide::None => (0, 0),
         }
     }
 }
@@ -173,6 +180,8 @@ struct TabView {
     /// Whether the engine draws it, and where: asking again costs a call to another process.
     shown: Cell<bool>,
     bounds: Cell<Rect>,
+    /// What is left out of it under the open sidebar.
+    cut: Cell<platform::Cut>,
 }
 
 /// What a minimized window does, where the engine doesn't see it by itself
@@ -255,6 +264,11 @@ pub struct Views {
     /// When to give back the memory that a view (or the start of the window) left behind.
     tidy_at: Option<Instant>,
     chrome_bounds: Cell<Rect>,
+    /// The part of the window that the open sidebar covers, from left to right.
+    drawer: Cell<(i32, i32)>,
+    /// The line and the shadow where it ends, while it is open.
+    drawer_edge: RefCell<Option<platform::DrawerEdge>>,
+    text_color: (u8, u8, u8),
     chrome_shown: bool,
     /// Whether the top bar covers the window with the New Tab page.
     shows_new_tab: bool,
@@ -544,6 +558,9 @@ impl Views {
             used_until: 0,
             tidy_at: Some(Instant::now() + TIDY_AFTER_START),
             chrome_bounds: Cell::default(),
+            drawer: Cell::default(),
+            drawer_edge: RefCell::default(),
+            text_color: WindowThemeColors::default().text,
             chrome_shown: true,
             shows_new_tab: layout.expanded,
             resting: Resting::No,
@@ -565,6 +582,7 @@ impl Views {
 
     pub fn set_window_theme(&mut self, colors: WindowThemeColors) {
         self.dark_pages = colors.dark_pages;
+        self.text_color = colors.text;
         self.bg_rgba = (colors.bg.0, colors.bg.1, colors.bg.2, 255);
         self.window.set_theme(Some(if colors.dark { Theme::Dark } else { Theme::Light }));
         platform::apply_window_theme(&self.window, colors);
@@ -856,6 +874,7 @@ impl Views {
                 kind,
                 loads,
                 shown: Cell::new(visible),
+                cut: Cell::default(),
                 bounds: Cell::new(bounds),
             },
         );
@@ -965,6 +984,7 @@ impl Views {
 
     /// Make the engine draw a tab that was hidden, and maybe suspended.
     fn wake(&self, id: TabId, t: &TabView) {
+        self.cut(t);
         if t.shown.get() {
             return;
         }
@@ -972,6 +992,58 @@ impl Views {
         match t.view.set_visible(true) {
             Ok(()) => t.shown.set(true),
             Err(e) => tracing::warn!("set_visible failed for tab {id}: {e}"),
+        }
+    }
+
+    /// Leave out what the open sidebar covers of a page.
+    fn cut(&self, t: &TabView) {
+        let (position, size) = (t.bounds.get().position.to_physical::<i32>(1.0), t.bounds.get().size.to_physical::<u32>(1.0));
+        let (left, right) = drawer::covered(position.x, size.width, self.drawer.get());
+        let cut = if left + right == 0 {
+            platform::Cut::default()
+        } else {
+            platform::Cut { left, right, width: size.width, height: size.height }
+        };
+        if t.cut.replace(cut) != cut {
+            platform::cut(&t.view, cut);
+        }
+    }
+
+    /// The sidebar opens or closes over the pages, a little with each picture.
+    pub fn slide_drawer(&self, layout: Layout) {
+        let (w, _, _, side) = physical_layout(&self.window, layout);
+        let span = layout.drawer_span(w, side);
+        if self.drawer.replace(span) == span {
+            return;
+        }
+        self.tabs.values().filter(|t| t.shown.get()).for_each(|t| self.cut(t));
+        self.draw_edge(layout);
+    }
+
+    /// Put the edge of the open sidebar where it is now. The New Tab page draws it itself.
+    fn draw_edge(&self, layout: Layout) {
+        let (from, to) = self.drawer.get();
+        let mut edge = self.drawer_edge.borrow_mut();
+        if from == to || layout.expanded {
+            *edge = None;
+            return;
+        }
+        let (_, h, top, _) = physical_layout(&self.window, layout);
+        let left = layout.sidebar_side == SidebarSide::Left;
+        if edge.is_none() {
+            let look = drawer::EdgeLook {
+                left,
+                height: h.saturating_sub(top).max(1),
+                scale: self.window.scale_factor(),
+                line: self.text_color,
+            };
+            *edge = platform::DrawerEdge::new(&self.window, &look);
+        }
+        if let Some(edge) = &*edge {
+            edge.place(if left { to } else { from }, top as i32);
+            if let Some(o) = self.overlay.as_ref().filter(|o| o.visible) {
+                platform::raise(&o.view);
+            }
         }
     }
 
@@ -1076,8 +1148,11 @@ impl Views {
         });
     }
 
-    pub fn tab_memory_mb(&self, id: TabId) -> Option<f32> {
-        self.tabs.get(&id).and_then(|t| platform::tab_memory_mb(&t.view))
+    /// Asks what the process of a tab takes. False when the tab has no page of its own.
+    pub fn tab_memory(&self, id: TabId, done: platform::MemoryDone) -> bool {
+        let Some(tab) = self.tabs.get(&id) else { return false };
+        platform::tab_memory(&tab.view, tab.kind != ViewKind::Web, done);
+        true
     }
 
     pub fn pick_folder(&self, initial: Option<&std::path::Path>) -> Option<PathBuf> {
@@ -1135,6 +1210,12 @@ impl Views {
                 place(&t.view, &t.bounds, rect);
             }
         }
+        let (w, _, _, side) = physical_layout(&self.window, layout);
+        self.drawer.set(layout.drawer_span(w, side));
+        self.tabs.values().filter(|t| t.shown.get()).for_each(|t| self.cut(t));
+        // Its height is another one after a change of the window.
+        self.drawer_edge.take();
+        self.draw_edge(layout);
         if platform::CAN_RAISE
             && let Some(o) = &self.overlay
             && o.visible
@@ -1497,16 +1578,10 @@ fn chrome_rect(window: &Window, layout: Layout) -> Rect {
     Rect { position: PhysicalPosition::new(0, 0).into(), size: PhysicalSize::new(w, height).into() }
 }
 
-/// The left edge of the content area in physical pixels.
-fn content_left(window: &Window, layout: Layout, side: u32) -> i32 {
-    let peek = if layout.sidebar_px() > 0 { layout.sidebar_peek } else { 0 };
-    layout.content_x(side, (f64::from(peek) * window.scale_factor()).round() as u32)
-}
-
 fn content_rect(window: &Window, layout: Layout) -> Rect {
     let (w, h, top, side) = physical_layout(window, layout);
     Rect {
-        position: PhysicalPosition::new(content_left(window, layout, side), top as i32).into(),
+        position: PhysicalPosition::new(layout.content_x(side), top as i32).into(),
         size: PhysicalSize::new((w - side).max(1), (h - top).max(1)).into(),
     }
 }
@@ -1527,7 +1602,7 @@ fn split_ratio_at(pos: f64, start: u32, length: u32, gap: u32) -> f32 {
 fn split_rects(window: &Window, layout: Layout, sv: SplitView) -> (Rect, Rect) {
     let (w, h, top, side) = physical_layout(window, layout);
     let gap = split_gap(window);
-    let x0 = content_left(window, layout, side);
+    let x0 = layout.content_x(side);
     let cw = (w - side).max(2);
     let ch = (h - top).max(2);
     let ratio = f64::from(sv.ratio.clamp(0.25, 0.75));
@@ -1585,21 +1660,25 @@ mod tests {
     }
 
     #[test]
-    fn the_page_moves_aside_for_the_open_sidebar() {
-        let layout = |sidebar_side| Layout {
+    fn the_page_keeps_its_place_under_the_open_sidebar() {
+        let layout = |sidebar_side, drawer| Layout {
             chrome_height: 44,
             sidebar_side,
             sidebar_width: 48,
-            sidebar_peek: 176,
+            drawer,
             fullscreen: false,
             expanded: false,
             covered: false,
         };
-        assert_eq!(layout(SidebarSide::Left).content_x(48, 176), 224);
-        assert_eq!(layout(SidebarSide::Left).content_x(48, 0), 48);
-        assert_eq!(layout(SidebarSide::Right).content_x(48, 176), -176);
-        assert_eq!(layout(SidebarSide::Right).content_x(0, 176), 0, "full screen has no sidebar");
-        assert_eq!(layout(SidebarSide::None).content_x(0, 176), 0);
+        for drawer in [0, 60, 176] {
+            assert_eq!(layout(SidebarSide::Left, drawer).content_x(48), 48);
+            assert_eq!(layout(SidebarSide::Right, drawer).content_x(48), 0);
+        }
+        assert_eq!(layout(SidebarSide::Left, 176).drawer_span(1000, 48), (48, 224));
+        assert_eq!(layout(SidebarSide::Right, 176).drawer_span(1000, 48), (776, 952));
+        assert_eq!(layout(SidebarSide::Left, 0).drawer_span(1000, 48), (0, 0));
+        assert_eq!(layout(SidebarSide::Left, 176).drawer_span(1000, 0), (0, 0), "full screen has no sidebar");
+        assert_eq!(layout(SidebarSide::Right, 176).drawer_span(150, 48), (0, 102), "a very narrow window");
     }
 
     #[test]
@@ -1652,12 +1731,12 @@ mod tests {
     #[test]
     fn fullscreen_layout_hides_chrome() {
         assert_eq!(
-            Layout { chrome_height: 82, sidebar_side: SidebarSide::None, sidebar_width: 0, sidebar_peek: 0, fullscreen: true, expanded: false, covered: false }
+            Layout { chrome_height: 82, sidebar_side: SidebarSide::None, sidebar_width: 0, drawer: 0, fullscreen: true, expanded: false, covered: false }
                 .content_top(),
             0
         );
         assert_eq!(
-            Layout { chrome_height: 82, sidebar_side: SidebarSide::None, sidebar_width: 0, sidebar_peek: 0, fullscreen: false, expanded: false, covered: false }
+            Layout { chrome_height: 82, sidebar_side: SidebarSide::None, sidebar_width: 0, drawer: 0, fullscreen: false, expanded: false, covered: false }
                 .content_top(),
             82
         );

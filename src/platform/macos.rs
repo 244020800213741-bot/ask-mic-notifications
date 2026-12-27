@@ -30,28 +30,30 @@ use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
 use objc2::{ClassType, MainThreadMarker, MainThreadOnly, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBitmapImageFileType,
-    NSBitmapImageRep, NSEvent, NSEventMask, NSEventModifierFlags, NSImage, NSMenu,
+    NSBitmapImageRep, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSImage, NSMenu,
     NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSSavePanel,
-    NSUserInterfaceItemIdentification, NSWindow,
+    NSUserInterfaceItemIdentification, NSView, NSWindow,
 };
 use objc2_core_foundation::{CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes};
-use objc2_foundation::{NSArray, NSDate, NSDictionary, NSError, NSSet, NSString, NSURL, NSUserDefaults};
+use objc2_foundation::{NSArray, NSDate, NSDictionary, NSError, NSNumber, NSPoint, NSSet, NSString, NSURL, NSUserDefaults};
+use objc2_quartz_core::{CAGradientLayer, CATransaction};
 use objc2_web_kit::{
-    WKContentRuleList, WKContentRuleListStore, WKUserContentController, WKWebView, WKWebsiteDataStore,
+    WKContentRuleList, WKContentRuleListStore, WKSnapshotConfiguration, WKUserContentController, WKWebView, WKWebsiteDataStore,
 };
 use tao::platform::macos::{WindowBuilderExtMacOS, WindowExtMacOS};
 use tao::window::{Window, WindowBuilder};
 use wry::{WebView, WebViewBuilder, WebViewExtMacOS, WryWebView};
 
 use super::{
-    ClearKinds, DownloadHooks, EngineOptions, NativeFilterFn, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal,
+    ClearKinds, Cut, DownloadHooks, EngineOptions, NativeFilterFn, MemoryDone, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal,
     TitlebarMetrics, WindowEventSignal, WindowThemeColors,
 };
 use crate::adblock::NativeFilter;
 use crate::config::Paths;
+use crate::drawer;
 use crate::energy::PowerStatus;
 use crate::keys::{self, Combo, Key};
-use crate::memory::Pressure;
+use crate::memory::{PageMemory, Pressure};
 
 pub const NATIVE_POPUPS: bool = false;
 pub const NATIVE_DOWNLOADS: bool = false;
@@ -92,6 +94,113 @@ impl WebViewHost {
     pub fn build<'a>(&'a self, window: &'a Window, builder: WebViewBuilder<'a>) -> wry::Result<WebView> {
         builder.build_as_child(window)
     }
+}
+
+thread_local! {
+    /// What the open sidebar takes from a view, at its left and right side, in points.
+    static CUTS: RefCell<HashMap<*const WryWebView, (f64, f64)>> = RefCell::default();
+}
+
+/// Leave out a part of a view: a mask hides it, and `hit_test` leaves its clicks to the sidebar under it.
+/// Beside the sidebar the mask lets a little of the dark strip through that the top bar has there.
+pub fn cut(view: &WebView, cut: Cut) {
+    listen_around_cuts();
+    let webview = view.webview();
+    let key = std::ptr::from_ref::<WryWebView>(&webview);
+    let Some(layer) = webview.layer() else { return };
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    if cut == Cut::default() {
+        CUTS.with_borrow_mut(|cuts| cuts.remove(&key));
+        // SAFETY: taking the mask away needs nothing.
+        unsafe { layer.setMask(None) };
+    } else {
+        let bounds = webview.bounds();
+        let width = bounds.size.width.max(1.0);
+        let part = |pixels: u32| f64::from(pixels) / f64::from(cut.width.max(1));
+        let (left, right) = (part(cut.left), part(cut.right));
+        CUTS.with_borrow_mut(|cuts| cuts.insert(key, (left * width, right * width)));
+        let mut stops: Vec<(f64, f64)> = vec![(0.0, 0.0), (left.max(right), 0.0)];
+        stops.extend((0..=6).map(|step| {
+            let part = f64::from(step) / 6.0 * drawer::SHADE;
+            (left.max(right) + part / width, 1.0 - drawer::shade(part) * 1.6)
+        }));
+        stops.push((1.0, 1.0));
+        let mask = CAGradientLayer::new();
+        mask.setFrame(bounds);
+        let (start, end) = if left > 0.0 { (0.0, 1.0) } else { (1.0, 0.0) };
+        mask.setStartPoint(NSPoint::new(start, 0.5));
+        mask.setEndPoint(NSPoint::new(end, 0.5));
+        let colors: Vec<Retained<AnyObject>> = stops
+            .iter()
+            .map(|(_, alpha)| {
+                let color: CFRetained<_> = NSColor::colorWithWhite_alpha(0.0, *alpha).CGColor().into();
+                // SAFETY: every Core Foundation object is an Objective-C object too.
+                unsafe { Retained::retain(CFRetained::as_ptr(&color).as_ptr().cast::<AnyObject>()) }
+            })
+            .collect::<Option<_>>()
+            .unwrap_or_default();
+        let places: Vec<_> = stops.iter().map(|(place, _)| NSNumber::new_f64(place.min(1.0))).collect();
+        // SAFETY: the colours are `CGColor` objects, as the layer wants them.
+        unsafe { mask.setColors(Some(&NSArray::from_retained_slice(&colors))) };
+        mask.setLocations(Some(&NSArray::from_retained_slice(&places)));
+        // SAFETY: the mask belongs to no other layer.
+        unsafe { layer.setMask(Some(&mask)) };
+    }
+    CATransaction::commit();
+}
+
+/// Whether a point of the window lies in the part of a view that the open sidebar covers.
+fn is_cut(view: &WryWebView, in_window: NSPoint) -> bool {
+    let Some((left, right)) = CUTS.with_borrow(|cuts| cuts.get(&std::ptr::from_ref(view)).copied()) else { return false };
+    let x = view.convertPoint_fromView(in_window, None).x;
+    x < left || x >= view.bounds().size.width - right
+}
+
+/// `wry`'s view answers for its whole rectangle. These are added to its class once.
+fn listen_around_cuts() {
+    static ADDED: std::sync::Once = std::sync::Once::new();
+    ADDED.call_once(|| {
+        let class = std::ptr::from_ref::<AnyClass>(WryWebView::class()).cast_mut();
+        let hit: unsafe extern "C-unwind" fn(&WryWebView, Sel, NSPoint) -> *mut NSView = hit_test;
+        let moved: unsafe extern "C-unwind" fn(&WryWebView, Sel, &NSEvent) = mouse_moved;
+        // SAFETY: the functions have the signatures that their type strings describe, and AppKit
+        // calls them on the main thread with live objects.
+        unsafe {
+            let hit =
+                std::mem::transmute::<unsafe extern "C-unwind" fn(&WryWebView, Sel, NSPoint) -> *mut NSView, Imp>(hit);
+            let moved = std::mem::transmute::<unsafe extern "C-unwind" fn(&WryWebView, Sel, &NSEvent), Imp>(moved);
+            let _ = class_addMethod(class, sel!(hitTest:), hit, c"@@:{CGPoint=dd}".as_ptr());
+            let _ = class_addMethod(class, sel!(mouseMoved:), moved, c"v@:@".as_ptr());
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn hit_test(view: &WryWebView, _: Sel, point: NSPoint) -> *mut NSView {
+    // SAFETY: the view above it lives as long as the view does; its coordinates are the ones of `point`.
+    let in_window = unsafe { view.superview() }.map_or(point, |above| above.convertPoint_toView(point, None));
+    if is_cut(view, in_window) {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: every `NSView` has this method.
+    unsafe { msg_send![super(view, WKWebView::class()), hitTest: point] }
+}
+
+unsafe extern "C-unwind" fn mouse_moved(view: &WryWebView, _: Sel, event: &NSEvent) {
+    if !is_cut(view, event.locationInWindow()) {
+        // SAFETY: every `NSView` has this method.
+        let _: () = unsafe { msg_send![super(view, WKWebView::class()), mouseMoved: event] };
+    }
+}
+
+/// Call `tell` about once for each picture of the screen, for `lasts`, or until it returns false.
+pub fn each_frame(_window: &Window, lasts: Duration, tell: impl Fn() -> bool + Send + 'static) {
+    std::thread::spawn(move || {
+        let end = Instant::now() + lasts;
+        while Instant::now() < end && tell() {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    });
 }
 
 pub fn prepare_environment(_hardware_acceleration: bool, _data_dir: &Path) {}
@@ -324,8 +433,8 @@ pub fn stop_loading(view: &WebView) {
     unsafe { view.webview().stopLoading() };
 }
 
-/// What a view shows, as a PNG file.
-pub fn take_picture(view: &WebView, _sharp: bool, done: PictureDone) {
+/// What a view shows, as a PNG file. One that is not `sharp` is as small as the card of a tab.
+pub fn take_picture(view: &WebView, sharp: bool, done: PictureDone) {
     let done = Cell::new(Some(done));
     let block = RcBlock::new(move |picture: *mut NSImage, _error: *mut NSError| {
         let Some(done) = done.take() else { return };
@@ -338,8 +447,15 @@ pub fn take_picture(view: &WebView, _sharp: bool, done: PictureDone) {
         });
         done(png.map(|file| file.to_vec()));
     });
+    let small = (!sharp).then(|| {
+        // SAFETY: a new object, on the main thread.
+        let config = unsafe { WKSnapshotConfiguration::new(objc2::MainThreadMarker::new_unchecked()) };
+        // SAFETY: as above; the engine reads the number.
+        unsafe { config.setSnapshotWidth(Some(&NSNumber::new_u32(crate::pictures::CARD.0))) };
+        config
+    });
     // SAFETY: a live view, on the main thread; the engine copies the block.
-    unsafe { view.webview().takeSnapshotWithConfiguration_completionHandler(None, &block) };
+    unsafe { view.webview().takeSnapshotWithConfiguration_completionHandler(small.as_deref(), &block) };
 }
 
 /// The tab closed or went to sleep.
@@ -711,9 +827,32 @@ pub fn pick_save_file_off_thread(
 
 pub fn complete_blob_download(_token: u64, _chosen_path: Option<PathBuf>) {}
 
-/// On-demand per-tab renderer memory estimate in MiB (not exposed by WKWebView).
-pub fn tab_memory_mb(_view: &WebView) -> Option<f32> {
-    None
+/// What the web process of the page takes, as the Activity Monitor counts it. WebKit has the number of
+/// that process under a name that is not in its public headers, so it is asked for it first.
+pub fn tab_memory(view: &WebView, _ours: bool, done: MemoryDone) {
+    let web = view.webview();
+    let number = objc2::sel!(_webProcessIdentifier);
+    // SAFETY: a live view, on the main thread, which says that it has this method. It returns a `pid_t`.
+    let process: libc::pid_t = unsafe {
+        let known: bool = objc2::msg_send![&*web, respondsToSelector: number];
+        if known { objc2::msg_send![&*web, _webProcessIdentifier] } else { 0 }
+    };
+    done(footprint_mb(process).map(|mb| PageMemory { mb, shared: false }));
+}
+
+fn footprint_mb(process: libc::pid_t) -> Option<f32> {
+    if process <= 0 {
+        return None;
+    }
+    // SAFETY: plain numbers, for which zero is a value. The call fills the structure of this version.
+    let used = unsafe {
+        let mut used: libc::rusage_info_v0 = std::mem::zeroed();
+        if libc::proc_pid_rusage(process, libc::RUSAGE_INFO_V0, (&raw mut used).cast()) != 0 {
+            return None;
+        }
+        used.ri_phys_footprint
+    };
+    (used > 0).then(|| (used as f64 / 1_048_576.0) as f32)
 }
 
 // ---------------------------------------------------------------------------
