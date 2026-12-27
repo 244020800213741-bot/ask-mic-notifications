@@ -1301,6 +1301,7 @@
     "readFailed": "Impossible de lire ces données. Rouvrez la page dans un instant."
   },
   "passwords": {
+    "keyInFile": "La clé de vos mots de passe se trouve dans un fichier de votre profil, car le navigateur ne peut utiliser aucun trousseau sur ce système. Qui peut lire ce dossier peut les lire. Activez le chiffrement du disque pour le protéger.",
     "keyringLocked": "Déverrouillez le trousseau du système pour ouvrir le coffre.",
     "keyMissing": "La clé de ce coffre a disparu ou ne s’ouvre pas sur cet ordinateur : rien ne peut y être lu. Effacez le coffre dans Paramètres pour en créer un nouveau.",
     "damaged": "Le fichier du coffre est endommagé et ne s’ouvre pas. Effacez le coffre dans Paramètres pour en créer un nouveau.",

@@ -1301,6 +1301,7 @@
     "readFailed": "This data could not be read. Open the page again in a moment."
   },
   "passwords": {
+    "keyInFile": "The key of your passwords is in a file of your profile, because the browser can use no keyring on this system. Whoever can read that folder can read them. Turn on the encryption of the disk to protect it.",
     "keyringLocked": "Unlock the system keyring to open the vault.",
     "keyMissing": "The key of this vault is missing or can't be opened on this computer, so nothing in it can be read. Erase the vault in Settings to start a new one.",
     "damaged": "The file of the vault is damaged and can't be opened. Erase the vault in Settings to start a new one.",

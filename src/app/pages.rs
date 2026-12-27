@@ -2110,8 +2110,9 @@ impl Browser {
                 "damaged": saved > read,
             }))
         });
-        let payload = listed
+        let mut payload = listed
             .unwrap_or_else(|e| json!({ "type": "vaultData", "ok": false, "isPrivate": is_private, "error": e }));
+        payload["keyInFile"] = (!is_private && crate::vault::key_is_readable(&self.paths.data_dir)).into();
         self.send_to_page(tab, cap, &payload);
     }
 

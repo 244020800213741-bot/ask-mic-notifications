@@ -1301,6 +1301,7 @@
     "readFailed": "Não foi possível ler estes dados. Abra a página de novo daqui a pouco."
   },
   "passwords": {
+    "keyInFile": "A chave das suas senhas está em um arquivo do seu perfil, porque o navegador não tem um chaveiro que possa usar neste sistema. Quem conseguir ler essa pasta consegue ler as senhas. Ative a criptografia do disco para protegê-la.",
     "keyringLocked": "Desbloqueie o chaveiro do sistema para abrir o cofre.",
     "keyMissing": "A chave deste cofre sumiu ou não abre neste computador, então nada nele pode ser lido. Apague o cofre nas Configurações para começar outro.",
     "damaged": "O arquivo do cofre está danificado e não abre. Apague o cofre nas Configurações para começar outro.",

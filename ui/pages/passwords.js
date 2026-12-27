@@ -344,6 +344,7 @@
       entries = msg.ok && Array.isArray(msg.passwords) ? msg.passwords : [];
       renderPrivateState();
       renderList();
+      document.getElementById("pw-key-notice").hidden = !msg.keyInFile;
       if (!msg.ok) toast(msg.error || MB.t("settings.autofill.actionFailed"));
       else if (msg.damaged) toast(MB.t("passwords.someDamaged"));
       return;

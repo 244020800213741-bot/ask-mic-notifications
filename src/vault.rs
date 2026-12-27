@@ -7,7 +7,10 @@
 //! - Master key (`vault.key`) is sealed with Windows DPAPI (`CryptProtectData`
 //!   with `CRYPTPROTECT_UI_FORBIDDEN`) on Windows. On Linux it is kept in the
 //!   system keyring and `vault.key` only says which entry it is; without a
-//!   keyring, and on macOS, the key stays in that file with `0o600` permissions.
+//!   keyring, and on macOS, the key stays in that file with `0o600` permissions,
+//!   and the page of the passwords says so. (The macOS keychain ties an entry to the
+//!   signature of the program. Without a paid Apple account every version has another
+//!   one, so each update would ask for the password of the keychain, or lose the vault.)
 //! - Private Browsing (`ephemeral = true`) performs **zero** disk reads or
 //!   writes: reads return empty collections and writes return an explicit error.
 //! - Payment methods **never** store CVV codes.
@@ -1328,21 +1331,31 @@ pub fn unlock_keyring(data_dir: &Path) -> bool {
     }
 }
 
+/// The id of its entry, once the keyring gave the same key back.
+fn store_in_keyring(key: &[u8; MASTER_KEY_LEN], keyring: &dyn Keyring, ask: bool) -> Result<String, String> {
+    let id = format!("{:032x}", u128::from(OsRng.next_u64()) << 64 | u128::from(OsRng.next_u64()));
+    let mut stored = keyring.store(&id, key, ask).and_then(|()| keyring.load(&id)).map_err(|e| format!("{e:?}"))?;
+    let same = stored[..] == key[..];
+    zeroize_bytes(&mut stored);
+    if same { Ok(id) } else { Err("the keyring changed it".into()) }
+}
+
+/// Whether the key lies in a file that whoever reads the profile can use: macOS, and Linux without a
+/// keyring. On Windows the account of the person protects that file.
+pub fn key_is_readable(data_dir: &Path) -> bool {
+    let key_path = data_dir.join(VAULT_KEY_FILE);
+    cfg!(not(windows)) && key_path.exists() && keyring_entry(&key_path).is_none()
+}
+
 /// Move a key that is still in its file to the system keyring. The file is
 /// replaced only after the keyring gave the same key back.
 fn move_key_to_keyring(key_path: &Path, keyring: &dyn Keyring, ask: bool) -> Result<(), String> {
     let mut key = unprotect_key_bytes(
         &fs::read(key_path).map_err(|e| format!("failed to read vault key file: {e}"))?,
     )?;
-    let mut id = [0u8; 16];
-    OsRng.fill_bytes(&mut id);
-    let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
-    let stored = keyring.store(&id, &key, ask).and_then(|()| keyring.load(&id));
-    let same = stored.as_ref().is_ok_and(|saved| saved[..] == key[..]);
+    let stored = store_in_keyring(&key, keyring, ask);
     zeroize_bytes(&mut key);
-    if !same {
-        return Err(stored.map_or_else(|e| format!("{e:?}"), |_| "the keyring changed it".into()));
-    }
+    let id = stored?;
     let _no_erase = KEY_FILE.lock().unwrap_or_else(PoisonError::into_inner);
     if !key_path.exists() {
         return keyring.remove(&id).map_err(|e| format!("{e:?}"));
@@ -1379,8 +1392,12 @@ fn load_or_create_master_key(
 
     let mut key = [0u8; MASTER_KEY_LEN];
     OsRng.fill_bytes(&mut key);
-    let protected = protect_key_bytes(&key)?;
-    write_key_file(key_path, &protected)?;
+    // An open keyring takes it at once, and then it never touches the disk. A locked one is asked in
+    // the background: what the person saves meanwhile must not be lost.
+    match keyring.map(|k| store_in_keyring(&key, k, false)) {
+        Some(Ok(id)) => write_key_file(key_path, format!("{IN_KEYRING}{id}").as_bytes())?,
+        _ => write_key_file(key_path, &protect_key_bytes(&key)?)?,
+    }
     Ok(key)
 }
 
@@ -1502,39 +1519,29 @@ fn unprotect_key_bytes(raw: &[u8]) -> Result<[u8; MASTER_KEY_LEN], String> {
     Ok(key)
 }
 
-#[cfg(unix)]
-fn write_key_file(key_path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    let tmp_path = key_path.with_extension("key.tmp");
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp_path)
-        .map_err(|e| format!("failed to create vault key file: {e}"))?;
-    file.write_all(bytes).map_err(|e| format!("failed to write vault key file: {e}"))?;
-    file.sync_all().map_err(|e| format!("failed to sync vault key file: {e}"))?;
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("failed to set 0600 permissions on vault key: {e}"))?;
-    fs::rename(&tmp_path, key_path)
-        .map_err(|e| format!("failed to persist vault key file: {e}"))
-}
-
-#[cfg(not(unix))]
+/// Puts `bytes` in the place of the key file. What was in it is written over: a file that is only
+/// replaced leaves its content on the disk. (A disk that copies on writing keeps the old blocks anyway.)
 fn write_key_file(key_path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
 
-    let tmp_path = key_path.with_extension("key.tmp");
-    let mut file = fs::File::create(&tmp_path)
-        .map_err(|e| format!("failed to create vault key file: {e}"))?;
-    file.write_all(bytes).map_err(|e| format!("failed to write vault key file: {e}"))?;
-    file.sync_all().map_err(|e| format!("failed to sync vault key file: {e}"))?;
-    drop(file);
-    fs::rename(&tmp_path, key_path)
-        .map_err(|e| format!("failed to persist vault key file: {e}"))
+    // On Windows it was never in the clear.
+    let before = cfg!(unix).then(|| fs::OpenOptions::new().write(true).open(key_path).ok()).flatten();
+    // A name that nobody can know or prepare, and that two windows never share.
+    let tmp_path = key_path.with_extension(format!("{:016x}.tmp", OsRng.next_u64()));
+    let written = crate::owner_only::create_new_file(&tmp_path)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+        .and_then(|()| fs::rename(&tmp_path, key_path));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write the vault key file: {e}"));
+    }
+    if let Some(mut old) = before {
+        let len = old.metadata().map_or(0, |m| m.len()).min(4096);
+        if let Err(e) = old.write_all(&vec![0; len as usize]).and_then(|()| old.sync_all()) {
+            tracing::warn!("the old key file was not written over: {e}");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2146,6 +2153,34 @@ Site,https://brave.com/login,user1,pass1,note1\n";
         keyring.erase_after_store.store(true, Ordering::SeqCst);
         move_key_to_keyring(&key_path, &keyring, true).expect("nothing to move any more");
         assert!(left().is_empty() && keyring.entries.lock().unwrap().is_empty(), "the key came back: {:?}", left());
+    }
+
+    #[test]
+    fn an_open_keyring_gets_a_new_key_before_any_file_does() {
+        let dir = tempdir().expect("tempdir");
+        let key_path = dir.path().join(VAULT_KEY_FILE);
+        let keyring = FakeKeyring::default();
+        let key = load_or_create_master_key(&key_path, Some(&keyring)).expect("key");
+        let id = keyring_entry(&key_path).expect("the file only names the entry");
+        assert_eq!(keyring.entries.lock().unwrap()[&id], key);
+        assert!(!key_is_readable(dir.path()));
+        assert_eq!(load_or_create_master_key(&key_path, Some(&keyring)), Ok(key));
+
+        // A locked one is not asked here: the file has the key until it is open.
+        fs::remove_file(&key_path).expect("remove");
+        assert!(!key_is_readable(dir.path()), "no vault");
+        keyring.locked.store(true, Ordering::SeqCst);
+        let key = load_or_create_master_key(&key_path, Some(&keyring)).expect("key");
+        assert_eq!(key_is_readable(dir.path()), cfg!(not(windows)));
+        #[cfg(unix)]
+        fs::hard_link(&key_path, dir.path().join("old")).expect("link");
+        move_key_to_keyring(&key_path, &keyring, true).expect("moved");
+        assert!(!key_is_readable(dir.path()));
+        assert_eq!(load_or_create_master_key(&key_path, Some(&keyring)), Ok(key));
+        #[cfg(unix)]
+        assert_eq!(fs::read(dir.path().join("old")).expect("read"), [0; MASTER_KEY_LEN], "nothing is left on the disk");
+        let names = fs::read_dir(dir.path()).expect("list").flatten().map(|f| f.file_name());
+        assert_eq!(names.filter(|n| n != "old").collect::<Vec<_>>(), [VAULT_KEY_FILE]);
     }
 
     #[test]
