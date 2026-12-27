@@ -427,7 +427,7 @@
       "status": "Actifs : {awake}, en veille : {sleeping}",
       "processesGroup": "Onglets du même site",
       "shareSites": "Partager la mémoire entre les onglets d'un même site",
-      "shareSitesHint": "Utilise moins de mémoire quand plusieurs onglets d'un même site sont ouverts. Si l'un d'eux ne répond plus, les autres de ce site s'arrêtent aussi.",
+      "shareSitesHint": "Plusieurs onglets d’un même site utilisent moins de mémoire au total, mais une plus grande part reste dans la RAM, car les onglets que vous ne voyez pas ne se reposent pas. Si l’un d’eux ne répond plus, les autres de ce site s’arrêtent aussi.",
       "hardware": "Accélération matérielle",
       "hardwareHint": "Utilise votre carte graphique pour dessiner les pages. Désactivez-la si les pages scintillent ou s’affichent mal.",
       "captureVideos": "Afficher les vidéos dans les enregistrements d’écran",

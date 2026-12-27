@@ -427,7 +427,7 @@
       "status": "Ativas: {awake}, suspensas: {sleeping}",
       "processesGroup": "Abas do mesmo site",
       "shareSites": "Compartilhar memória entre abas do mesmo site",
-      "shareSitesHint": "Usa menos memória quando você mantém várias abas de um site abertas. Se uma delas parar de responder, as outras desse site também param.",
+      "shareSitesHint": "Várias abas de um mesmo site usam menos memória no total, mas uma parte maior fica na RAM, porque as abas que você não vê não descansam. Se uma delas parar de responder, as outras desse site também param.",
       "hardware": "Aceleração de hardware",
       "hardwareHint": "Usa a placa de vídeo para desenhar as páginas. Desative se elas piscarem ou aparecerem com falhas.",
       "captureVideos": "Mostrar vídeos em gravações de tela",

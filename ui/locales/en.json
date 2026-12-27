@@ -427,7 +427,7 @@
       "status": "{awake} awake, {sleeping} sleeping",
       "processesGroup": "Tabs of the same site",
       "shareSites": "Share memory between tabs of the same site",
-      "shareSitesHint": "Uses less memory when you keep several tabs of one site open. If one of them stops responding, the others of that site stop too.",
+      "shareSitesHint": "Several tabs of one site take less memory in total, but more of it stays in RAM, because the tabs you don't see can't rest. If one of them stops responding, the others of that site stop too.",
       "hardware": "Hardware acceleration",
       "hardwareHint": "Uses your graphics card to draw pages. Turn it off if pages flicker or look wrong.",
       "captureVideos": "Show videos in screen recordings",
