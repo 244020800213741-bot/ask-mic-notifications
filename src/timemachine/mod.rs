@@ -9,6 +9,7 @@
 //! What starts a snapshot, and what the person sees, is in `app/timemachine.rs`.
 
 pub mod address;
+pub mod ask;
 pub mod css;
 pub mod diff;
 pub mod files;

@@ -49,9 +49,11 @@ use crate::platform::{
     self, ClearKinds, DownloadHooks, Engine, EngineOptions, EngineSwitches, NativeFilterFn, PrivacyRequestPolicy, TabHooks, TabSignal,
     WebViewHost, WindowThemeColors,
 };
-use crate::protocol::{self, InternalPage};
-use crate::storage::{Job, StorageHandle};
+use crate::protocol::{self, InternalPage, SavedPage};
+use crate::storage::{Job, StorageHandle, unix_now};
 use crate::tabs::{SplitOrientation, SplitView, TabId};
+use crate::timemachine::library::Handle;
+use crate::timemachine::store::from_hex;
 
 const WINDOW_ICON_PNG: &[u8] = include_bytes!("../assets/icons/gunwale-48.png");
 
@@ -240,7 +242,8 @@ pub struct Views {
     overlay: Option<Overlay>,
     chrome: WebView,
     engine: Engine,
-    context: WebContext,
+    /// Of every normal window.
+    context: Rc<RefCell<WebContext>>,
     host: WebViewHost,
     pub window: Window,
     window_id: WindowId,
@@ -256,6 +259,8 @@ pub struct Views {
     wallpaper: WallpaperSlot,
     favicons: SharedFavicons,
     storage: StorageHandle,
+    /// Has the saved pages. `None` in a private window.
+    time_machine: Option<Handle>,
     downloads: DownloadHooks,
     /// Whether this window refuses permission requests; the open pages read it too.
     refuse_permissions: Arc<AtomicBool>,
@@ -436,8 +441,10 @@ impl Views {
         language: &str,
         favicons: SharedFavicons,
         storage: StorageHandle,
+        time_machine: Option<Handle>,
         downloads: DownloadHooks,
         filter_rules: NativeFilterFn,
+        beside: Option<&Self>,
     ) -> Result<Self, ViewError> {
         let bg_rgba = (theme_colors.bg.0, theme_colors.bg.1, theme_colors.bg.2, 255);
         let mut wb = WindowBuilder::new()
@@ -467,9 +474,15 @@ impl Views {
             window.set_maximized(true);
         }
         let host = WebViewHost::new(&window);
-        let mut context = WebContext::new(Some(web_data_dir));
-        let language = Arc::new(RwLock::new(language.to_string()));
-        let wallpaper: WallpaperSlot = Arc::new(RwLock::new(None));
+        // A window of the same profile uses the engine that runs already.
+        let (context, language, wallpaper) = match beside {
+            Some(other) => (Rc::clone(&other.context), Arc::clone(&other.language), Arc::clone(&other.wallpaper)),
+            None => (
+                Rc::new(RefCell::new(WebContext::new(Some(web_data_dir)))),
+                Arc::new(RwLock::new(language.to_string())),
+                WallpaperSlot::default(),
+            ),
+        };
 
         let chrome = {
             let options = EngineOptions {
@@ -487,6 +500,7 @@ impl Views {
             let give_up = Instant::now() + PROFILE_BUSY_LIMIT;
             loop {
                 let ipc_proxy = proxy.clone();
+                let mut context = context.borrow_mut();
                 let register = !context.is_custom_protocol_registered(PROTOCOL_SCHEME);
                 let builder = WebViewBuilder::new_with_web_context(&mut context);
                 let builder = with_protocol(
@@ -496,6 +510,7 @@ impl Views {
                     register,
                     &favicons,
                     &storage,
+                    &time_machine,
                 )
                     .with_url(InternalPage::Chrome.load_url())
                     .with_bounds(chrome_rect(&window, layout))
@@ -514,7 +529,10 @@ impl Views {
                     // The top bar never navigates anywhere else.
                     .with_navigation_handler(|url| protocol::page_of(&url) == Some(InternalPage::Chrome))
                     .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
-                let builder = platform::configure_builder(builder, options);
+                let mut builder = platform::configure_builder(builder, options);
+                if let Some(other) = beside {
+                    builder = platform::share_engine(builder, &other.chrome);
+                }
                 match host.build(&window, builder) {
                     Err(e) if platform::is_profile_busy(&e) && Instant::now() < give_up => {
                         tracing::info!("the profile is still in use; trying again");
@@ -553,6 +571,7 @@ impl Views {
             wallpaper,
             favicons,
             storage,
+            time_machine,
             downloads,
             refuse_permissions: Arc::new(AtomicBool::new(true)),
             used_until: 0,
@@ -750,8 +769,10 @@ impl Views {
         // Websites get nothing from it, and WebView2 would answer every address that starts with
         // `https://<scheme>.` with it, real websites too.
         let register =
-            kind == ViewKind::Internal && !self.context.is_custom_protocol_registered(PROTOCOL_SCHEME);
-        let builder = WebViewBuilder::new_with_web_context(&mut self.context);
+            kind == ViewKind::Internal && !self.context.borrow().is_custom_protocol_registered(PROTOCOL_SCHEME);
+        let context = Rc::clone(&self.context);
+        let mut context = context.borrow_mut();
+        let builder = WebViewBuilder::new_with_web_context(&mut context);
         // External websites use the standard white canvas (#FFFFFF) so pages
         // without an explicit body background-color never become unreadable on dark chrome.
         let view_bg = if kind == ViewKind::Web { (255, 255, 255, 255) } else { self.bg_rgba };
@@ -762,6 +783,7 @@ impl Views {
             register,
             &self.favicons,
             &self.storage,
+            &self.time_machine,
         )
             .with_url(load_url)
             .with_bounds(bounds)
@@ -1354,8 +1376,10 @@ impl Views {
         };
         let ipc_proxy = self.proxy.clone();
         let window_id = self.window_id;
-        let register = !self.context.is_custom_protocol_registered(PROTOCOL_SCHEME);
-        let builder = WebViewBuilder::new_with_web_context(&mut self.context);
+        let context = Rc::clone(&self.context);
+        let mut context = context.borrow_mut();
+        let register = !context.is_custom_protocol_registered(PROTOCOL_SCHEME);
+        let builder = WebViewBuilder::new_with_web_context(&mut context);
         let builder = with_protocol(
             builder,
             Arc::clone(&self.language),
@@ -1363,6 +1387,7 @@ impl Views {
             register,
             &self.favicons,
             &self.storage,
+            &self.time_machine,
         )
             .with_url(InternalPage::Overlay.load_url())
             .with_bounds(Rect {
@@ -1486,12 +1511,14 @@ fn with_protocol<'a>(
     register: bool,
     favicons: &SharedFavicons,
     storage: &StorageHandle,
+    time_machine: &Option<Handle>,
 ) -> WebViewBuilder<'a> {
     if !register {
         return builder;
     }
     let favicons = favicons.clone();
     let storage = storage.clone();
+    let time_machine = time_machine.clone();
     builder.with_asynchronous_custom_protocol(PROTOCOL_SCHEME.to_string(), move |_id, request, responder| {
         let uri = request.uri().to_string();
         if let Some(key) = protocol::favicon_key_of(&uri) {
@@ -1513,6 +1540,20 @@ fn with_protocol<'a>(
                 }),
                 None => responder.respond(protocol::wallpaper_response(None)),
             }
+            return;
+        }
+        if let Some(wanted) = protocol::saved_page_of(&uri) {
+            let Some(library) = &time_machine else { return responder.respond(protocol::saved_page_response(None)) };
+            library.run(move |library| {
+                let found = library.ask(|store| match &wanted {
+                    SavedPage::View(id) => {
+                        store.used(*id, unix_now())?;
+                        store.html(*id).map(|page| Some((protocol::SAVED_PAGE.to_string(), page.into_bytes())))
+                    }
+                    SavedPage::File(name) => from_hex(name).map_or(Ok(None), |hash| store.file(&hash)),
+                });
+                responder.respond(protocol::saved_page_response(found));
+            });
             return;
         }
         let lang = language.read().map(|g| g.clone()).unwrap_or_else(|_| "en".to_string());

@@ -35,6 +35,7 @@ const TAB_SEARCH_WIDTH: f64 = 380.0;
 const HOVER_CARD_WIDTH: f64 = 280.0;
 const CONTEXT_MENU_WIDTH: f64 = 280.0;
 const PASSWORD_POPUP_WIDTH: f64 = 330.0;
+const TIME_MACHINE_WIDTH: f64 = 320.0;
 const MARGIN: f64 = 8.0;
 /// A popover closed this recently by losing focus counts as "toggled off".
 const REOPEN_GUARD: Duration = Duration::from_millis(300);
@@ -54,6 +55,14 @@ pub(super) enum PanelKind {
     PasswordPrompt,
     PasswordAutofill,
     CloseQuestion,
+    TimeMachine,
+}
+
+impl PanelKind {
+    /// Its button in the top bar shows that it is open.
+    fn has_button(self) -> bool {
+        matches!(self, Self::Downloads | Self::Shield | Self::TabSearch | Self::Bookmark | Self::TimeMachine)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -140,6 +149,7 @@ fn panel_width(panel: Panel) -> f64 {
         Panel::TabSearch => TAB_SEARCH_WIDTH,
         Panel::HoverCard => HOVER_CARD_WIDTH,
         Panel::PasswordAutofill => PASSWORD_POPUP_WIDTH,
+        Panel::TimeMachine => TIME_MACHINE_WIDTH,
     }
 }
 
@@ -189,9 +199,7 @@ impl Browser {
         self.overlay.opened_at = Some(Instant::now());
         // The find bar stays for as long as the person reads: the top bar keeps its tooltips.
         self.quiet_tooltips(kind != PanelKind::Find);
-        if matches!(prev_kind, Some(PanelKind::Downloads | PanelKind::Shield | PanelKind::TabSearch | PanelKind::Bookmark))
-            || matches!(kind, PanelKind::Downloads | PanelKind::Shield | PanelKind::TabSearch | PanelKind::Bookmark)
-        {
+        if prev_kind.is_some_and(PanelKind::has_button) || kind.has_button() {
             self.chrome_dirty = true;
         }
         // The page lays the panel out at this width before the view is
@@ -240,8 +248,9 @@ impl Browser {
                 }
             }
         }
-        // Suggestions and hover cards never steal keyboard focus.
-        let focus = !matches!(kind, PanelKind::Suggestions | PanelKind::HoverCard);
+        // Suggestions and hover cards never steal keyboard focus. Nor does the word that a page was saved.
+        let only_tells = kind == PanelKind::TimeMachine && self.machine.is_brief();
+        let focus = !matches!(kind, PanelKind::Suggestions | PanelKind::HoverCard) && !only_tells;
         let was_visible = self.views.overlay_visible();
         if !was_visible {
             self.overlay.opened_at = Some(Instant::now());
@@ -307,6 +316,13 @@ impl Browser {
         );
     }
 
+    /// Tells whether the page was saved, for the keys and the menu of the page.
+    pub(super) fn show_machine_panel(&mut self) {
+        let Some(content) = self.panel_state() else { return };
+        let anchor = self.top_right_anchor(TIME_MACHINE_WIDTH);
+        self.show_panel(PanelKind::TimeMachine, anchor, content);
+    }
+
     /// Asks before a window with several tabs closes.
     pub(super) fn show_close_question(&mut self) {
         let anchor = self.top_right_anchor(PASSWORD_POPUP_WIDTH);
@@ -316,7 +332,9 @@ impl Browser {
             json!({
                 "panel": "closeQuestion",
                 "tabs": self.tabs.len(),
-                "comeBack": !self.is_private() && self.config.startup_behavior == StartupBehavior::Restore,
+                "comeBack": !self.is_private()
+                    && self.is_only_window()
+                    && self.config.startup_behavior == StartupBehavior::Restore,
                 "canStopAsking": !self.is_private(),
             }),
         );
@@ -415,7 +433,7 @@ impl Browser {
                 self.overlay.tab_search_query.clear();
                 self.chrome_dirty = true;
             }
-            PanelKind::Downloads | PanelKind::Shield | PanelKind::Bookmark => {
+            PanelKind::Downloads | PanelKind::Shield | PanelKind::Bookmark | PanelKind::TimeMachine => {
                 self.chrome_dirty = true;
             }
             PanelKind::ContextMenu => platform::close_page_menu(),
@@ -526,7 +544,7 @@ impl Browser {
         if !(x.is_finite() && y.is_finite()) {
             return;
         }
-        if (panel == Panel::Bookmark || panel == Panel::PasswordAutofill) && self.is_private() {
+        if matches!(panel, Panel::Bookmark | Panel::PasswordAutofill | Panel::TimeMachine) && self.is_private() {
             return;
         }
         let kind = match panel {
@@ -536,6 +554,7 @@ impl Browser {
             Panel::TabSearch => PanelKind::TabSearch,
             Panel::HoverCard => PanelKind::HoverCard,
             Panel::PasswordAutofill => PanelKind::PasswordAutofill,
+            Panel::TimeMachine => PanelKind::TimeMachine,
         };
         // A second click on the same button closes it.
         if self.overlay.panel == Some(kind) && self.views.overlay_visible() {
@@ -566,6 +585,9 @@ impl Browser {
             if !self.is_private() && self.downloads.borrow().items().len() < 6 && self.stored_downloads.is_empty() {
                 self.query(QueryTarget::DownloadsPopover, Query::Downloads { limit: super::pages::DOWNLOADS_PAGE });
             }
+        }
+        if kind == PanelKind::TimeMachine {
+            self.fill_panel(false);
         }
         let mut is_new = false;
         if kind == PanelKind::Bookmark {
@@ -600,6 +622,9 @@ impl Browser {
         }
         if kind == PanelKind::HoverCard {
             return self.hover_content(self.overlay.hover?);
+        }
+        if kind == PanelKind::TimeMachine {
+            return self.panel_state();
         }
         let appearance = self.appearance_payload();
         if kind == PanelKind::Downloads {
@@ -678,7 +703,8 @@ impl Browser {
             | PanelKind::ContextMenu
             | PanelKind::PasswordPrompt
             | PanelKind::PasswordAutofill
-            | PanelKind::CloseQuestion => return None,
+            | PanelKind::CloseQuestion
+            | PanelKind::TimeMachine => return None,
         })
     }
 

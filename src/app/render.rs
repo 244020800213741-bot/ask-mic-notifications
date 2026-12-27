@@ -147,6 +147,8 @@ struct ChromeState<'a> {
     has_saved_passwords: bool,
     shield: Option<ShieldInfo>,
     downloads: DownloadsInfo,
+    /// The page in front was saved before.
+    has_snapshots: bool,
     active_panel: Option<&'static str>,
     bookmarks_bar: Vec<BarItem<'a>>,
     update: Option<UpdatePill<'a>>,
@@ -224,6 +226,7 @@ impl Browser {
         let active_panel = match self.overlay.panel {
             Some(super::overlay::PanelKind::Downloads) => Some("downloads"),
             Some(super::overlay::PanelKind::Shield) => Some("shield"),
+            Some(super::overlay::PanelKind::TimeMachine) => Some("timeMachine"),
             Some(super::overlay::PanelKind::TabSearch) => Some("tabSearch"),
             Some(super::overlay::PanelKind::Bookmark) => Some("bookmark"),
             Some(super::overlay::PanelKind::HoverCard) => Some("hoverCard"),
@@ -345,6 +348,7 @@ impl Browser {
                 blocked_cosmetic: active.map_or(0, |t| self.blocked_cosmetic_by_tab.get(&t.id).copied().unwrap_or(0)),
             }),
             downloads,
+            has_snapshots: web && self.has_snapshots(),
             active_panel,
             bookmarks_bar: bar,
             update,

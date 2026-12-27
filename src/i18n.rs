@@ -131,6 +131,7 @@ pub fn meta_json(lang: &str) -> Value {
             "error": InternalPage::Error.load_url(),
             "stats": InternalPage::Stats.load_url(),
             "passwords": InternalPage::Passwords.load_url(),
+            "timeMachine": InternalPage::TimeMachine.load_url(),
         },
     })
 }
@@ -150,6 +151,7 @@ enum PageBucket {
     NotFound,
     ErrorPage,
     Stats,
+    TimeMachine,
     Full,
 }
 
@@ -167,6 +169,7 @@ impl PageBucket {
             Some(InternalPage::HttpsWarning) => Self::HttpsWarning,
             Some(InternalPage::Error) => Self::ErrorPage,
             Some(InternalPage::Stats) => Self::Stats,
+            Some(InternalPage::TimeMachine) => Self::TimeMachine,
             None => Self::NotFound,
             Some(InternalPage::Settings | InternalPage::NewTab) => Self::Full,
         }
@@ -175,7 +178,7 @@ impl PageBucket {
     fn namespaces(self) -> Option<&'static [&'static str]> {
         match self {
             Self::Chrome => Some(&["chrome", "newtab", "tabs", "contextMenu"]),
-            Self::Overlay => Some(&["chrome", "overlay", "tabs", "contextMenu", "loginPopup", "downloads"]),
+            Self::Overlay => Some(&["chrome", "overlay", "tabs", "contextMenu", "loginPopup", "downloads", "machine"]),
             Self::About => Some(&["about"]),
             Self::Welcome => Some(&["welcome", "settings"]),
             Self::History => Some(&["history", "pages"]),
@@ -187,6 +190,7 @@ impl PageBucket {
             Self::ErrorPage => Some(&["errorPage"]),
             // Sizes and speeds are written like the ones of the downloads.
             Self::Stats => Some(&["stats", "pages", "downloads"]),
+            Self::TimeMachine => Some(&["timeMachine", "machine", "pages", "downloads", "history"]),
             Self::Full => None,
         }
     }

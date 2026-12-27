@@ -35,10 +35,12 @@ pub enum InternalPage {
     Passwords,
     Error,
     Stats,
+    /// Saved pages and sessions. The saved pages themselves are files of the same host.
+    TimeMachine,
 }
 
 impl InternalPage {
-    pub const ALL: [InternalPage; 13] = [
+    pub const ALL: [InternalPage; 14] = [
         Self::Chrome,
         Self::Overlay,
         Self::NewTab,
@@ -52,6 +54,7 @@ impl InternalPage {
         Self::Passwords,
         Self::Error,
         Self::Stats,
+        Self::TimeMachine,
     ];
 
     pub fn host(self) -> &'static str {
@@ -69,6 +72,7 @@ impl InternalPage {
             Self::Passwords => "passwords",
             Self::Error => "error",
             Self::Stats => "stats",
+            Self::TimeMachine => "timemachine",
         }
     }
 
@@ -86,6 +90,7 @@ impl InternalPage {
                 | Self::Passwords
                 | Self::Error
                 | Self::Stats
+                | Self::TimeMachine
         )
     }
 
@@ -103,6 +108,7 @@ impl InternalPage {
             Self::Passwords => "passwords.title",
             Self::Error => "errorPage.pageTitle",
             Self::Stats => "stats.title",
+            Self::TimeMachine => "timeMachine.title",
             Self::Chrome | Self::Overlay | Self::NewTab => return None,
         })
     }
@@ -294,6 +300,10 @@ const ERROR_JS: Packed = packed!("ui/pages/error.js");
 const STATS_HTML: Packed = packed!("ui/pages/stats.html");
 const STATS_CSS: Packed = packed!("ui/pages/stats.css");
 const STATS_JS: Packed = packed!("ui/pages/stats.js");
+const TIME_MACHINE_HTML: Packed = packed!("ui/pages/timemachine.html");
+const TIME_MACHINE_CSS: Packed = packed!("ui/pages/timemachine.css");
+const TIME_MACHINE_JS: Packed = packed!("ui/pages/timemachine.js");
+const TIME_MACHINE_DIFF_JS: Packed = packed!("ui/pages/timemachine_compare.js");
 
 const HTML: &str = "text/html; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
@@ -342,16 +352,68 @@ fn respond_immutable_asset(
 /// Content Security Policy for every internal document: no inline scripts, no
 /// remote code, and no framing by other origins (blocks clickjacking).
 /// Images may also come from the favicon host (random-key cached icons) and
-/// the local New Tab wallpaper host.
-pub fn csp() -> String {
+/// the local New Tab wallpaper host. Only the Time Machine has frames: the pages it saved.
+pub fn csp(page: Option<InternalPage>) -> String {
+    let frames = if page == Some(InternalPage::TimeMachine) { "frame-src 'self'; " } else { "" };
     format!(
         "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-img-src 'self' data: {} {}; font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; \
+img-src 'self' data: {} {}; font-src 'self' data:; connect-src 'self'; {frames}base-uri 'none'; form-action 'none'; \
 frame-ancestors 'none'",
         favicon_origin(),
         wallpaper_origin()
     )
 }
+
+/// What the page of the Time Machine shows of a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedPage {
+    /// The page as it was, without scripts.
+    View(i64),
+    /// A picture, a style sheet or a font of it, by its hash.
+    File(String),
+}
+
+/// The saved page or file that `url` names. `None` for every other address, the page itself too.
+pub fn saved_page_of(url: &str) -> Option<SavedPage> {
+    let (host, path) = split_internal(url)?;
+    if host != InternalPage::TimeMachine.host() {
+        return None;
+    }
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    if let Some(id) = path.strip_prefix("/view/") {
+        return Some(SavedPage::View(id.parse().unwrap_or(-1)));
+    }
+    path.strip_prefix("/blob/").map(|hash| SavedPage::File(hash.to_string()))
+}
+
+/// A saved page runs nothing and loads nothing but the files that were saved with it. It has the origin
+/// of the page around it, which scrolls it and never gives it a script.
+fn saved_page_csp() -> String {
+    "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; base-uri 'none'; \
+form-action 'none'; frame-ancestors 'self'; sandbox allow-same-origin"
+        .to_string()
+}
+
+/// A saved page or a file of one, with its kind. `None` when it is gone.
+pub fn saved_page_response(found: Option<(String, Vec<u8>)>) -> Response<Cow<'static, [u8]>> {
+    let Some((mime, bytes)) = found else {
+        return respond(None, StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed(""));
+    };
+    let is_page = mime == HTML;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        // The name of a file is its hash: it never changes.
+        .header(header::CACHE_CONTROL, if is_page { "no-store" } else { "max-age=600" })
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Referrer-Policy", "no-referrer")
+        .header("Content-Security-Policy", if is_page { saved_page_csp() } else { FAVICON_CSP.to_string() })
+        .body(Cow::Owned(bytes))
+        .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
+}
+
+/// The kind of a saved page, for [`saved_page_response`].
+pub const SAVED_PAGE: &str = HTML;
 
 /// CSP for favicons themselves: an SVG opened directly can run nothing.
 const FAVICON_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
@@ -410,12 +472,21 @@ fn asset(page: Option<InternalPage>, path: &str, lang: &str) -> Option<(Cow<'sta
         (InternalPage::Stats, "/" | "/index.html") => Some((STATS_HTML, HTML)),
         (InternalPage::Stats, "/stats.css") => Some((STATS_CSS, CSS)),
         (InternalPage::Stats, "/stats.js") => Some((STATS_JS, JS)),
+        (InternalPage::TimeMachine, "/" | "/index.html") => Some((TIME_MACHINE_HTML, HTML)),
+        (InternalPage::TimeMachine, "/timemachine.css") => Some((TIME_MACHINE_CSS, CSS)),
+        (InternalPage::TimeMachine, "/timemachine.js") => Some((TIME_MACHINE_JS, JS)),
+        (InternalPage::TimeMachine, "/compare.js") => Some((TIME_MACHINE_DIFF_JS, JS)),
         _ => None,
     };
     found.map(|(file, mime)| (file.text(), mime))
 }
 
-fn respond(status: StatusCode, mime: &str, body: Cow<'static, str>) -> Response<Cow<'static, [u8]>> {
+fn respond(
+    page: Option<InternalPage>,
+    status: StatusCode,
+    mime: &str,
+    body: Cow<'static, str>,
+) -> Response<Cow<'static, [u8]>> {
     let bytes: Cow<'static, [u8]> = match body {
         Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
         Cow::Owned(s) => Cow::Owned(s.into_bytes()),
@@ -427,7 +498,7 @@ fn respond(status: StatusCode, mime: &str, body: Cow<'static, str>) -> Response<
         .header("X-Content-Type-Options", "nosniff")
         .header("Referrer-Policy", "no-referrer");
     if mime == HTML {
-        builder = builder.header("Content-Security-Policy", csp()).header("X-Frame-Options", "DENY");
+        builder = builder.header("Content-Security-Policy", csp(page)).header("X-Frame-Options", "DENY");
     }
     builder.body(bytes).unwrap_or_else(|e| {
         tracing::error!("failed to build protocol response: {e}");
@@ -440,13 +511,13 @@ fn respond(status: StatusCode, mime: &str, body: Cow<'static, str>) -> Response<
 pub fn handle(request: &Request<Vec<u8>>, lang: &str) -> Response<Cow<'static, [u8]>> {
     let uri = request.uri().to_string();
     let Some((host, path)) = split_internal(&uri) else {
-        return respond(StatusCode::BAD_REQUEST, HTML, NOT_FOUND_HTML.text());
+        return respond(None, StatusCode::BAD_REQUEST, HTML, NOT_FOUND_HTML.text());
     };
     let clean_path = path.split(['?', '#']).next().unwrap_or("/");
     if host == ASSETS_HOST {
         return match static_asset(clean_path) {
             Some((bytes, mime, sandbox_csp)) => respond_immutable_asset(bytes, mime, sandbox_csp),
-            None => respond(StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed("")),
+            None => respond(None, StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed("")),
         };
     }
     if (clean_path.starts_with("/assets/") || clean_path.starts_with("/ql/") || clean_path == "/ship-mark.svg")
@@ -454,9 +525,10 @@ pub fn handle(request: &Request<Vec<u8>>, lang: &str) -> Response<Cow<'static, [
     {
         return respond_immutable_asset(bytes, mime, sandbox_csp);
     }
-    match asset(InternalPage::from_host(&host), &path, lang) {
-        Some((body, mime)) => respond(StatusCode::OK, mime, body),
-        None => respond(StatusCode::NOT_FOUND, HTML, NOT_FOUND_HTML.text()),
+    let page = InternalPage::from_host(&host);
+    match asset(page, &path, lang) {
+        Some((body, mime)) => respond(page, StatusCode::OK, mime, body),
+        None => respond(None, StatusCode::NOT_FOUND, HTML, NOT_FOUND_HTML.text()),
     }
 }
 
@@ -478,7 +550,7 @@ pub fn is_wallpaper_url(uri: &str) -> bool {
 /// Response for the optional New Tab wallpaper (or 404).
 pub fn wallpaper_response(jpeg: Option<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let Some(bytes) = jpeg else {
-        return respond(StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed(""));
+        return respond(None, StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed(""));
     };
     Response::builder()
         .status(StatusCode::OK)
@@ -493,7 +565,7 @@ pub fn wallpaper_response(jpeg: Option<Vec<u8>>) -> Response<Cow<'static, [u8]>>
 /// Response for a cached favicon (or 404).
 pub fn favicon_response(icon: Option<(String, Vec<u8>)>) -> Response<Cow<'static, [u8]>> {
     let Some((mime, data)) = icon else {
-        return respond(StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed(""));
+        return respond(None, StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed(""));
     };
     let mime = if mime == "image/svg+xml" { "image/svg+xml" } else { "image/png" };
     Response::builder()
@@ -764,7 +836,7 @@ mod tests {
         assert_eq!(res.headers()[header::CONTENT_TYPE], "image/svg+xml");
         assert!(res.headers()["Content-Security-Policy"].to_str().unwrap().contains("sandbox"));
         assert_eq!(favicon_response(None).status(), StatusCode::NOT_FOUND);
-        assert!(csp().contains(&favicon_origin()));
+        assert!(csp(None).contains(&favicon_origin()));
     }
 
     #[test]

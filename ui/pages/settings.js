@@ -1070,6 +1070,7 @@
     bookmarks: "btnBookmarks",
     splitView: "btnSplitView",
     capture: "btnCapture",
+    timeMachine: "btnTimeMachine",
     downloads: "btnDownloads",
     privateWindow: "btnPrivate",
     stats: "btnStats",
@@ -1980,6 +1981,111 @@
         renderClearHint();
         renderLists();
         renderAllowedSites();
+      },
+    };
+  };
+
+  // ------------------------------------------------------------------
+  // Time Machine
+  // ------------------------------------------------------------------
+
+  SECTIONS.timemachine = function () {
+    var usage = null;
+    var asked = 0;
+
+    function ask(what, done) {
+      asked += 1;
+      waiting[asked] = done;
+      MB.send({ cmd: "timeMachine", n: asked, ask: { what: what } });
+    }
+    var waiting = {};
+    handlers.timeMachine = function (msg) {
+      var done = waiting[msg.n];
+      delete waiting[msg.n];
+      if (done) done(msg.ok ? msg.data : null);
+    };
+    // Another page saved or deleted something.
+    handlers.timeMachineChanged = function () { if (activeSection === "timemachine") measure(); };
+
+    function measure() {
+      if (state.isPrivate) return;
+      ask("usage", function (data) {
+        usage = data;
+        renderUsage();
+      });
+    }
+
+    function renderUsage() {
+      if (!usage) return;
+      var limit = config.timeMachine.limitMb * 1024 * 1024;
+      setText($("machine-used"), MB.t("settings.machine.usedOf", {
+        used: size(usage.used), limit: size(limit), snapshots: usage.snapshots, pinned: usage.pinned,
+      }));
+      $("machine-bar").style.transform = "scaleX(" + Math.min(1, usage.used / limit) + ")";
+      $("machine-clear").disabled = usage.snapshots <= usage.pinned;
+    }
+    function size(bytes) {
+      var mb = bytes / 1024 / 1024;
+      if (mb >= 1024) return MB.t("downloads.gb", { n: (Math.round(mb / 102.4) / 10).toLocaleString(MB.meta.language) });
+      return MB.t("downloads.mb", { n: (Math.round(mb * 10) / 10).toLocaleString(MB.meta.language) });
+    }
+
+    onClick("machine-clear", function () {
+      confirmAction({
+        title: MB.t("settings.machine.clearTitle"),
+        desc: MB.t("settings.machine.clearDesc", { count: usage ? usage.snapshots - usage.pinned : 0 }),
+        confirmLabel: MB.t("settings.machine.clearYes"),
+        onConfirm: function () {
+          ask("deleteUnpinned", function (data) {
+            toast(MB.t(data ? "settings.machine.cleared" : "settings.privacy.clearFailed"));
+            usage = data || usage;
+            renderUsage();
+          });
+        },
+      });
+    });
+
+    function renderSites(id, name, removeKey) {
+      var list = $(id);
+      list.textContent = "";
+      config.timeMachine[name].forEach(function (site) {
+        var row = el("li");
+        row.appendChild(el("span", "", site));
+        var remove = button("btn ghost", MB.t(removeKey), function () {
+          config.timeMachine[name] = config.timeMachine[name].filter(function (s) { return s !== site; });
+          renderSites(id, name, removeKey);
+          save();
+        });
+        remove.setAttribute("aria-label", MB.t(removeKey) + ": " + site);
+        row.appendChild(remove);
+        list.appendChild(row);
+      });
+      list.hidden = !list.childNodes.length;
+    }
+
+    var input = $("never-site");
+    input.addEventListener("input", function () { setInvalid(input, false); });
+    $("never-form").addEventListener("submit", function (e) {
+      e.preventDefault();
+      var typed = input.value.trim().toLowerCase();
+      if (!typed) return;
+      var host;
+      try { host = new URL(typed.indexOf("://") > 0 ? typed : "https://" + typed).hostname.replace(/^www\./, ""); } catch (_) { host = ""; }
+      setInvalid(input, host.indexOf(".") < 1);
+      if (host.indexOf(".") < 1) return;
+      if (config.timeMachine.never.indexOf(host) < 0) config.timeMachine.never.unshift(host);
+      input.value = "";
+      renderSites("never-sites", "never", "settings.machine.remove");
+      save();
+    });
+
+    return {
+      render: function () {
+        renderSites("never-sites", "never", "settings.machine.remove");
+        renderSites("watched-sites", "watched", "settings.machine.unwatch");
+        setText($("watched-hint"), MB.t(config.timeMachine.watched.length ? "settings.machine.watchedSitesHint" : "settings.machine.noWatched"));
+        if (usage) renderUsage();
+        else measure();
       },
     };
   };

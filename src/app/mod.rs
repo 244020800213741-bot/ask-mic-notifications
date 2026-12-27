@@ -14,13 +14,17 @@
 //! * `overlay.rs` — address bar suggestions, find bar and popovers;
 //! * `pages.rs` — internal pages, storage answers, downloads, migration,
 //!   userscripts, updater, and double-confirmed data clearing;
-//! * `render.rs` — the top bar state snapshot.
+//! * `render.rs` — the top bar state snapshot;
+//! * `timemachine.rs` — snapshots of pages and sessions;
+//! * `windows.rs` — what several normal windows have in common.
 
 mod overlay;
 mod pages;
 mod render;
+mod timemachine;
 mod titles;
 mod updates;
+mod windows;
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::RandomState;
@@ -78,12 +82,17 @@ use crate::tabs::{
 use crate::uninstaller::UninstallError;
 use crate::update_install;
 use crate::updater::{self, UpdateOutcome};
+use crate::timemachine::library::Handle;
 use crate::userscripts::UserScriptStore;
 use crate::vault::{PasswordEntry, Vault};
 use crate::webview::{Layout, Owner, SidebarSide, TabPrivacyOptions, ViewError, ViewKind, Views};
 use crate::zoom;
 
 use overlay::{FindState, OverlayState};
+use timemachine::Machine;
+pub use timemachine::MachineEvent;
+pub use windows::News;
+use windows::SharedWindows;
 use updates::Updates;
 
 /// How often to look at the battery where the system may not report changes.
@@ -429,6 +438,19 @@ pub enum UserEvent {
         reply: Option<(TabId, Capability)>,
         result: Result<(), UninstallError>,
     },
+    TimeMachine {
+        window: WindowId,
+        event: MachineEvent,
+    },
+    /// Open these tabs in a window of their own.
+    OpenWindow {
+        session: Box<Session>,
+    },
+    /// For the other normal windows.
+    News {
+        from: WindowId,
+        news: News,
+    },
     /// Native OS window events (frameless controls, focus, mouse back/forward, shortcuts).
     WindowSignal {
         window: WindowId,
@@ -602,6 +624,12 @@ pub struct Browser {
     titles: titles::TitleSaver,
     /// A file with settings, until the person answers.
     import: import_preview::Waiting,
+    machine: Machine,
+    /// This and the other normal windows.
+    windows: SharedWindows,
+    number: u32,
+    /// Looks for updates and new lists, for all of them.
+    leads: bool,
     last_session_save: Instant,
     next_memory_check: Instant,
     updates: Updates,
@@ -753,6 +781,7 @@ fn request_policy(p: &PrivacySettings) -> PrivacyRequestPolicy {
 }
 
 impl Browser {
+    /// `beside`: a normal window that is open already.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         target: &EventLoopWindowTarget<UserEvent>,
@@ -763,8 +792,11 @@ impl Browser {
         launch_urls: &[String],
         storage: StorageHandle,
         favicons: SharedFavicons,
+        time_machine: Handle,
+        beside: Option<&Self>,
     ) -> Result<Self, ViewError> {
-        Self::build(target, proxy, paths, config, session, launch_urls, storage, favicons, StoragePolicy::Persistent, None)
+        let (machine, policy) = (Some(time_machine), StoragePolicy::Persistent);
+        Self::build(target, proxy, paths, config, session, launch_urls, storage, favicons, machine, policy, None, beside)
     }
 
     /// Launch an isolated Private Browsing window with its own ephemeral profile,
@@ -795,8 +827,10 @@ impl Browser {
             launch_urls,
             StorageHandle::disconnected(),
             favicons::shared_cache(),
+            None,
             StoragePolicy::Ephemeral,
             Some(profile),
+            None,
         )
     }
 
@@ -810,10 +844,13 @@ impl Browser {
         launch_urls: &[String],
         storage: StorageHandle,
         favicons: SharedFavicons,
+        time_machine: Option<Handle>,
         storage_policy: StoragePolicy,
         private_profile: Option<PrivateProfile>,
+        beside: Option<&Self>,
     ) -> Result<Self, ViewError> {
         let is_private = storage_policy.is_ephemeral();
+        let leads = beside.is_none();
         let adblock = Rc::new(AdBlocker::new(config.adblock.enabled, &config.privacy.paused_sites));
         let tier = config.adblock.tier;
         adblock.set_cache_path(paths.filters_dir().join(adblock::tier_snapshot_filename(tier)));
@@ -931,7 +968,8 @@ impl Browser {
             }
         };
 
-        let switches = config.engine_switches();
+        // The engine runs already, with what it was started with.
+        let switches = beside.map_or_else(|| config.engine_switches(), |b| b.engine_switches);
         // A restart for an update shows the window as it was.
         let maximized = session.restart && session.maximized;
         let mut views = Views::new(
@@ -948,12 +986,16 @@ impl Browser {
             &config.language,
             favicons,
             storage.clone(),
+            time_machine.clone(),
             hooks,
             {
                 let blocker = Rc::clone(&adblock);
                 Rc::new(move || blocker.native_filter())
             },
+            beside.map(|b| &b.views),
         )?;
+        let windows = beside.map(|b| Rc::clone(&b.windows)).unwrap_or_default();
+        let number = windows.borrow_mut().add();
         win_cell.set(Some(views.window_id()));
         {
             let (proxy, window) = (proxy.clone(), views.window_id());
@@ -971,7 +1013,7 @@ impl Browser {
         } else {
             UserScriptStore::load_lazy(&paths.userscripts_file())
         };
-        let pending_adblock_update = if !is_private && adblock::should_auto_update(&config.adblock, unix_now()) {
+        let pending_adblock_update = if leads && !is_private && adblock::should_auto_update(&config.adblock, unix_now()) {
             Some(now + Duration::from_secs(updater::STARTUP_DELAY_SECS + 5))
         } else {
             None
@@ -1055,6 +1097,10 @@ impl Browser {
             session_dirty: false,
             titles: titles::TitleSaver::default(),
             import: import_preview::Waiting::default(),
+            machine: Machine::new(time_machine),
+            windows,
+            number,
+            leads,
             last_session_save: now,
             next_memory_check: now + memory::CHECK_INTERVAL,
             updates: Updates::default(),
@@ -1070,7 +1116,8 @@ impl Browser {
             link_click: None,
             pending_sleep: HashMap::new(),
             queries: HashMap::new(),
-            next_tag: 1,
+            // Every window gets all the answers, and knows its own.
+            next_tag: (Tag::from(number) << 32) + 1,
             clearing: None,
             exit_requested: false,
             shut_down: false,
@@ -1235,6 +1282,7 @@ impl Browser {
             InternalPage::Passwords,
             InternalPage::Error,
             InternalPage::Stats,
+            InternalPage::TimeMachine,
         ] {
             for tab_id in self.tabs_showing(page) {
                 if let Some(cap) = page_cap(page) {
@@ -1290,7 +1338,7 @@ impl Browser {
 
     /// Restore saved tabs as *sleeping* (no web view, almost no memory) and return
     /// the one to load. It is `gunwale://welcome` on first launch.
-    fn restore_session(&mut self, session: Session) -> Option<TabId> {
+    fn restore_session(&mut self, mut session: Session) -> Option<TabId> {
         let now = Instant::now();
         if !self.is_private() && !self.config.onboarding_completed {
             let welcome = InternalPage::Welcome.display_url();
@@ -1300,6 +1348,7 @@ impl Browser {
             if restores_tabs(&self.config, &session) && !session.tabs.is_empty() {
                 // An update asked for these tabs once: write the file again without that request.
                 self.session_dirty |= session.restart;
+                self.open_windows(std::mem::take(&mut session.windows));
                 let active = reopen_tabs(&mut self.tabs, &session, now);
                 translate_titles(&mut self.tabs, &self.config.language);
                 return active;
@@ -1697,6 +1746,7 @@ impl Browser {
         if new_tab {
             self.focus_address_bar();
         }
+        self.notice_page(act.current);
         self.mark_changed();
     }
 
@@ -2011,6 +2061,7 @@ impl Browser {
         self.pending_aborts.remove(&id);
         self.cards.forget(id);
         self.import.forget(id);
+        self.machine.forget(id);
         if let Some((url, title)) = self.titles.forget(id) {
             self.storage.send(Job::SetTitle { url, title });
         }
@@ -2051,6 +2102,7 @@ impl Browser {
     /// Close several tabs. The one that stays comes to the front first: no tab in between is loaded
     /// only to be closed.
     fn close_tabs(&mut self, mut ids: Vec<TabId>) {
+        self.commit_before_closing(ids.len());
         let active = self.tabs.active_id();
         if active.is_some_and(|id| ids.contains(&id)) {
             match self.tabs.next_after_closing(&ids) {
@@ -2526,6 +2578,8 @@ impl Browser {
             Shortcut::OpenDownloads => self.open_internal(InternalPage::Downloads),
             Shortcut::OpenStats => self.open_internal(InternalPage::Stats),
             Shortcut::OpenPasswords => self.open_internal(InternalPage::Passwords),
+            Shortcut::OpenTimeMachine => self.open_internal(InternalPage::TimeMachine),
+            Shortcut::SaveSnapshot => self.save_active_tab(true),
             Shortcut::SearchSettings => self.search_settings(),
             Shortcut::Home => self.go_home(),
             Shortcut::DuplicateTab => self.active_tab_action(TabAction::Duplicate),
@@ -2635,6 +2689,7 @@ impl Browser {
             } else {
                 self.zoom_levels.insert(host.clone(), level);
             }
+            self.tell_windows(News::Zoom { host: host.clone(), level });
             self.storage.send(Job::SetZoom { host, level });
         }
         self.chrome_dirty = true;
@@ -2701,6 +2756,9 @@ impl Browser {
             UserEvent::Ipc { source, url, body, .. } => self.on_ipc(source, &url, &body),
             UserEvent::TitleChanged { tab, title, .. } => self.on_title(tab, &title),
             UserEvent::PageLoad { tab, finished, url, .. } => self.on_page_load(tab, finished, &url),
+            UserEvent::TimeMachine { event, .. } => self.on_machine(event),
+            UserEvent::News { news, .. } => self.on_news(news),
+            UserEvent::OpenWindow { .. } => {} // main.rs opens it.
             UserEvent::NewWindowRequested { opener, url, click, .. } => self.on_new_window(opener, &url, click),
             UserEvent::CrossNavigate { tab, url, .. } => {
                 let display = protocol::to_display_url(&url);
@@ -2848,6 +2906,7 @@ impl Browser {
         self.mark_changed();
         if new_page && is_web(&url) {
             self.settle_soon(tab, !moved);
+            self.notice_page(tab);
         }
     }
 
@@ -2947,6 +3006,7 @@ impl Browser {
                     self.stats.record_page_visit(&url);
                 }
                 self.hide_ads(tab, &url);
+                self.notice_page(tab);
                 if new_visit && self.storage_policy.allows_history_write() {
                     self.storage.send(Job::RecordVisit { url: url.clone(), title });
                 }
@@ -4009,7 +4069,18 @@ impl Browser {
                     self.send_page_state(id, cap);
                 }
             }
-            IpcMessage::ClearBrowsingData { history, cache, cookies, downloads, favicons, site_prefs, forms, range } => {
+            IpcMessage::TimeMachine { n, ask } => self.on_ask(source_tab, cap, n, ask),
+            IpcMessage::ClearBrowsingData {
+                history,
+                cache,
+                cookies,
+                downloads,
+                favicons,
+                site_prefs,
+                forms,
+                snapshots,
+                range,
+            } => {
                 self.clear_browsing_data(
                     source_tab.map(|t| (t, cap)),
                     history,
@@ -4019,6 +4090,7 @@ impl Browser {
                     favicons,
                     site_prefs,
                     forms,
+                    snapshots,
                     range,
                 );
             }
@@ -4149,9 +4221,7 @@ impl Browser {
             IpcMessage::SetMemorySaver { enabled } => {
                 if self.config.performance.memory_saver != enabled {
                     self.config.performance.memory_saver = enabled;
-                    if self.storage_policy.allows_config_write() {
-                        self.save_file(self.paths.config_file(), &self.config);
-                    }
+                    self.save_config();
                     self.chrome_dirty = true;
                 }
                 for tab_id in self.tabs_showing(InternalPage::About) {
@@ -4630,6 +4700,17 @@ impl Browser {
             "url": tab_url,
             "disabled": !is_web_page,
         }));
+        if is_web_page && !self.is_private() {
+            items.push(serde_json::json!({
+                "label": i18n::t(lang, "contextMenu.saveSnapshot"),
+                "action": "saveSnapshot",
+                "shortcut": keys::label(Shortcut::SaveSnapshot, lang),
+            }));
+            items.push(serde_json::json!({
+                "label": i18n::t(lang, "contextMenu.showSnapshots"),
+                "action": "showSnapshots",
+            }));
+        }
         items.push(serde_json::json!({
             "label": i18n::t(lang, "contextMenu.print"),
             "action": "print",
@@ -4763,6 +4844,8 @@ impl Browser {
         // The menu had the keyboard: give it back before the action, which may move it elsewhere.
         self.focus_active();
         match action {
+            "saveSnapshot" => self.save_active_tab(true),
+            "showSnapshots" => self.show_in_machine(None, false),
             "newTabRight" => {
                 let placement = tab_id.map_or(Placement::AfterActive, Placement::After);
                 self.open_new_tab(placement);
@@ -5264,8 +5347,15 @@ impl Browser {
     // Preferences
     // ------------------------------------------------------------------
 
-    fn apply_config(&mut self, mut next: Config) {
-        next.updates = self.config.updates.accept_choices(&next.updates);
+    fn apply_config(&mut self, next: Config) {
+        self.take_config(next, true);
+    }
+
+    /// `own`: changed in this window, which saves them. Otherwise another window did.
+    fn take_config(&mut self, mut next: Config, own: bool) {
+        if own {
+            next.updates = self.config.updates.accept_choices(&next.updates);
+        }
         next.new_tab.has_wallpaper = !self.is_private() && self.paths.wallpaper().exists();
         if self.is_private() {
             // They are the same in every window.
@@ -5293,6 +5383,7 @@ impl Browser {
         if (tier != self.config.adblock.tier || (next.adblock.enabled && !self.config.adblock.enabled))
             && next.adblock.enabled
             && next.adblock.auto_update_lists
+            && self.leads
             && !self.is_private()
             && !tier_rules.is_file()
         {
@@ -5314,6 +5405,7 @@ impl Browser {
         let auto_check_changed = next.updates.auto_check != self.config.updates.auto_check
             || next.updates.auto_install != self.config.updates.auto_install;
         let energy_mode_changed = next.performance.energy_saver.mode != self.config.performance.energy_saver.mode;
+        let machine_changed = next.time_machine != self.config.time_machine;
         let link_preview_changed = next.tabs.link_preview != self.config.tabs.link_preview;
         let fonts = |look: &crate::config::Appearance| (look.web_font_size, look.web_fonts.clone());
         let fonts_changed = fonts(&next.appearance) != fonts(&self.config.appearance);
@@ -5338,14 +5430,17 @@ impl Browser {
         if notes_turned_on && self.notes_text.is_empty() && !self.is_private() {
             self.notes_text = std::fs::read_to_string(self.paths.notes_file()).unwrap_or_default();
         }
-        if self.storage_policy.allows_config_write() {
-            self.save_file(self.paths.config_file(), &self.config);
+        if own {
+            self.save_config();
         }
         if picture_changed {
             self.show_wallpaper();
         }
         if link_preview_changed {
             self.sync_link_previews(true);
+        }
+        if machine_changed {
+            self.machine_prefs_changed();
         }
         if fonts_changed {
             self.sync_web_fonts();
@@ -5546,6 +5641,10 @@ impl Browser {
             }
         }
 
+        if let Some(at) = self.tick_machine(now) {
+            push_deadline(at);
+        }
+
         if let Some(at) = self.tick_updates(now) {
             push_deadline(at);
         }
@@ -5565,21 +5664,18 @@ impl Browser {
     fn save_session(&mut self, now: Instant) {
         self.session_dirty = false;
         self.last_session_save = now;
+        self.session_changed();
         if !self.storage_policy.allows_session_write() {
             return;
         }
-        let session = if self.config.performance.restore_tabs || self.restarting {
-            session_of(&self.tabs, self.restarting, self.maximized)
-        } else {
-            // Respect the user's choice: keep no list of open sites on disk.
-            Session::default()
-        };
-        self.save_file(self.paths.session_file(), &session);
+        self.update_shown();
+        self.write_session();
     }
 
     /// Save everything before the window closes. Safe to call twice. The
     /// caller then stops the storage thread, which flushes pending writes.
-    pub fn shutdown(&mut self) {
+    /// `comes_back`: the browser ends, so the next start opens this window again.
+    pub fn shutdown(&mut self, comes_back: bool) {
         if self.shut_down {
             return;
         }
@@ -5598,6 +5694,14 @@ impl Browser {
         self.flush_stats(now);
         if self.storage_policy.allows_session_write() {
             self.save_session(now);
+        }
+        if self.config.time_machine.sessions {
+            self.commit_session("", false);
+        }
+        if !comes_back && !self.is_private() {
+            // The windows of sites belong to the engine, which goes on with the other windows.
+            self.leave_windows();
+            return;
         }
         self.views.close_popups();
     }
@@ -5653,7 +5757,7 @@ fn group_color_hex(color: TabGroupColor) -> &'static str {
     }
 }
 
-const TOOLBAR_MENU_BUTTONS: [(&str, &str); 15] = [
+const TOOLBAR_MENU_BUTTONS: [(&str, &str); 16] = [
     ("downloads", "settings.appearance.btnDownloads"),
     ("privateWindow", "settings.appearance.btnPrivate"),
     ("stats", "settings.appearance.btnStats"),
@@ -5668,6 +5772,7 @@ const TOOLBAR_MENU_BUTTONS: [(&str, &str); 15] = [
     ("sidebar", "settings.appearance.btnSidebar"),
     ("tabCount", "settings.appearance.btnTabCount"),
     ("capture", "settings.appearance.btnCapture"),
+    ("timeMachine", "settings.appearance.btnTimeMachine"),
     ("zoom", "settings.appearance.btnZoom"),
 ];
 
@@ -5691,6 +5796,7 @@ fn toolbar_button_mut<'a>(tb: &'a mut ToolbarButtons, key: &str) -> Option<&'a m
         "sidebar" => Some(&mut tb.sidebar),
         "tabCount" => Some(&mut tb.tab_count),
         "capture" => Some(&mut tb.capture),
+        "timeMachine" => Some(&mut tb.time_machine),
         "zoom" => Some(&mut tb.zoom),
         _ => None,
     }
@@ -5780,6 +5886,7 @@ fn build_autofill_script(login: &PasswordEntry, replace: bool) -> String {
 /// Whether the saved tabs open again: the preference, or an update that restarted the browser.
 fn restores_tabs(config: &Config, session: &Session) -> bool {
     session.restart
+        || session.wanted
         || (config.startup_behavior == StartupBehavior::Restore && config.performance.restore_tabs)
 }
 
@@ -5835,6 +5942,7 @@ fn session_of(tabs: &TabManager, restart: bool, maximized: bool) -> Session {
         }),
         restart,
         maximized: maximized && restart,
+        ..Default::default()
     }
 }
 
@@ -5905,6 +6013,7 @@ fn page_cap(page: InternalPage) -> Option<Capability> {
         InternalPage::Passwords => Some(Capability::Passwords),
         InternalPage::Error => Some(Capability::ErrorPage),
         InternalPage::Stats => Some(Capability::Stats),
+        InternalPage::TimeMachine => Some(Capability::TimeMachine),
         InternalPage::Chrome | InternalPage::Overlay | InternalPage::NewTab => None,
     }
 }

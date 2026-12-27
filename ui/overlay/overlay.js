@@ -38,6 +38,7 @@
     search: circle(7.2, 7.2, 4.2) + "M10.4 10.4l3 3",
     globe: circle(8, 8, 5.5) + "M2.5 8h11M8 2.5c1.6 1.6 2.3 3.4 2.3 5.5S9.6 11.9 8 13.5C6.4 11.9 5.7 10.1 5.7 8S6.4 4.1 8 2.5Z",
     clock: circle(8, 8, 5.5) + "M8 5v3.2l2 1.3",
+    rewind: "M2.9 6.4a5.4 5.4 0 1 1-.2 2.7M2.6 3.3v3.2h3.2M8.1 5.2V8l2 1.3",
     star: "M8 2.6l1.6 3.4 3.7.4-2.8 2.5.8 3.7L8 10.7l-3.3 1.9.8-3.7-2.8-2.5 3.7-.4Z",
     shield: "M8 2.3 3.3 4.1v3.6c0 3 2 5.2 4.7 6 2.7-.8 4.7-3 4.7-6V4.1Z",
     lock: box(3.8, 7, 8.4, 6.2, 1.2) + "M5.7 7V5.3a2.3 2.3 0 0 1 4.6 0V7",
@@ -1013,6 +1014,7 @@
     openImageNewTab: "image",
     saveImageAs: "save",
     savePageAs: "save",
+    saveSnapshot: "rewind",
     copy: "copy",
     cut: "cut",
     paste: "paste",
@@ -1352,7 +1354,100 @@
     passwordPrompt: { render: renderPasswordPrompt, fade: true },
     passwordAutofill: { render: renderPasswordAutofill, fade: true },
     closeQuestion: { render: renderCloseQuestion, fade: true },
+    timeMachine: { render: renderTimeMachine, fade: true },
   };
+
+  // ------------------------------------------------------------------
+  // Time Machine
+  // ------------------------------------------------------------------
+
+  function askMachine(ask) { MB.send({ cmd: "timeMachine", n: 0, ask: ask }); }
+
+  function snapshotTime(seconds) {
+    var at = new Date(seconds * 1000), now = new Date();
+    var lang = MB.meta.language || "en";
+    var time = at.toLocaleTimeString(lang, { hour: "numeric", minute: "2-digit" });
+    if (at.toDateString() === now.toDateString()) return time;
+    var opts = { day: "numeric", month: "short" };
+    if (at.getFullYear() !== now.getFullYear()) opts.year = "numeric";
+    return at.toLocaleDateString(lang, opts) + ", " + time;
+  }
+
+  // "+14 −3", as on the page.
+  function snapshotDelta(d) {
+    var box = el("span", "delta");
+    if (!d) box.textContent = MB.t("machine.first");
+    else {
+      if (d.added) box.appendChild(el("span", "plus", "+" + d.added));
+      if (d.removed) box.appendChild(el("span", "minus", "−" + d.removed));
+    }
+    return box;
+  }
+
+  // The panel of the button. `brief`: only how the saving went, after the keys or the menu.
+  function renderTimeMachine(content) {
+    refs = {};
+    var last = Array.isArray(content.last) ? content.last : [];
+    var state = content.state || "";
+    var saved = content.saved || null;
+    var refused = state.indexOf("refused") === 0;
+
+    if (content.brief) {
+      var line = el("div", "machine-line");
+      line.dataset.state = state;
+      line.append(icon(state === "saved" || state === "same" ? "check" : state === "saving" ? "rewind" : "warning"),
+        el("span", "", MB.t("machine." + (state || "saving"))));
+      if (saved) {
+        line.appendChild(button("btn ghost", MB.t("machine.view"), function () {
+          askMachine({ what: "show", id: saved.id, compare: false });
+          close();
+        }));
+      }
+      panel.appendChild(line);
+      return;
+    }
+
+    var body = el("div", "body");
+    if (content.host) {
+      var save = button("btn primary", MB.t(state === "saving" ? "machine.saving" : "machine.saveNow"), function () { askMachine({ what: "saveTab" }); });
+      save.disabled = state === "saving" || refused;
+      save.dataset.keep = "save";
+      body.appendChild(save);
+    }
+    if (state && state !== "saving") {
+      var note = el("p", "note", MB.t("machine." + state));
+      note.setAttribute("role", "status");
+      body.appendChild(note);
+    }
+    if (last.length) {
+      body.appendChild(el("h3", "section-title", MB.t("machine.last")));
+      var list = el("div", "snapshots");
+      last.forEach(function (s) {
+        var row = button("snapshot", null, function () {
+          askMachine({ what: "show", id: s.id, compare: false });
+          close();
+        });
+        row.append(el("span", "when", snapshotTime(s.takenAt)), snapshotDelta(s.delta), el("span", "hash", "#" + s.hash.slice(0, 6)));
+        row.title = s.note || s.title || s.url;
+        list.appendChild(row);
+      });
+      body.appendChild(list);
+      body.appendChild(button("btn", MB.t("machine.compareLast"), function () {
+        askMachine({ what: "show", id: last[0].id, compare: true });
+        close();
+      }));
+    } else if (content.host && !state) {
+      body.appendChild(el("p", "note", MB.t("machine.none")));
+    } else if (!content.host) {
+      body.appendChild(el("p", "note", MB.t("machine.refusedNotWeb")));
+    }
+    panel.append(head(icon("rewind"), MB.t("machine.panelTitle")), body);
+    panel.appendChild(foot(MB.t("machine.open"), function () {
+      if (last.length) askMachine({ what: "show", id: null, compare: false });
+      else MB.send({ cmd: "openPage", page: "timeMachine" });
+      close();
+    }));
+  }
 
   // Drop the panel's DOM, timer, state and inline styles.
   function reset() {
@@ -1410,7 +1505,7 @@
   document.addEventListener("visibilitychange", refocus);
 
   // Popovers close when they lose focus (a click anywhere else).
-  var CLOSE_ON_BLUR = ["bookmark", "shield", "downloads", "tabSearch", "contextMenu", "passwordAutofill"];
+  var CLOSE_ON_BLUR = ["bookmark", "shield", "downloads", "tabSearch", "contextMenu", "passwordAutofill", "timeMachine"];
 
   window.addEventListener("blur", function () {
     if (!current || CLOSE_ON_BLUR.indexOf(current.panel) < 0) return;

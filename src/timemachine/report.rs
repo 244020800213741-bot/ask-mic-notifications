@@ -8,6 +8,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
+use super::address;
 use super::diff::{self, Change};
 use super::page::{Block, Image, Link, hex};
 use super::store::{Snapshot, Store, compare_images, compare_links, from_hex};
@@ -158,10 +159,35 @@ fn picture(image: &Image) -> Value {
     json!({ "url": image.url, "alt": image.alt, "width": image.width, "height": image.height, "file": image.file.map(|f| hex(&f)) })
 }
 
+/// The text of a snapshot for the page: `[[kind, text]…]`.
+pub fn text(store: &Store, id: i64) -> Answer<Value> {
+    Ok(store.blocks(id)?.iter().map(|b| json!([b.kind, b.text])).collect())
+}
+
+/// Its links. `outside`: to another website.
+pub fn all_links(store: &Store, id: i64) -> Answer<Value> {
+    let own = [store.snapshot(id)?.domain];
+    let outside = |url: &str| address::domain_of(url).is_some_and(|d| !address::is_listed(&d, &own));
+    let links = store.links(id)?;
+    Ok(links.iter().map(|l| json!({ "text": l.text, "url": l.url, "outside": outside(&l.url) })).collect())
+}
+
+/// Its pictures. `bytes`: what the saved file takes.
+pub fn all_images(store: &Store, id: i64) -> Answer<Value> {
+    let shown = |image: &Image| {
+        let mut shown = picture(image);
+        if let Some(file) = &image.file {
+            shown["bytes"] = store.file_size(file)?.into();
+        }
+        Ok(shown)
+    };
+    store.images(id)?.iter().map(shown).collect()
+}
+
 /// The same for pictures: one with another content under the same address has changed.
 fn images(old: &[Image], new: &[Image]) -> (Vec<Value>, Counts) {
     let changes = compare_images(old, new);
-    let place = |image: &Image| super::address::without_query(&image.url).to_string();
+    let place = |image: &Image| address::without_query(&image.url).to_string();
     let mut gone: Vec<usize> = changes.iter().filter(|c| c.0 == Change::Removed).map(|c| c.1).collect();
     let mut counts = Counts::default();
     let (mut out, mut fresh) = (Vec::new(), Vec::new());

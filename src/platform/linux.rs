@@ -41,7 +41,7 @@ use wry::{WebView, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
 
 use super::update::as_launched;
 use super::{
-    AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, FilesDone, LinkClick, MemoryDone, NativeFilterFn, PageText,
+    AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, Enough, FilesDone, LinkClick, MemoryDone, NativeFilterFn, PageText,
     PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal,
     TitlebarMetrics, WebContextMenuInfo, WindowEventSignal, WindowThemeColors, linux_chooser, linux_egl,
 };
@@ -601,8 +601,11 @@ pub fn read_page(view: &WebView, script: &'static str, done: PageText) {
 }
 
 /// The files of the page as WebKit has them in its memory. It only gives all of them at once.
-pub fn page_files(view: &WebView, _urls: Vec<String>, done: FilesDone) {
+pub fn page_files(view: &WebView, _urls: Vec<String>, _again: usize, done: FilesDone) -> Enough {
+    let done = Rc::new(Cell::new(Some(done)));
+    let enough = Rc::clone(&done);
     view.webview().save(webkit2gtk::SaveMode::Mhtml, gio::Cancellable::NONE, move |archive| {
+        let Some(done) = done.take() else { return };
         let mut bytes = Vec::new();
         match archive {
             // It is in memory already, so this doesn't wait.
@@ -617,6 +620,11 @@ pub fn page_files(view: &WebView, _urls: Vec<String>, done: FilesDone) {
         }
         done(PageFiles::Mhtml(bytes));
     });
+    Box::new(move || {
+        if let Some(done) = enough.take() {
+            done(PageFiles::none());
+        }
+    })
 }
 
 fn pixels_of(surface: gtk::cairo::Surface) -> Option<image::RgbImage> {
@@ -1334,6 +1342,16 @@ pub struct Engine {
     header_flags: Rc<Cell<u32>>,
     permissions: PermissionAnswers,
     downloads: Rc<RunningDownloads>,
+    /// The engine goes on when this window closes before another one of the same profile.
+    on_download: Option<glib::SignalHandlerId>,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let (Some(context), Some(handler)) = (&self.context, self.on_download.take()) {
+            context.disconnect(handler);
+        }
+    }
 }
 
 /// The id that a download of the engine gets once it has a place on disk.
@@ -1394,14 +1412,23 @@ impl Engine {
         let filter: Rc<RefCell<FilterState>> = Rc::default();
         let header_flags: Rc<Cell<u32>> = Rc::default();
         let running = RunningDownloads::shared();
-        if let Some(ctx) = &context {
+        let on_download = context.as_ref().map(|ctx| {
             connect_web_extension(ctx, paths.data_dir.join("web-extension"), Rc::clone(&header_flags));
             ctx.set_cache_model(cache_model());
-            connect_downloads(ctx, downloads, Rc::clone(&filter), Rc::downgrade(&running));
-        }
+            connect_downloads(ctx, &chrome_wv, downloads, Rc::clone(&filter), Rc::downgrade(&running))
+        });
         // Lazy content filter loading: avoid filter I/O and compilation at
         // 0-tab startup or when the blocker is turned off.
-        Self { context, filter, filters_dir: paths.filters_dir(), rules, header_flags, permissions: Rc::default(), downloads: running }
+        Self {
+            context,
+            filter,
+            filters_dir: paths.filters_dir(),
+            rules,
+            header_flags,
+            permissions: Rc::default(),
+            downloads: running,
+            on_download,
+        }
     }
 
     /// Stop a download of the engine at once, also when nothing arrives any more.
@@ -2354,13 +2381,21 @@ fn connect_web_extension(context: &webkit2gtk::WebContext, dir: PathBuf, flags: 
     });
 }
 
+/// The windows of a profile have one engine: `chrome` tells which of their downloads are for this one.
 fn connect_downloads(
     context: &webkit2gtk::WebContext,
+    chrome: &webkit2gtk::WebView,
     hooks: DownloadHooks,
     tabs: Rc<RefCell<FilterState>>,
     running: Weak<RunningDownloads>,
-) {
+) -> glib::SignalHandlerId {
+    let chrome = chrome.downgrade();
     context.connect_download_started(move |_, download| {
+        let window = |view: webkit2gtk::WebView| view.toplevel();
+        let asking = download.web_view().and_then(window);
+        if asking.is_some() && asking != chrome.upgrade().and_then(window) {
+            return;
+        }
         let id = DownloadId::default();
         if let Some(running) = running.upgrade() {
             running.add(Rc::clone(&id), download);
@@ -2448,7 +2483,7 @@ fn connect_downloads(
                 finish(local, true, path);
             }
         });
-    });
+    })
 }
 
 /// The size that the server gave for the file as it is saved. A compressed answer is counted

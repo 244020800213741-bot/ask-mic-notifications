@@ -276,6 +276,7 @@
 .choice + .choice,
 .setting + .choice,
 .card > [id] + .setting,
+.card > [role="radiogroup"] + .setting,
 .setting + [id]:not(.choice-panel) {
   border-top: 1px solid var(--border-subtle);
 }
@@ -1228,6 +1229,20 @@ a.kv {
 .site-list li > span {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.machine-add {
+  display: flex;
+  gap: 8px;
+}
+
+.machine-add .field {
+  max-width: 320px;
+}
+
+.machine-bar {
+  width: 160px;
+  flex: none;
 }
 
 /* ---------- Tabs ---------- */

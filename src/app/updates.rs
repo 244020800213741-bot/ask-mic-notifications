@@ -172,7 +172,7 @@ impl Browser {
     }
 
     pub(super) fn start_updates(&mut self) {
-        if branding::FROM_STORE || self.is_private() {
+        if branding::FROM_STORE || self.is_private() || !self.leads() {
             return;
         }
         let now = Instant::now();
@@ -196,7 +196,7 @@ impl Browser {
 
     /// Plan the next automatic check: at most one a day, also when the window stays open for days.
     pub(super) fn schedule_update_check(&mut self, at_least_secs: u64) {
-        self.updates.next_check = (!branding::FROM_STORE && !self.is_private())
+        self.updates.next_check = (!branding::FROM_STORE && !self.is_private() && self.leads())
             .then(|| updater::next_auto_check(&self.config.updates, unix_now()))
             .flatten()
             .map(|secs| Instant::now() + Duration::from_secs(secs.max(at_least_secs)));
@@ -358,9 +358,7 @@ impl Browser {
 
     fn save_updates(&mut self) {
         self.chrome_dirty = true;
-        if self.storage_policy.allows_config_write() {
-            self.save_file(self.paths.config_file(), &self.config);
-        }
+        self.save_config();
     }
 
     // ------------------------------------------------------------------
@@ -442,7 +440,8 @@ impl Browser {
     }
 
     fn restart_or_ask(&mut self, prepared: Prepared) {
-        let (downloads, private_windows) = (self.downloads.borrow().active_count(), private_mode::open_windows());
+        self.windows.borrow_mut().set_downloads(self.number, self.downloads.borrow().active_count());
+        let (downloads, private_windows) = (self.windows.borrow().downloads(), private_mode::open_windows());
         if downloads == 0 && private_windows == 0 {
             self.restart_into(&prepared);
         } else {
@@ -503,6 +502,7 @@ impl Browser {
             && !self.fullscreen
             && self.downloads.borrow().active_count() == 0
             && private_mode::open_windows() == 0
+            && self.is_only_window()
             && !self.updates.popup_opened
             && !self.tabs.tabs().iter().any(|t| t.playing_audio)
     }

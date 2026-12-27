@@ -39,6 +39,7 @@
 //! * [`allow_tooltip`] — no tooltip over an open popover.
 //! * [`stop_loading`] — end the load of a view, whatever it got so far.
 //! * [`take_picture`] — what a view shows, as an image file.
+//! * [`since_input`] — how long nobody has touched the keyboard or the mouse;
 //! * [`last_input`] — when the person last clicked, typed or scrolled in one of our windows.
 //! * [`edit`] — native undo, cut, copy, paste and select all in a page.
 //! * [`refocus`] — the window is active again: the keyboard goes back to the view that had it.
@@ -128,6 +129,16 @@ static LAST_INPUT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mut
 /// The last click, key or scrolling in a window of this program, where [`SEES_INPUT`].
 pub fn last_input() -> Option<std::time::Instant> {
     LAST_INPUT.lock().ok().and_then(|at| *at)
+}
+
+/// How long ago the person last used the keyboard or the mouse. Windows says it for the whole
+/// computer, the others for our own windows.
+pub fn since_input() -> std::time::Duration {
+    #[cfg(target_os = "windows")]
+    let since = windows::since_input();
+    #[cfg(not(target_os = "windows"))]
+    let since = last_input().map(|at| at.elapsed());
+    since.unwrap_or(std::time::Duration::MAX)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -229,6 +240,8 @@ pub type PageText = Box<dyn FnOnce(Option<String>)>;
 
 /// Gets the files of a page that the engine still has. Never called when the page is gone.
 pub type FilesDone = Box<dyn FnOnce(crate::timemachine::files::PageFiles)>;
+/// Stops waiting for more files: what came is the answer.
+pub type Enough = Box<dyn Fn()>;
 
 /// The script world of the Time Machine: a page can neither see nor change what runs in it.
 const OWN_WORLD: &str = "time-machine";

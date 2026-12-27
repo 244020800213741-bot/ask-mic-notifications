@@ -958,3 +958,73 @@ body::after {
 .accounts {
   padding-top: 0;
 }
+
+/* ---------- Time Machine ---------- */
+.machine-line {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 8px 8px 15px;
+  font-size: var(--text-sm);
+}
+
+.machine-line span {
+  flex: 1;
+}
+
+.machine-line .icon {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.machine-line[data-state="saved"] .icon {
+  color: var(--accent-text);
+}
+
+.snapshots {
+  margin: -6px -8px 0;
+}
+
+.snapshot {
+  width: 100%;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  text-align: left;
+}
+
+.snapshot:hover {
+  background: var(--bg-hover);
+}
+
+.snapshot .when {
+  flex: 1;
+}
+
+.snapshot .delta,
+.snapshot .hash {
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.snapshot .delta {
+  display: flex;
+  gap: 6px;
+}
+
+.snapshot .plus {
+  color: var(--success);
+}
+
+.snapshot .minus {
+  color: var(--danger);
+}

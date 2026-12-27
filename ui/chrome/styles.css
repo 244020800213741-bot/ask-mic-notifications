@@ -1066,6 +1066,22 @@ button.pill:hover {
   fill: currentColor;
 }
 
+/* A dot: this page has snapshots. */
+#time-machine {
+  position: relative;
+}
+
+#time-machine.has-snapshots::after {
+  content: "";
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
 /* Downloads button with a progress ring. */
 #downloads {
   position: relative;
@@ -1226,7 +1242,7 @@ button.pill:hover {
 :root[data-layout="compact"] #energy-indicator { order: 8; }
 :root[data-layout="compact"] #update-pill { order: 9; }
 :root[data-layout="compact"] #sleep-indicator { order: 10; }
-:root[data-layout="compact"] :is(#tab-count, #tab-search, #bookmarks-btn, #split-btn, #capture) { order: 11; }
+:root[data-layout="compact"] :is(#tab-count, #tab-search, #bookmarks-btn, #split-btn, #capture, #time-machine) { order: 11; }
 :root[data-layout="compact"] #downloads { order: 12; }
 :root[data-layout="compact"] #new-private { order: 13; }
 :root[data-layout="compact"] #stats-btn { order: 15; }
@@ -1795,7 +1811,7 @@ button.pill:hover {
    gives way is reachable elsewhere: shortcuts, Settings and the New Tab menu. */
 
 @media (max-width: 1160px) {
-  :root[data-layout="compact"] :is(#stats-btn, #new-private, #energy-indicator, #sleep-indicator, #tab-count, #bookmarks-btn, #split-btn, #capture) {
+  :root[data-layout="compact"] :is(#stats-btn, #new-private, #energy-indicator, #sleep-indicator, #tab-count, #bookmarks-btn, #split-btn, #capture, #time-machine) {
     display: none;
   }
 }
@@ -1816,6 +1832,7 @@ button.pill:hover {
   #bookmarks-btn,
   #split-btn,
   #capture,
+  #time-machine,
   #energy-indicator,
   #sleep-indicator,
   #update-pill:not(.ready) {

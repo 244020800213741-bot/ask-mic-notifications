@@ -16,6 +16,7 @@ use crate::migration::{DuplicatePolicy, HistoryRange};
 use crate::navigation::SearchEngine;
 use crate::protocol::{self, InternalPage};
 use crate::tabs::{DraftField, SplitOrientation, TabGroupColor, TabGroupId, TabId};
+use crate::timemachine::ask::Ask;
 use crate::updater::UpdateChannel;
 use crate::userscripts::UserScriptRule;
 use crate::vault::{ContactProfile, DocumentEntry, PasswordEntry, PaymentMethod};
@@ -57,6 +58,8 @@ pub enum Capability {
     ErrorPage,
     /// `scheme://stats`: local privacy, browsing, memory and download statistics.
     Stats,
+    /// `scheme://timemachine`: saved pages and sessions.
+    TimeMachine,
     /// Any website: keyboard shortcuts and token-verified login events only.
     Web,
 }
@@ -92,6 +95,9 @@ impl Capability {
                 Some(InternalPage::Passwords) => Capability::Passwords,
                 Some(InternalPage::Error) => Capability::ErrorPage,
                 Some(InternalPage::Stats) => Capability::Stats,
+                // A saved page has the same host, and no rights at all.
+                Some(InternalPage::TimeMachine) if protocol::saved_page_of(url).is_none() => Capability::TimeMachine,
+                Some(InternalPage::TimeMachine) => Capability::Web,
                 // A tab can never hold chrome or overlay privileges, even if
                 // it somehow managed to load those pages. The New Tab page is
                 // drawn by the top bar, never inside a tab.
@@ -155,6 +161,8 @@ pub enum Shortcut {
     CapturePage,
     OpenStats,
     OpenPasswords,
+    OpenTimeMachine,
+    SaveSnapshot,
     SearchSettings,
     CloseWindow,
     /// Escape: closes the find bar / popovers.
@@ -632,6 +640,9 @@ pub enum IpcMessage {
         /// What was typed in the forms of websites.
         #[serde(default)]
         forms: bool,
+        /// The snapshots and sessions of the Time Machine.
+        #[serde(default)]
+        snapshots: bool,
         #[serde(default)]
         range: ClearRange,
     },
@@ -791,6 +802,12 @@ pub enum IpcMessage {
     OpenDownloadsFolder,
     PauseAllDownloads,
     ClearDownloads,
+    /// The answer repeats `n`.
+    TimeMachine {
+        #[serde(default)]
+        n: u32,
+        ask: Ask,
+    },
 }
 
 fn default_true() -> bool {
@@ -841,6 +858,7 @@ pub enum Panel {
     TabSearch,
     HoverCard,
     PasswordAutofill,
+    TimeMachine,
 }
 
 /// Internal pages that can be opened from the UI.
@@ -854,6 +872,7 @@ pub enum PageName {
     About,
     Passwords,
     Stats,
+    TimeMachine,
 }
 
 impl PageName {
@@ -866,6 +885,7 @@ impl PageName {
             Self::About => InternalPage::About,
             Self::Passwords => InternalPage::Passwords,
             Self::Stats => InternalPage::Stats,
+            Self::TimeMachine => InternalPage::TimeMachine,
         }
     }
 }
@@ -874,6 +894,9 @@ impl IpcMessage {
     /// The person did something. Pages also send some messages by themselves, or while the pointer
     /// only passes over them.
     pub fn is_action(&self) -> bool {
+        if let Self::TimeMachine { ask, .. } = self {
+            return ask.is_action();
+        }
         !matches!(
             self,
             Self::Ready
@@ -961,7 +984,9 @@ impl IpcMessage {
             | Self::VaultSaveDocument { .. }
             | Self::VaultDeleteDocument { .. }
             | Self::VaultWipeAll { .. }
-            | Self::PasswordPromptAction { .. } => false,
+            | Self::PasswordPromptAction { .. }
+            // Neither saves nor shows anything there.
+            | Self::TimeMachine { .. } => false,
 
             // The window, its tabs and its panels.
             Self::Ready
@@ -1119,6 +1144,8 @@ pub fn authorize(cap: Capability, body: &str, tab_token: Option<&str>) -> Result
         // Quotes and line ends take two bytes each in a message.
         Capability::Settings | Capability::Passwords if is_import(body) => 2 * IMPORT_LIMIT,
         Capability::Settings | Capability::Welcome | Capability::Passwords => 4 * 1024 * 1024,
+        // A block of text to copy.
+        Capability::TimeMachine => 1024 * 1024,
         // The New Tab page takes pictures of up to 8 MB, a third more as text.
         Capability::Chrome if body.contains("\"setNewTabWallpaper\"") => 12 * 1024 * 1024,
         _ => 64 * 1024,
@@ -1151,6 +1178,9 @@ pub fn authorize(cap: Capability, body: &str, tab_token: Option<&str>) -> Result
 /// The capability table.
 pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
     use IpcMessage as M;
+    if let M::TimeMachine { ask, .. } = msg {
+        return ask.is_allowed(cap);
+    }
     if matches!(msg, M::PageDrawn { .. } | M::PageUsed { .. } | M::PageTyped { .. } | M::LinkClicked { .. }) {
         return !matches!(cap, Capability::Chrome | Capability::Overlay);
     }
@@ -1400,6 +1430,7 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 M::Ready | M::GetState | M::GetStats { .. } | M::ResetStats { .. } | M::OpenPage { .. }
             )
         }
+        Capability::TimeMachine => matches!(msg, M::GetState | M::OpenPage { .. }),
         Capability::Web => matches!(msg, M::LoginEvent { .. }),
     }
 }
@@ -1623,6 +1654,7 @@ mod tests {
                 site_prefs: false,
                 forms: false,
                 range: ClearRange::All,
+                snapshots: false,
             }
         );
     }

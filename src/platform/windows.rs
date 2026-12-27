@@ -100,7 +100,7 @@ use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use wry::{MemoryUsageLevel, ScrollBarStyle, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
 use super::{
-    AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, EngineSwitches, FilesDone, LinkClick, MemoryDone, NativeFilterFn,
+    AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, EngineSwitches, Enough, FilesDone, LinkClick, MemoryDone, NativeFilterFn,
     OWN_WORLD, PageText, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal, TitlebarMetrics, WebContextMenuInfo, WindowEventSignal, WindowThemeColors,
 };
 use crate::adblock::ResourceType;
@@ -1344,6 +1344,10 @@ fn devtools(engine: &ICoreWebView2, method: &str, parameters: &serde_json::Value
     }
 }
 
+fn json_of(answer: Option<String>) -> serde_json::Value {
+    answer.and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_default()
+}
+
 /// A value in the answer of [`devtools`].
 fn value_in<'a>(answer: &'a serde_json::Value, path: &str) -> &'a serde_json::Value {
     answer.pointer(path).unwrap_or(&serde_json::Value::Null)
@@ -1352,9 +1356,19 @@ fn value_in<'a>(answer: &'a serde_json::Value, path: &str) -> &'a serde_json::Va
 /// The frame that is the page itself.
 fn main_frame(engine: &ICoreWebView2, done: impl FnOnce(Option<String>) + 'static) {
     devtools(engine, "Page.getFrameTree", &json!({}), move |answer| {
-        let answer = answer.and_then(|a| serde_json::from_str::<serde_json::Value>(&a).ok()).unwrap_or_default();
+        let answer = json_of(answer);
         done(value_in(&answer, "/frameTree/frame/id").as_str().map(str::to_string));
     });
+}
+
+pub(super) fn since_input() -> Option<Duration> {
+    use ::windows::Win32::System::SystemInformation::GetTickCount;
+    use ::windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: the structure is ours and says how large it is.
+    unsafe {
+        GetLastInputInfo(&mut last).as_bool().then(|| Duration::from_millis(GetTickCount().wrapping_sub(last.dwTime).into()))
+    }
 }
 
 /// Run a script that only reads, in a world of its own.
@@ -1366,7 +1380,7 @@ pub fn read_page(view: &WebView, script: &'static str, done: PageText) {
         let world = json!({ "frameId": frame, "worldName": OWN_WORLD });
         let run = asked.clone();
         devtools(&asked, "Page.createIsolatedWorld", &world, move |answer| {
-            let answer = answer.and_then(|a| serde_json::from_str::<serde_json::Value>(&a).ok()).unwrap_or_default();
+            let answer = json_of(answer);
             let Some(context) = value_in(&answer, "/executionContextId").as_i64() else { return done(None) };
             let ask = json!({ "expression": script, "contextId": context, "returnByValue": true });
             devtools(&run, "Runtime.evaluate", &ask, done);
@@ -1376,41 +1390,101 @@ pub fn read_page(view: &WebView, script: &'static str, done: PageText) {
 
 /// More than this is not taken from one page (bytes, as the engine writes them).
 const MOST_OF_A_PAGE: usize = 24 * 1024 * 1024;
+const MOST_LOADED_AGAIN: usize = 4 * 1024 * 1024;
 
-/// Files that the engine has in its memory or cache, one after the other so that no answer is large.
-pub fn page_files(view: &WebView, urls: Vec<String>, done: FilesDone) {
-    struct Round {
-        engine: ICoreWebView2,
-        frame: String,
-        left: std::vec::IntoIter<String>,
-        found: Vec<(String, String)>,
-        bytes: usize,
-        done: FilesDone,
-    }
-    fn next(mut round: Round) {
-        let Some(url) = round.left.next().filter(|_| round.bytes < MOST_OF_A_PAGE) else {
-            devtools(&round.engine, "Page.disable", &json!({}), |_| {});
-            return (round.done)(PageFiles::Answers(round.found));
-        };
-        let engine = round.engine.clone();
-        let ask = json!({ "frameId": round.frame, "url": url });
-        devtools(&engine, "Page.getResourceContent", &ask, move |answer| {
-            if let Some(answer) = answer {
-                round.bytes += answer.len();
-                round.found.push((url, answer));
-            }
-            next(round);
-        });
-    }
-    let engine: ICoreWebView2 = view.webview();
+/// The files of one page while they come, one after the other so that no answer is large.
+struct Files {
+    engine: ICoreWebView2,
+    frame: String,
+    left: std::vec::IntoIter<String>,
+    found: Vec<(String, String)>,
+    bytes: usize,
+    /// How many may still be loaded again.
+    again: usize,
+    done: FilesDone,
+}
+
+/// Empty once `done` was told.
+type Coming = Rc<RefCell<Option<Files>>>;
+
+fn next_file(coming: Coming) {
+    let mut now = coming.borrow_mut();
+    let Some(files) = now.as_mut() else { return };
+    let Some(url) = files.left.next().filter(|_| files.bytes < MOST_OF_A_PAGE) else {
+        drop(now);
+        return no_more_files(&coming);
+    };
+    let engine = files.engine.clone();
+    let ask = json!({ "frameId": files.frame, "url": url });
+    drop(now);
+    devtools(&engine, "Page.getResourceContent", &ask, move |answer| {
+        let mut now = coming.borrow_mut();
+        let Some(files) = now.as_mut() else { return };
+        if let Some(answer) = answer {
+            files.bytes += answer.len();
+            files.found.push((url, answer));
+        } else if files.again > 0 {
+            files.again -= 1;
+            drop(now);
+            return load_file(coming, url);
+        }
+        drop(now);
+        next_file(coming);
+    });
+}
+
+/// The engine shows it and no longer has the file: from its cache, or from the site.
+fn load_file(coming: Coming, url: String) {
+    let Some((engine, frame)) = coming.borrow().as_ref().map(|f| (f.engine.clone(), f.frame.clone())) else { return };
+    let options = json!({ "disableCache": false, "includeCredentials": false });
+    let ask = json!({ "frameId": frame, "url": url, "options": options });
     let asked = engine.clone();
-    main_frame(&engine, move |frame| {
-        let Some(frame) = frame else { return done(PageFiles::none()) };
+    devtools(&engine, "Network.loadNetworkResource", &ask, move |answer| {
+        let answer = json_of(answer);
+        let good = value_in(&answer, "/resource/httpStatusCode").as_f64() == Some(200.0);
+        let Some(stream) = value_in(&answer, "/resource/stream").as_str().map(str::to_string) else { return next_file(coming) };
+        // One piece is enough: a picture that is larger isn't worth its place.
+        let ask = json!({ "handle": stream, "size": MOST_LOADED_AGAIN });
         let engine = asked.clone();
-        devtools(&asked, "Page.enable", &json!({}), move |_| {
-            next(Round { engine, frame, left: urls.into_iter(), found: Vec::new(), bytes: 0, done });
+        devtools(&asked, "IO.read", &ask, move |answer| {
+            devtools(&engine, "IO.close", &json!({ "handle": stream }), |_| {});
+            let answer = json_of(answer);
+            let whole = value_in(&answer, "/data").as_str().filter(|data| good && data.len() < MOST_LOADED_AGAIN);
+            if let (Some(data), Some(files)) = (whole, coming.borrow_mut().as_mut()) {
+                let base64 = value_in(&answer, "/base64Encoded").as_bool().unwrap_or_default();
+                let file = json!({ "content": data, "base64Encoded": base64 }).to_string();
+                files.bytes += file.len();
+                files.found.push((url, file));
+            }
+            next_file(coming);
         });
     });
+}
+
+fn no_more_files(coming: &Coming) {
+    let Some(files) = coming.borrow_mut().take() else { return };
+    devtools(&files.engine, "Page.disable", &json!({}), |_| {});
+    (files.done)(PageFiles::Answers(files.found));
+}
+
+/// Files that the engine has in its memory or cache. `again`: how many of those that it no longer has
+/// may be loaded once more.
+pub fn page_files(view: &WebView, urls: Vec<String>, again: usize, done: FilesDone) -> Enough {
+    let engine: ICoreWebView2 = view.webview();
+    let files = Files { engine: engine.clone(), frame: String::new(), left: urls.into_iter(), found: Vec::new(), bytes: 0, again, done };
+    let coming: Coming = Rc::new(RefCell::new(Some(files)));
+    let enough = Rc::clone(&coming);
+    let asked = engine.clone();
+    main_frame(&engine, move |frame| {
+        let Some(frame) = frame else { return no_more_files(&coming) };
+        if let Some(files) = coming.borrow_mut().as_mut() {
+            files.frame = frame;
+        }
+        // The engine holds back the files of a page that isn't on the screen, without an end.
+        devtools(&asked, "Page.setWebLifecycleState", &json!({ "state": "active" }), |_| {});
+        devtools(&asked, "Page.enable", &json!({}), move |_| next_file(coming));
+    });
+    Box::new(move || no_more_files(&enough))
 }
 
 fn read_stream(stream: &IStream) -> Option<Vec<u8>> {

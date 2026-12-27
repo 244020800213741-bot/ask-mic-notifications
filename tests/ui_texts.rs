@@ -48,8 +48,23 @@ fn every_text_that_is_asked_for_exists() {
     let (mut seen, mut missing) = (0, Vec::new());
     for path in sources {
         let text = fs::read_to_string(&path).unwrap();
+        // The Time Machine asks through `t(key)` and `many(key, n)`, which put this in front.
+        let short = text.contains("MB.t(\"timeMachine.\" + key");
         let mut before = "";
         for quoted in text.split(['"', '\'', '`']) {
+            let call = |name: &str| before.strip_suffix(name).is_some_and(|b| !b.ends_with(|c: char| c.is_alphanumeric() || c == '.'));
+            if short && (call("t(") || call("many(")) {
+                seen += 1;
+                let word = format!("timeMachine.{quoted}");
+                let known = if call("many(") {
+                    ["One", "Other"].iter().all(|form| texts.contains(&format!("{word}{form}")))
+                } else {
+                    texts.range(word.clone()..).next().is_some_and(|name| *name == word || (word.ends_with('.') && name.starts_with(&word)))
+                };
+                if !known {
+                    missing.push(format!("{}: {word}", path.strip_prefix(root).unwrap().display()));
+                }
+            }
             // One name, several (`data-search`) or values with their texts (`data-options`).
             let words: Vec<&str> = quoted.split_whitespace().map(|word| word.split_once('=').map_or(word, |(_, name)| name)).collect();
             let plain = |word: &&str| word.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
@@ -59,7 +74,7 @@ fn every_text_that_is_asked_for_exists() {
                         continue;
                     }
                     seen += 1;
-                    let known = if before.ends_with("plural(") {
+                    let known = if before.ends_with("plural(") && !word.ends_with('.') {
                         ["One", "Other"].iter().all(|form| texts.contains(&format!("{word}{form}")))
                     } else {
                         // The rest of a name can come when it runs: `"pages." + name`.

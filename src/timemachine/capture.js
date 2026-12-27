@@ -17,7 +17,7 @@
   var HOLES = { iframe: 1, frame: 1, object: 1, embed: 1, canvas: 1, audio: 1, video: 1, portal: 1, fencedframe: 1 };
   var KEPT = {};
   ("class id style alt title width height colspan rowspan align valign bgcolor color face size dir lang role open type " +
-    "placeholder start reversed cellpadding cellspacing border nowrap span hidden aria-label").split(" ").forEach(function (n) { KEPT[n] = 1; });
+    "placeholder start reversed cellpadding cellspacing border nowrap span hidden aria-label typeof rel").split(" ").forEach(function (n) { KEPT[n] = 1; });
 
   var body = [];
   var nodes = 0;
@@ -92,8 +92,9 @@
       var key = el.attributes[i].name;
       var value = el.attributes[i].value;
       if (value.length > (key === "style" || key === "d" || key === "points" ? 20000 : 1500)) continue;
-      if (svg ? /href$/i.test(key) && value[0] !== "#" : !KEPT[key] && !named[key] && !/^data-[\w-]*$/.test(key)) continue;
-      if (!svg && /^data-/.test(key) && !named[key] && value.length > 60) continue;
+      if (svg ? /href$/i.test(key) && value[0] !== "#" : !KEPT[key] && !named[key] && !/^(data|aria)-[\w-]*$/.test(key)) continue;
+      // The rules of a sheet that is a file aren't read here. They can name such an attribute.
+      if (!svg && /^(data|aria)-/.test(key) && !KEPT[key] && !named[key] && value.length > 60) continue;
       out[key] = value;
     }
     if (name === "a" || name === "area") {
@@ -101,6 +102,11 @@
       if (typeof el.href === "string" && /^https?:/i.test(el.href) && el.href.length < 4000) out.href = el.href;
     }
     return out;
+  }
+
+  // An element without a box of its own (`display: contents`) still shows what is in it.
+  function gone(el) {
+    return Boolean(el.checkVisibility) && !el.checkVisibility() && getComputedStyle(el).display !== "contents";
   }
 
   function read(n, svg, pre) {
@@ -116,13 +122,13 @@
     if (++nodes > MOST_NODES) { cut = true; return; }
     var inSvg = svg || name === "svg";
     if (HOLES[name]) {
-      if (n.checkVisibility && !n.checkVisibility()) return;
+      if (gone(n)) return;
       var hole = n.getBoundingClientRect();
       body.push(["#hole", { w: Math.round(hole.width), h: Math.round(hole.height), i: name === "video" ? image(n.poster, n, 0, 0, "") : -1, class: n.getAttribute("class") || "" }], 0);
       return;
     }
     var at = attributes(n, name, inSvg);
-    if (!inSvg && n.checkVisibility && !n.checkVisibility() && name !== "br" && name !== "wbr" && name !== "col" && name !== "colgroup") {
+    if (!inSvg && name !== "br" && name !== "wbr" && name !== "col" && name !== "colgroup" && gone(n)) {
       if (name !== "input") body.push([name, at], 0);
       return;
     }
@@ -160,12 +166,21 @@
   function backgrounds() {
     var found = [];
     var end = performance.now() + LONGEST_LOOK;
-    var all = document.body.querySelectorAll("*");
-    for (var i = 0; i < all.length && found.length < 60 && (i % 32 || performance.now() < end); i++) {
-      var shown = getComputedStyle(all[i]).backgroundImage;
-      if (shown === "none" || shown.indexOf("url(") === -1) continue;
-      shown.replace(/url\("(https?:[^"]+)"\)/g, function (_, url) { if (found.indexOf(url) === -1) found.push(url); });
+    function look(all) {
+      for (var i = 0; i < all.length && found.length < 60 && (i % 32 || performance.now() < end); i++) {
+        take(getComputedStyle(all[i]).backgroundImage);
+      }
     }
+    function take(shown) {
+      if (shown.indexOf("url(") === -1) return;
+      shown.replace(/url\(\s*(["'])(https?:.+?)\1\s*\)/g, function (_, quote, url) { if (found.indexOf(url) === -1) found.push(url); });
+    }
+    // The pictures of the content first: a style sheet can't know them. The rest are mostly icons.
+    var own = document.body.querySelectorAll('[style*="url("]');
+    look(own);
+    // Some are only named in a variable, for a `::before`.
+    for (var i = 0; i < own.length && found.length < 60; i++) take(own[i].getAttribute("style"));
+    look(document.body.querySelectorAll("*"));
     return found;
   }
 

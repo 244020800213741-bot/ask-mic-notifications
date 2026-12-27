@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+use super::windows::News;
 use super::{
     Browser, ClearJob, DownloadNotice, KeyringRequest, MigrationPayload, PendingDownloadRequest, QueryTarget,
     UserEvent, is_new_tab, maybe_shrink_map,
@@ -202,6 +203,7 @@ impl Browser {
                 "appearance": appearance,
                 "isPrivate": self.is_private(),
             }),
+            Capability::TimeMachine => self.machine_state(),
             Capability::ErrorPage => self.error_state_payload(tab),
             Capability::Chrome | Capability::Overlay | Capability::Web => json!({ "type": "state" }),
         }
@@ -306,6 +308,9 @@ impl Browser {
     // ------------------------------------------------------------------
 
     pub(super) fn on_storage(&mut self, event: StorageEvent) {
+        if !self.is_for_me(&event) {
+            return;
+        }
         let target = self.queries.remove(&event.tag);
         match event.answer {
             Answer::History { text, offset, mut entries } => {
@@ -432,6 +437,9 @@ impl Browser {
                 }
             }
             Answer::FaviconKeys(pairs) => {
+                if let Some(QueryTarget::Page(tab, _)) = target {
+                    return self.send_icons(tab, pairs);
+                }
                 for (origin, key) in pairs {
                     self.set_favicon_key(origin, key);
                 }
@@ -988,6 +996,7 @@ impl Browser {
     /// Push download progress to open popovers and Downloads pages.
     pub(super) fn flush_downloads(&mut self) {
         self.downloads_dirty = false;
+        self.windows.borrow_mut().set_downloads(self.number, self.downloads.borrow().active_count());
         self.overlay.data_changed(super::overlay::PanelKind::Downloads);
         let lang = &self.config.language;
         let items: Vec<serde_json::Value> =
@@ -1079,6 +1088,7 @@ impl Browser {
         favicons: bool,
         site_prefs: bool,
         forms: bool,
+        snapshots: bool,
         range: ClearRange,
     ) {
         if self.clearing.is_some() {
@@ -1098,7 +1108,8 @@ impl Browser {
         };
         let engine = kinds != ClearKinds { since_epoch_secs: cutoff, ..Default::default() };
         let db_pending = !self.is_private();
-        let pending = u8::from(db_pending) + u8::from(engine);
+        let snapshots = snapshots && self.clear_machine(cutoff);
+        let pending = u8::from(db_pending) + u8::from(engine) + u8::from(snapshots);
         if pending == 0 {
             if let Some((tab, cap)) = reply {
                 self.send_to_page(tab, cap, &json!({ "type": "cleared", "ok": true }));
@@ -1120,6 +1131,7 @@ impl Browser {
         }
         if history {
             self.forget_visits();
+            self.tell_windows(News::ForgetVisits);
             if cutoff.is_none() {
                 // A list of open tabs that could not be read.
                 let _ = std::fs::remove_file(crate::config::set_aside(&self.paths.session_file()));
@@ -1168,7 +1180,7 @@ impl Browser {
     }
 
     /// What this window remembers of visited sites besides the pages that are open.
-    fn forget_visits(&mut self) {
+    pub(super) fn forget_visits(&mut self) {
         self.tabs.forget_closed();
         self.stats.forget_sites();
     }
@@ -1268,13 +1280,16 @@ impl Browser {
         self.stay_out_of_startup();
         self.apply_config(Config::default());
         self.forget_visits();
+        self.tell_windows(News::ForgetVisits);
+        self.tell_windows(News::Scripts(Vec::new()));
         for file in [self.paths.session_file(), self.paths.config_file()] {
             let _ = std::fs::remove_file(crate::config::set_aside(&file));
         }
         self.stats.take_delta();
         self.storage.send(Job::ResetStats);
 
-        self.clearing = Some(ClearJob { reply, pending: 2, ok: true, is_factory_reset: true });
+        let pending = 2 + u8::from(self.clear_machine(None));
+        self.clearing = Some(ClearJob { reply, pending, ok: true, is_factory_reset: true });
         let tag = self.new_tag(QueryTarget::Clear);
         self.storage.send(Job::Clear {
             tag,
@@ -1576,9 +1591,7 @@ impl Browser {
             }
             Ok(ListUpdateResult::NotModified) => {
                 self.config.adblock.last_updated = unix_now();
-                if self.storage_policy.allows_config_write() {
-                    self.save_file(self.paths.config_file(), &self.config);
-                }
+                self.save_config();
                 json!({ "type": "adblockUpdateStatus", "status": "upToDate" })
             }
             Err(err) => {
@@ -1779,6 +1792,7 @@ impl Browser {
         self.userscripts.sanitize();
         if self.storage_policy.allows_config_write() {
             self.save_file(self.paths.userscripts_file(), &self.userscripts);
+            self.tell_windows(News::Scripts(self.userscripts.rules.clone()));
         }
         self.send_userscripts(tab, cap);
     }
@@ -1818,9 +1832,7 @@ impl Browser {
         match startup::set_autostart(enabled) {
             Ok(()) => {
                 self.config.start_with_os = enabled;
-                if self.storage_policy.allows_config_write() {
-                    self.save_file(self.paths.config_file(), &self.config);
-                }
+                self.save_config();
                 self.send_to_page(
                     tab,
                     cap,

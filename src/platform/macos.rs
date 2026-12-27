@@ -48,7 +48,7 @@ use tao::window::{Window, WindowBuilder};
 use wry::{WebView, WebViewBuilder, WebViewExtMacOS, WryWebView};
 
 use super::{
-    ClearKinds, Cut, DownloadHooks, EngineOptions, FilesDone, MemoryDone, NativeFilterFn, PageText, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal,
+    ClearKinds, Cut, DownloadHooks, EngineOptions, Enough, FilesDone, MemoryDone, NativeFilterFn, PageText, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal,
     TitlebarMetrics, WindowEventSignal, WindowThemeColors,
 };
 use crate::adblock::NativeFilter;
@@ -486,8 +486,9 @@ pub fn read_page(view: &WebView, script: &'static str, done: PageText) {
 }
 
 /// The files of the page as WebKit has them in its memory. It only gives all of them at once.
-pub fn page_files(view: &WebView, _urls: Vec<String>, done: FilesDone) {
-    let done = Cell::new(Some(done));
+pub fn page_files(view: &WebView, _urls: Vec<String>, _again: usize, done: FilesDone) -> Enough {
+    let done = Rc::new(Cell::new(Some(done)));
+    let enough = Rc::clone(&done);
     let block = RcBlock::new(move |archive: *mut NSData, _error: *mut NSError| {
         let Some(done) = done.take() else { return };
         // SAFETY: the engine passes a live object, or null and an error.
@@ -496,6 +497,11 @@ pub fn page_files(view: &WebView, _urls: Vec<String>, done: FilesDone) {
     });
     // SAFETY: a live view, on the main thread; the engine copies the block.
     unsafe { view.webview().createWebArchiveDataWithCompletionHandler(&block) };
+    Box::new(move || {
+        if let Some(done) = enough.take() {
+            done(PageFiles::none());
+        }
+    })
 }
 
 /// The files in a web archive, which is a property list.

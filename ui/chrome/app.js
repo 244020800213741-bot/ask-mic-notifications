@@ -17,6 +17,7 @@
     bookmarksBtn: $("bookmarks-btn"),
     splitBtn: $("split-btn"),
     capture: $("capture"),
+    timeMachine: $("time-machine"),
     sidebarToggle: $("sidebar-toggle"),
     sidebar: $("sidebar"),
     sidebarScroll: $("sidebar-scroll"),
@@ -74,6 +75,7 @@
     shield: els.shield,
     downloads: els.downloads,
     tabSearch: els.tabSearch,
+    timeMachine: els.timeMachine,
   };
 
   // The system draws tooltips above everything, so while a popover, a menu or the tab card is
@@ -661,6 +663,8 @@
     els.bookmarksBtn.hidden = !tb.bookmarks;
     els.capture.hidden = !tb.capture;
     els.capture.disabled = !!state.newTab;
+    els.timeMachine.hidden = !tb.timeMachine || !!state.isPrivate;
+    els.timeMachine.classList.toggle("has-snapshots", !!state.hasSnapshots);
     els.splitBtn.hidden = !tb.splitView;
     els.splitBtn.classList.toggle("on", !!state.split);
     els.splitBtn.disabled = tabs < 2 && !state.split;
@@ -1935,6 +1939,7 @@
     "sidebar-toggle": "sidebar",
     "tab-count": "tabCount",
     "capture": "capture",
+    "time-machine": "timeMachine",
     "zoom": "zoom",
     "tab-search": "tabSearch",
     "home": "home",

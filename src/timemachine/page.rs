@@ -181,7 +181,8 @@ impl Capture {
     /// The files that the engine is asked for. Their order says which ones matter most.
     pub fn wanted(&self) -> Vec<String> {
         let sheets = self.sheets.iter().filter_map(|s| s.u.clone());
-        let images = self.best_images().into_iter().map(|i| self.images[i].u.clone());
+        // One without a size wasn't loaded: it waits for the page to scroll there.
+        let images = self.best_images().into_iter().map(|i| &self.images[i]).filter(|i| i.w > 0).map(|i| i.u.clone());
         let mut seen = HashSet::new();
         let all = sheets.chain(images).chain(self.backgrounds.iter().cloned());
         all.filter(|url| url.starts_with("http") && seen.insert(url.clone())).collect()

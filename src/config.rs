@@ -26,11 +26,13 @@ use crate::platform::{EngineSwitches, LinkClick};
 use crate::preload::PreloadConfig;
 use crate::privacy::PrivacySettings;
 use crate::tabs::{SplitOrientation, TabGroupColor};
+use crate::timemachine::TimeMachinePrefs;
 use crate::updater::UpdatePrefs;
 
 pub const CONFIG_FILE: &str = "config.json";
 pub const SESSION_FILE: &str = "session.json";
 pub const STORAGE_FILE: &str = "storage.sqlite3";
+const TIME_MACHINE_FILE: &str = "timemachine.sqlite3";
 pub const CONFIG_VERSION: u32 = 2;
 
 /// Upper bound on quick links kept in the config.
@@ -509,6 +511,7 @@ pub struct ToolbarButtons {
     pub tab_count: bool,
     /// The zoom level in the address bar, while it isn't the usual one.
     pub zoom: bool,
+    pub time_machine: bool,
     pub order: Vec<String>,
 }
 
@@ -532,6 +535,7 @@ impl Default for ToolbarButtons {
             capture: false,
             tab_count: false,
             zoom: true,
+            time_machine: true,
             order: default_toolbar_order(),
         }
     }
@@ -548,6 +552,7 @@ pub fn default_toolbar_order() -> Vec<String> {
         "bookmarks",
         "splitView",
         "capture",
+        "timeMachine",
         "downloads",
         "privateWindow",
         "stats",
@@ -1287,6 +1292,7 @@ pub struct Config {
     pub tabs: TabsPrefs,
     pub downloads: Downloads,
     pub updates: UpdatePrefs,
+    pub time_machine: TimeMachinePrefs,
     pub quick_links: Vec<QuickLink>,
     /// The keyboard shortcuts that the person changed.
     pub shortcuts: keys::Changes,
@@ -1313,6 +1319,7 @@ impl Default for Config {
             tabs: TabsPrefs::default(),
             downloads: Downloads::default(),
             updates: UpdatePrefs::default(),
+            time_machine: TimeMachinePrefs::default(),
             quick_links: default_quick_links(),
             shortcuts: Default::default(),
         }
@@ -1376,6 +1383,7 @@ impl Config {
         self.performance.awake_limit = self.performance.awake_limit.min(MAX_AWAKE_LIMIT);
         self.appearance.sanitize();
         self.new_tab.sanitize();
+        self.time_machine.sanitize();
         self.search.sanitize();
         // Keep legacy privacy.ad_blocker and adblock.enabled synchronized.
         self.privacy.ad_blocker = self.adblock.enabled;
@@ -1521,6 +1529,12 @@ pub struct Session {
     /// The window filled the screen when the browser closed for that update.
     #[serde(deserialize_with = "known", skip_serializing_if = "std::ops::Not::not")]
     pub maximized: bool,
+    /// The other windows that were open.
+    #[serde(deserialize_with = "each_known", skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<Session>,
+    /// The person asked for these tabs: they open whatever the start preference says.
+    #[serde(skip)]
+    pub wanted: bool,
 }
 
 /// Resolved on-disk locations.
@@ -1593,6 +1607,10 @@ impl Paths {
 
     pub fn config_file(&self) -> PathBuf {
         self.config_dir.join(CONFIG_FILE)
+    }
+
+    pub fn time_machine_file(&self) -> PathBuf {
+        self.data_dir.join(TIME_MACHINE_FILE)
     }
 
     pub fn session_file(&self) -> PathBuf {
@@ -2484,6 +2502,8 @@ mod tests {
             groups: vec![SessionGroup { name: "Work".into(), color: TabGroupColor::Teal, collapsed: true, ..Default::default() }],
             restart: true,
             maximized: true,
+            windows: vec![Session { active_index: 2, ..Default::default() }],
+            wanted: false,
         };
         save_json(&path, &s).unwrap();
         assert_eq!(load_json_or_default::<Session>(&path), s);

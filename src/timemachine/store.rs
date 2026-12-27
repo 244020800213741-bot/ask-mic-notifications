@@ -2,6 +2,8 @@
 //! style sheet and picture is kept once, under the hash of its content, and a snapshot only names
 //! what it is made of. Used by the worker of [`super::library`] alone.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -595,6 +597,11 @@ impl Store {
         part_of(&self.conn, id, column)
     }
 
+    /// What a saved file takes, before it was packed.
+    pub fn file_size(&self, hash: &Hash) -> Answer<Option<i64>> {
+        self.conn.query_row("SELECT raw FROM blobs WHERE hash = ?1", [hash], |row| row.get(0)).optional()
+    }
+
     /// A file by the hash of its content, with its type.
     pub fn file(&self, hash: &[u8]) -> Answer<Option<(String, Vec<u8>)>> {
         self.conn
@@ -628,19 +635,28 @@ impl Store {
                 rest.push((snapshot.id, snapshot.page));
             }
         }
-        let mut read = std::collections::HashSet::new();
+        // Pages can have the same text, which is kept once: the line that was found in it, if any.
+        let mut read: HashMap<i64, Option<String>> = HashMap::new();
         for (id, page) in rest {
             if out.len() >= most || enough() {
                 break;
             }
             let body: i64 = self.conn.query_row("SELECT body FROM snapshots WHERE id = ?1", [id], |row| row.get(0))?;
-            if found.contains(&page) || !read.insert(body) {
+            if found.contains(&page) {
                 continue;
             }
-            let text = self.part(id, "body")?;
-            let Some(line) = text.lines().find(|line| folded(line).contains(&wanted)) else { continue };
-            found.insert(page);
-            out.push(Found { snapshot: self.snapshot(id)?, around: around(line.get(1..).unwrap_or_default(), &wanted) });
+            let line = match read.entry(body) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(new) => {
+                    let text = self.part(id, "body")?;
+                    let line = text.lines().find(|line| folded(line).contains(&wanted));
+                    new.insert(line.map(|line| around(line.get(1..).unwrap_or_default(), &wanted)))
+                }
+            };
+            if let Some(around) = line {
+                found.insert(page);
+                out.push(Found { snapshot: self.snapshot(id)?, around: around.clone() });
+            }
         }
         Ok(out)
     }
@@ -1068,6 +1084,16 @@ mod tests {
         let left = store.timeline("a.example", None, 9).unwrap();
         assert_eq!((left.len(), left[0].id, left[0].seen_at), (1, old.id, 100));
         assert_eq!((store.usage().unwrap().snapshots, store.sessions().unwrap().len()), (1, 0));
+    }
+
+    #[test]
+    fn pages_with_the_same_text_are_all_found() {
+        let mut store = Store::open_in_memory().unwrap();
+        for (at, url) in ["https://a.example/", "https://a.example/two", "https://b.example/"].into_iter().enumerate() {
+            commit(&mut store, url, at as i64, &page(&["a keel"], &[], b"1"));
+        }
+        let found = store.search("keel", 10, &|| false).unwrap();
+        assert_eq!(found.iter().filter(|f| f.around == "a keel").count(), 3);
     }
 
     #[test]
