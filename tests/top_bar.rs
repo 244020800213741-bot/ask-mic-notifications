@@ -529,16 +529,53 @@ fn the_narrow_sidebar_opens_while_the_pointer_rests_on_it() {
             show(1, "https://a.example/", { sidebarWidth: 48, appearance: Object.assign({ layout: "sidebarLeft", sidebarCollapsed: true,
                 hoverExpandSidebar: true, sidebarWidth: 224 }, more) });
         }
-        var width = function () { return root.style.getPropertyValue("--sidebar-w"); };
-        narrow(); same([width(), root.dataset.sidebarCollapsed], ["48px", "true"], "narrow");
-        fire(bar, "pointerenter"); wait(100); fire(bar, "pointerleave"); wait(500); same(asked(), [], "the pointer only passed");
-        fire(bar, "pointerenter"); wait(150); same([asked(), width(), root.dataset.sidebarCollapsed], [[true], "224px", undefined], "open");
-        narrow(); same([asked(), width()], [[true], "224px"], "news of the tabs leave it open");
+        var look = function () {
+            return ["sidebarRail", "sidebarOpen", "sidebarClosing", "sidebarCollapsed"].filter(function (n) { return n in root.dataset; }).join();
+        };
+        var widths = function () { return ["--sidebar-w", "--drawer-w"].map(function (n) { return root.style.getPropertyValue(n); }); };
+        narrow(); same([look(), widths()], ["sidebarRail", ["48px", "224px"]], "narrow, and laid out open");
+        fire(bar, "pointerenter"); wait(60); fire(bar, "pointerleave"); wait(500); same(asked(), [], "the pointer only passed");
+        fire(bar, "pointerenter"); wait(95); same([asked(), look()], [[], "sidebarRail,sidebarOpen"], "drawn before it is seen");
+        wait(60); same([asked(), widths()], [[true], ["48px", "224px"]], "open, and the page stays where it is");
+        narrow(); same([asked(), look()], [[true], "sidebarRail,sidebarOpen"], "news of the tabs leave it open");
         fire(bar, "pointerleave"); wait(100); fire(bar, "pointerenter"); wait(500); same(asked(), [true], "back in time");
-        fire(bar, "pointerleave"); wait(200); same([asked(), width()], [[true, false], "48px"], "closed");
+        fire(bar, "pointerleave"); wait(175); same([asked(), look()], [[true, false], "sidebarRail,sidebarClosing"], "it closes with its names");
+        wait(200); same(look(), "sidebarRail", "closed");
         fire(bar, "pointerenter"); wait(150); narrow({ layout: "standard" });
-        same(asked(), [true, false, true, false], "the tabs went to the top meanwhile");
-        narrow({ hoverExpandSidebar: false }); fire(bar, "pointerenter"); wait(500); same(asked().length, 4, "turned off");
+        same([asked(), look()], [[true, false, true, false], "sidebarCollapsed"], "the tabs went to the top meanwhile");
+        narrow({ hoverExpandSidebar: false }); fire(bar, "pointerenter"); wait(500);
+        same([asked().length, look()], [4, "sidebarCollapsed"], "turned off");
+        // A menu of a tab takes the pointer away. The names stay until it closes.
+        narrow(); fire(bar, "pointerenter"); wait(150); mb.quietTips(true); fire(bar, "pointerleave"); wait(1000);
+        same(asked().length, 5, "open with its menu"); mb.quietTips(false); wait(250); same(asked().length, 6, "and closed after it");
+    "#);
+}
+
+#[test]
+fn a_preset_brings_its_page_and_leaves_a_background_of_the_person() {
+    run(r#"
+        var NT = MB.newTab;
+        var fresh = { page: "own", backgroundMode: "solid", pattern: "dots", showBrand: true, showClock: false, showDate: false,
+            showGreeting: false, showSearch: true, showLinks: true, showSummary: false, showNotes: false };
+        var used = function (prefs) { return NT.PRESETS.filter(function (name) { return NT.follows(prefs, name); }).join(); };
+        var from = function (prefs, name) { return Object.assign({}, prefs, NT.start(prefs, name)); };
+        same(NT.PRESETS, ["zen", "classic", "dashboard"], "the empty page is no preset");
+        same(used(fresh), "classic", "a new profile");
+        same(NT.start(fresh, "classic"), {}, "nothing to change");
+        var zen = from(fresh, "zen");
+        same([used(zen), zen.showClock, zen.showDate, zen.showLinks, zen.backgroundMode, zen.pattern], ["zen", true, true, false, "pattern", "contours"], "zen");
+        var classic = from(zen, "classic");
+        same([used(classic), classic.showGreeting, classic.showClock, classic.backgroundMode], ["classic", true, false, "solid"], "classic after zen");
+        var all = from(zen, "dashboard");
+        same([used(all), all.showNotes, all.showSummary, all.backgroundMode], ["dashboard", true, true, "solid"], "dashboard");
+        ["image", "gradient"].forEach(function (mode) {
+            var own = Object.assign({}, fresh, { backgroundMode: mode });
+            NT.PRESETS.forEach(function (name) { same(from(own, name).backgroundMode, mode, name + " keeps it"); });
+        });
+        same(from(Object.assign({}, fresh, { backgroundMode: "pattern", pattern: "waves" }), "zen").pattern, "waves", "a pattern of their own too");
+        same(used(Object.assign({}, zen, { showNotes: true })), "", "changed by hand: none");
+        same(used(Object.assign({}, fresh, { page: "blank" })), "", "an empty page");
+        same(from({ page: "blank", backgroundMode: "solid", showLinks: true }, "zen").page, "own", "back from the empty page");
     "#);
 }
 

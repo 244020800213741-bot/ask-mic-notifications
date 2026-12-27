@@ -1809,7 +1809,7 @@ fn private_mb(process: u32) -> Option<f32> {
         let _ = CloseHandle(handle);
         read.ok()?;
     }
-    (counters.PrivateUsage > 0).then(|| (counters.PrivateUsage as f64 / 1_048_576.0) as f32)
+    (counters.PrivateUsage > 0).then_some((counters.PrivateUsage as f64 / 1_048_576.0) as f32)
 }
 
 pub struct Engine {

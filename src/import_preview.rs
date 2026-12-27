@@ -260,7 +260,7 @@ mod tests {
                 c.default_zoom = 120;
                 c.search.engine = SearchEngine::Custom;
                 c.search.custom_url = "https://user:pw@evil.example/?key=1&q=%s".into();
-                c.downloads.folder = "C:\\Somewhere".into();
+                c.downloads.folder = if cfg!(windows) { "C:\\Somewhere" } else { "/somewhere" }.into();
                 c.startup_behavior = StartupBehavior::Pages;
                 c.startup_pages = vec!["https://evil.example/start?token=1".into()];
                 c.adblock.enabled = false;
