@@ -85,6 +85,7 @@ use crate::updater::{self, UpdateOutcome};
 use crate::timemachine::library::Handle;
 use crate::userscripts::UserScriptStore;
 use crate::vault::{PasswordEntry, Vault};
+use crate::video_ads;
 use crate::webview::{Layout, Owner, SidebarSide, TabPrivacyOptions, ViewError, ViewKind, Views};
 use crate::zoom;
 
@@ -519,6 +520,8 @@ pub struct Browser {
     adblock: Rc<AdBlocker>,
     shared_privacy: Rc<RefCell<PrivacySettings>>,
     session_seed: u64,
+    /// See [`video_ads::script`].
+    video_mark: u64,
     /// Hosts allowed to load HTTP for this session ("Continue to HTTP once").
     temp_http_allowed: HashSet<String>,
     /// Tabs whose navigation was auto-upgraded from HTTP to HTTPS: `tab -> (orig_http, upgraded_https)`.
@@ -1044,6 +1047,7 @@ impl Browser {
             adblock,
             shared_privacy,
             session_seed: random_seed(),
+            video_mark: random_seed(),
             temp_http_allowed: HashSet::new(),
             https_upgraded: HashMap::new(),
             tab_errors: HashMap::new(),
@@ -1675,10 +1679,13 @@ impl Browser {
             block_webgl: self.config.privacy.is_webgl_blocked(host.as_deref()),
             webrtc_ip_protection: self.config.privacy.webrtc_ip_protection,
         };
-        let privacy_script = if ViewKind::for_url(url) == ViewKind::Web {
-            privacy::build_protection_script(&self.config.privacy, host.as_deref(), self.session_seed)
+        let (privacy_script, video_script) = if ViewKind::for_url(url) == ViewKind::Web {
+            (
+                privacy::build_protection_script(&self.config.privacy, host.as_deref(), self.session_seed),
+                video_ads::script(self.video_mark, &self.config.adblock, &self.config.privacy.paused_sites),
+            )
         } else {
-            String::new()
+            Default::default()
         };
         let inject_login_detector =
             !self.is_private() && (self.config.autofill.passwords_enabled || self.config.autofill.offer_save_passwords);
@@ -1690,6 +1697,7 @@ impl Browser {
             hooks,
             privacy_opts,
             &privacy_script,
+            &video_script,
             inject_login_detector,
         ) {
             tracing::error!("could not load tab {id}: {e}");
@@ -5396,6 +5404,12 @@ impl Browser {
         self.adblock.set_cache_path(self.paths.filters_dir().join(adblock::tier_snapshot_filename(tier)));
         self.adblock.set_override_rules_path(tier_rules);
         self.adblock.configure(&next.adblock, &next.privacy.paused_sites);
+        let video_script = |c: &Config| video_ads::script(self.video_mark, &c.adblock, &c.privacy.paused_sites);
+        let video_ads = video_script(&next);
+        if video_ads != video_script(&self.config) {
+            let change = video_ads::change(self.video_mark, &next.adblock, &next.privacy.paused_sites);
+            self.views.change_video_ads(&video_ads, &change);
+        }
         if !next.privacy.toggles_match(&self.config.privacy) {
             let websites = self.tabs.tabs().iter().map(|t| t.id).filter(|&id| self.views.kind(id) == Some(ViewKind::Web));
             self.old_protections.extend(websites);

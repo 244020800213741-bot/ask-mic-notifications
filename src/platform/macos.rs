@@ -41,7 +41,8 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{CAGradientLayer, CATransaction};
 use objc2_web_kit::{
-    WKContentRuleList, WKContentRuleListStore, WKContentWorld, WKSnapshotConfiguration, WKUserContentController, WKWebView, WKWebsiteDataStore,
+    WKContentRuleList, WKContentRuleListStore, WKContentWorld, WKSnapshotConfiguration, WKUserContentController,
+    WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebsiteDataStore,
 };
 use tao::platform::macos::{WindowBuilderExtMacOS, WindowExtMacOS};
 use tao::window::{Window, WindowBuilder};
@@ -392,6 +393,22 @@ pub fn open_default_apps_settings() -> bool {
 
 /// No-op on macOS (wry's WKWebView backend does not expose a canvas colour setter).
 pub fn set_default_background(_view: &WebView, _rgba: (u8, u8, u8, u8)) {}
+
+/// From now on `script` runs at the start of every document and frame of the view, after those that
+/// it has.
+pub fn run_at_start(view: &WebView, script: &str) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    // SAFETY: calls on live objects, on the main thread.
+    unsafe {
+        let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+            WKUserScript::alloc(mtm),
+            &NSString::from_str(script),
+            WKUserScriptInjectionTime::AtDocumentStart,
+            false,
+        );
+        view.webview().configuration().userContentController().addUserScript(&script);
+    }
+}
 
 /// Each view tells its own page, see [`set_page_theme`].
 pub const PAGE_THEME_PER_VIEW: bool = true;

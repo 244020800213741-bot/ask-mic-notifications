@@ -26,6 +26,7 @@ use tao::platform::windows::WindowExtWindows;
 use tao::window::{Window, WindowBuilder};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
     CapturePreviewCompletedHandler,
     ClearBrowsingDataCompletedHandler, ContentLoadingEventHandler, ContextMenuRequestedEventHandler,
@@ -990,6 +991,21 @@ pub fn apply_window_theme(window: &Window, colors: WindowThemeColors) {
 
 fn page_theme(dark: bool) -> wry::Theme {
     if dark { wry::Theme::Dark } else { wry::Theme::Light }
+}
+
+/// From now on `script` runs at the start of every document and frame of the view, after those that
+/// it has. The engine takes it before a load that is asked for later.
+pub fn run_at_start(view: &WebView, script: &str) {
+    let done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|result, _| {
+        if let Err(e) = result {
+            tracing::warn!("a script for the next pages was not taken: {e}");
+        }
+        Ok(())
+    }));
+    // SAFETY: a live COM object, on the thread that made it.
+    if let Err(e) = unsafe { view.webview().AddScriptToExecuteOnDocumentCreated(&HSTRING::from(script), &done) } {
+        tracing::warn!("a script for the next pages was not taken: {e}");
+    }
 }
 
 /// One call tells the whole profile, see [`set_page_theme`].

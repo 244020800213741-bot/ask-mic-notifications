@@ -33,7 +33,8 @@ use webkit2gtk::{
     HitTestResultExt, LoadEvent,
     NavigationPolicyDecision, NavigationPolicyDecisionExt, NavigationType, NetworkError, PermissionRequestExt, PluginError, PolicyDecisionExt, PolicyDecisionType,
     PolicyError, ResponsePolicyDecision, ResponsePolicyDecisionExt, ScriptDialogType, SettingsExt, URIRequestExt, URIResponseExt,
-    UserContentManagerExt, UserMediaPermissionRequestExt, UserMessage, UserMessageExt, WebContextExt,
+    UserContentInjectedFrames, UserContentManagerExt, UserMediaPermissionRequestExt, UserMessage, UserMessageExt,
+    UserScript, UserScriptInjectionTime, WebContextExt,
     WebProcessTerminationReason,
     WebViewExt, WebsiteDataManagerExtManual, WebsiteDataTypes, WindowPropertiesExt,
 };
@@ -513,6 +514,20 @@ pub fn set_default_background(view: &WebView, rgba: (u8, u8, u8, u8)) {
     let (r, g, b, a) = rgba;
     let color = gdk::RGBA::new(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, a as f64 / 255.0);
     view.webview().set_background_color(&color);
+}
+
+/// From now on `script` runs at the start of every document and frame of the view, after those that
+/// it has.
+pub fn run_at_start(view: &WebView, script: &str) {
+    if let Some(manager) = view.webview().user_content_manager() {
+        manager.add_script(&UserScript::new(
+            script,
+            UserContentInjectedFrames::AllFrames,
+            UserScriptInjectionTime::Start,
+            &[],
+            &[],
+        ));
+    }
 }
 
 /// Pages follow GTK, see [`apply_window_theme`].

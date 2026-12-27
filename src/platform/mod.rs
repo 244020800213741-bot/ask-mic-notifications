@@ -13,6 +13,7 @@
 //!   timer enters the handler of the event loop a second time (Windows).
 //! * [`apply_window_theme`] — dark native window frame.
 //! * [`set_page_theme`] — the colour scheme that pages see (`prefers-color-scheme`).
+//! * [`run_at_start`] — one more script for the next pages of a view that is open.
 //! * [`configure_window_builder`] — native frameless / titlebar window setup.
 //! * [`install_window_hooks`] / [`set_titlebar_metrics`] — window frame hooks,
 //!   mouse back/forward buttons, native shortcuts, maximize/activate signals.

@@ -187,6 +187,8 @@ struct TabView {
     bounds: Cell<Rect>,
     /// What is left out of it under the open sidebar.
     cut: Cell<platform::Cut>,
+    /// Whether it has [`crate::video_ads::script`].
+    has_video_script: bool,
 }
 
 /// What a minimized window does, where the engine doesn't see it by itself
@@ -672,6 +674,19 @@ impl Views {
         self.engine.set_privacy_policy(policy);
     }
 
+    /// The person changed the ad blocker: the next pages of the open views follow it.
+    pub fn change_video_ads(&mut self, script: &str, change: &str) {
+        for tab in self.tabs.values_mut().filter(|tab| tab.kind == ViewKind::Web) {
+            if !tab.has_video_script && !script.is_empty() {
+                platform::run_at_start(&tab.view, script);
+                tab.has_video_script = true;
+            }
+            if tab.has_video_script {
+                platform::run_at_start(&tab.view, change);
+            }
+        }
+    }
+
     pub fn chrome(&self) -> &WebView {
         &self.chrome
     }
@@ -749,6 +764,7 @@ impl Views {
         hooks: TabHooks,
         privacy_opts: TabPrivacyOptions,
         privacy_script: &str,
+        video_script: &str,
         inject_login_detector: bool,
     ) -> Result<(), ViewError> {
         let kind = ViewKind::for_url(display_url);
@@ -827,9 +843,9 @@ impl Views {
             ViewKind::Web => {
                 let mut builder =
                     builder.with_devtools(true).with_initialization_script_for_main_only(shortcuts, true);
-                // Performance rule: inject zero bytes when privacy script is empty.
-                if !privacy_script.is_empty() {
-                    builder = builder.with_initialization_script(privacy_script);
+                // Performance rule: inject zero bytes when a script is empty. In frames too.
+                for script in [privacy_script, video_script].into_iter().filter(|script| !script.is_empty()) {
+                    builder = builder.with_initialization_script(script);
                 }
                 if !self.is_private && inject_login_detector {
                     let login_js = crate::autofill::build_login_detector_script(&token);
@@ -905,6 +921,7 @@ impl Views {
                 shown: Cell::new(visible),
                 cut: Cell::default(),
                 bounds: Cell::new(bounds),
+                has_video_script: !video_script.is_empty(),
             },
         );
         if let Some(o) = &mut self.overlay {

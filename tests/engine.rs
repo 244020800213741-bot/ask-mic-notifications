@@ -280,6 +280,7 @@ fn main() {
                     let page = page_of_a_tab(&engine, &host, &window, &mut context, options, hooks);
                     tab_card(&page, &mut check);
                     drawer(&window, &page, &mut check);
+                    later_script(&page, &mut check);
                     drop(page);
                     #[cfg(windows)]
                     programs(|hooks| page_of_a_tab(&engine, &host, &window, &mut context, options, hooks), &mut check);
@@ -681,6 +682,21 @@ fn snapshot(view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
         !has("<script"),
     ];
     check("with its text, style, picture and links, and without scripts", &format!("{kept:?}"), "[true, true, true, true, true]");
+}
+
+/// A change of the ad blocker reaches the pages that an open view loads after it, also at once.
+fn later_script(page: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
+    platform::run_at_start(page, "document.later = document.readyState + (document.body ? ' late' : '');");
+    page.load_url(&app_page()).expect("the engine loads it");
+    let (tell, told) = std::sync::mpsc::channel();
+    let mut answer = String::new();
+    wait_for(Duration::from_secs(10), || {
+        let tell = tell.clone();
+        let _ = page.evaluate_script_with_callback("document.later || ''", move |a| tell.send(a).unwrap_or_default());
+        answer = told.try_iter().last().unwrap_or(std::mem::take(&mut answer));
+        answer.len() > 2
+    });
+    check("a script that comes later runs at the start of the next page", &answer, "\"loading\"");
 }
 
 /// Which key systems the engine has for films that sites protect. Windows has to give keys for
