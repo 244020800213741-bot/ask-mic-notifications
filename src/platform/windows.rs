@@ -2731,20 +2731,19 @@ fn attach(
                         }
                         return Ok(());
                     }
-                    if matches!(
+                    if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                        let _ = args3.SetSavesInProfile(false);
+                    }
+                    // Sound that plays by itself and a second download tell a site nothing: the engine
+                    // goes on answering for them. Everything else is refused, also what is new.
+                    if !matches!(
                         kind,
-                        COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION
-                            | COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS
-                            | COREWEBVIEW2_PERMISSION_KIND_CAMERA
-                            | COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
-                            | COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
+                        COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY
+                            | COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS
                     ) {
                         args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
                         if let Ok(args2) = args.cast::<ICoreWebView2PermissionRequestedEventArgs2>() {
                             let _ = args2.SetHandled(true);
-                        }
-                        if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
-                            let _ = args3.SetSavesInProfile(false);
                         }
                     }
                     Ok(())

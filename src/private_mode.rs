@@ -181,8 +181,14 @@ pub struct PrivateProfile {
 }
 
 impl PrivateProfile {
-    /// Create a fresh ephemeral profile directory inside `std::env::temp_dir()`.
+    /// Create a fresh ephemeral profile directory, in memory where the system has a place for that.
     pub fn create() -> io::Result<Self> {
+        if let Some(base) = crate::platform::folder_in_memory() {
+            match Self::create_in(&base) {
+                Ok(profile) => return Ok(profile),
+                Err(e) => tracing::warn!("no private folder in memory: {e}"),
+            }
+        }
         Self::create_in(&std::env::temp_dir())
     }
 
@@ -207,6 +213,7 @@ impl PrivateProfile {
                 let _ = fs::remove_dir_all(&dir);
                 return Err(e);
             }
+            crate::platform::without_disk_cache(&web_data);
 
             let lock = match create_lock_file(&dir.join(LOCK_FILE)) {
                 Ok(f) => Some(f),
@@ -301,17 +308,17 @@ impl Drop for PrivateProfile {
     }
 }
 
-/// Remove orphaned private profile directories left behind in the OS temp
-/// directory by previously crashed browser instances. Returns how many
-/// directories were removed.
+/// Remove orphaned private profile directories left behind by previously crashed
+/// browser instances. Returns how many directories were removed.
 ///
 /// Takes a few seconds when there were any: call it from a background thread.
 pub fn cleanup_orphaned_profiles() -> usize {
-    let base = std::env::temp_dir();
-    let removed = cleanup_orphaned_profiles_in(&base);
+    let bases: Vec<PathBuf> = crate::platform::folder_in_memory().into_iter().chain([std::env::temp_dir()]).collect();
+    let sweep = || bases.iter().map(|base| cleanup_orphaned_profiles_in(base)).sum();
+    let removed = sweep();
     if removed > 0 {
         thread::sleep(SECOND_SWEEP);
-        cleanup_orphaned_profiles_in(&base);
+        sweep();
     }
     removed
 }
@@ -522,6 +529,8 @@ mod tests {
             assert!(a.web_data_dir().is_dir());
             assert!(dir_b.exists());
             assert!(b.web_data_dir().is_dir());
+            #[cfg(target_os = "linux")]
+            assert!(a.web_data_dir().join("WebKitCache").is_file(), "the engine can't make the folder of its cache");
 
             // Simulate engine writing cookies/cache inside web-data.
             fs::write(a.web_data_dir().join("Cookies"), b"ephemeral-cookie").unwrap();

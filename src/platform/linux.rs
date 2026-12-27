@@ -574,6 +574,38 @@ pub fn relate_to_chrome<'a>(builder: WebViewBuilder<'a>, chrome: &WebView) -> We
     builder.with_related_view(chrome.webview())
 }
 
+/// Room that a private window may need. A smaller place would make websites fail.
+const PRIVATE_ROOM: u64 = 256 * 1024 * 1024;
+
+/// The folder of the session of the person: only in memory, closed to others, and gone when they sign
+/// out. `wry` can only share a profile between the tabs of a window when it has a folder, so the one of a
+/// private window goes there.
+pub fn folder_in_memory() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let folder = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    let about = std::fs::symlink_metadata(&folder).ok().filter(std::fs::Metadata::is_dir)?;
+    // SAFETY: it only reads a number of this process.
+    let ours = about.uid() == unsafe { libc::geteuid() } && about.mode() & 0o077 == 0;
+    let name = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a structure of numbers, for which zeros are valid.
+    let mut disk: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a C string and a structure that both outlive the call.
+    let known = unsafe { libc::statfs(name.as_ptr(), &mut disk) } == 0;
+    let in_memory = known && disk.f_type == libc::TMPFS_MAGIC;
+    let room = disk.f_bavail.saturating_mul(disk.f_bsize as u64);
+    (folder.is_absolute() && ours && in_memory && room >= PRIVATE_ROOM).then_some(folder)
+}
+
+/// WebKit keeps no cache of files where it can't make the folder for it. In a private window that cache
+/// would be on the disk, or take the memory of the computer.
+pub fn without_disk_cache(web_data: &Path) {
+    if let Err(e) = crate::owner_only::create_new_file(&web_data.join("WebKitCache")) {
+        tracing::warn!("a private window keeps a cache: {e}");
+    }
+}
+
 /// The views share a `WebContext`, which is the engine object here.
 pub fn share_engine<'a>(builder: WebViewBuilder<'a>, _chrome: &WebView) -> WebViewBuilder<'a> {
     builder

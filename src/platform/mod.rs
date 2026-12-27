@@ -272,6 +272,16 @@ pub fn is_quarantined(_file: &std::path::Path) -> bool {
     false
 }
 
+/// What a private window needs from WebKitGTK: the engines of the other systems keep it in memory by
+/// themselves.
+#[cfg(not(target_os = "linux"))]
+pub fn folder_in_memory() -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn without_disk_cache(_web_data: &std::path::Path) {}
+
 /// Only Windows loads files of other programs into this one.
 #[cfg(not(target_os = "windows"))]
 pub fn keep_hooks_out() {}
