@@ -543,12 +543,15 @@ fn files_of_archive(archive: &NSData) -> Vec<(String, Vec<u8>)> {
     };
     let Some(files) = value(&list, "WebSubresources") else { return Vec::new() };
     let Some(files) = files.downcast_ref::<NSArray>() else { return Vec::new() };
+    let mut room = crate::timemachine::files::MOST_OF_A_PAGE;
     files
         .iter()
         .filter_map(|file| {
             let url = value(&file, "WebResourceURL")?.downcast_ref::<NSString>()?.to_string();
-            let bytes = value(&file, "WebResourceData")?.downcast_ref::<NSData>()?.to_vec();
-            Some((url, bytes))
+            let data = value(&file, "WebResourceData")?;
+            let data = data.downcast_ref::<NSData>()?;
+            room = room.checked_sub(data.length())?;
+            Some((url, data.to_vec()))
         })
         .collect()
 }

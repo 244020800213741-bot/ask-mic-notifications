@@ -14,7 +14,8 @@
 
   // Drawn by the page: nothing to load. `scale`: what one of its pixels measures here.
   function pattern(name, scale) {
-    var tile = PATTERNS[name] || PATTERNS.dots;
+    if (!Object.prototype.hasOwnProperty.call(PATTERNS, name)) name = "dots";
+    var tile = PATTERNS[name];
     var id = "pattern-" + ++drawn;
     return '<svg class="pattern" data-pattern="' + name + '" aria-hidden="true"><pattern id="' + id + '" width="' + tile[0] +
       '" height="' + tile[1] + '" patternUnits="userSpaceOnUse"' + (scale ? ' patternTransform="scale(' + scale + ')"' : "") +

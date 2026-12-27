@@ -1422,9 +1422,6 @@ pub fn read_page(view: &WebView, script: &'static str, done: PageText) {
     });
 }
 
-/// More than this is not taken from one page (bytes, as the engine writes them).
-const MOST_OF_A_PAGE: usize = 24 * 1024 * 1024;
-
 /// The files of one page while they come, one after the other so that no answer is large.
 struct Files {
     engine: ICoreWebView2,
@@ -1441,7 +1438,7 @@ type Coming = Rc<RefCell<Option<Files>>>;
 fn next_file(coming: Coming) {
     let mut now = coming.borrow_mut();
     let Some(files) = now.as_mut() else { return };
-    let Some(url) = files.left.next().filter(|_| files.bytes < MOST_OF_A_PAGE) else {
+    let Some(url) = files.left.next().filter(|_| files.bytes < crate::timemachine::files::MOST_OF_A_PAGE) else {
         drop(now);
         return no_more_files(&coming);
     };

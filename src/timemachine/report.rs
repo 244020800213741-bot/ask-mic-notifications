@@ -285,25 +285,26 @@ pub fn html(store: &Store, id: i64) -> Answer<String> {
     let page = store.html(id)?;
     let policy = format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{FILE_POLICY}\">");
     let page = page.replacen("<head>", &format!("<head><meta charset=\"utf-8\">{policy}"), 1).replace("href=\"#\" data-to=\"", "href=\"");
-    Ok(with_files(store, &page, 0))
+    Ok(with_files(store, id, &page, 0))
 }
 
-/// Every `/blob/<hash>` becomes the file itself. Style sheets name files too.
-fn with_files(store: &Store, text: &str, depth: u8) -> String {
+/// Every `/blob/<hash>` becomes the file itself. Style sheets name files too. A page can write such an
+/// address into its text: only files of its own snapshot go in.
+fn with_files(store: &Store, id: i64, text: &str, depth: u8) -> String {
     const ROUTE: &str = "/blob/";
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(ROUTE) {
         out.push_str(&rest[..at]);
         let digits = rest.get(at + ROUTE.len()..at + ROUTE.len() + 64);
-        let file = digits.and_then(from_hex).and_then(|hash| store.file(&hash).ok().flatten());
+        let file = digits.and_then(from_hex).and_then(|hash| store.file_of(id, &hash).ok().flatten());
         let Some((mime, bytes)) = file else {
             out.push_str(ROUTE);
             rest = &rest[at + ROUTE.len()..];
             continue;
         };
         let bytes = match std::str::from_utf8(&bytes) {
-            Ok(sheet) if mime == "text/css" && depth == 0 => with_files(store, sheet, 1).into_bytes(),
+            Ok(sheet) if mime == "text/css" && depth == 0 => with_files(store, id, sheet, 1).into_bytes(),
             _ => bytes,
         };
         let _ = write!(out, "data:{mime};base64,{}", BASE64.encode(bytes));

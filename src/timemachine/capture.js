@@ -10,6 +10,7 @@
   var MOST_NODES = 40000;
   var MOST_TEXT = 2000000;
   var MOST_CSS = 3000000;
+  var MOST_REST = 8000000; // letters of attributes and of pictures that are in the page itself
   var MOST_IMAGES = 300;
   var LONGEST_LOOK = 30; // ms, for the pictures that style sheets show
 
@@ -23,7 +24,9 @@
   var nodes = 0;
   var chars = 0;
   var css = 0;
+  var rest = 0;
   var cut = false;
+  var form = "";
   var sheets = [];
   var sheetNumbers = new Map();
   var images = [];
@@ -80,6 +83,7 @@
     var at = imageNumbers.get(url);
     if (at !== undefined) return at;
     if (!url || images.length >= MOST_IMAGES || !/^(https?:|data:image\/)/i.test(url) || url.length > 200000) return -1;
+    if ((rest += url.length) > MOST_REST) { cut = true; return -1; }
     var box = el.getBoundingClientRect();
     images.push({ u: url, w: width, h: height, a: String(alt || "").slice(0, 300), x: Math.round(box.width), y: Math.round(box.height), t: Math.round(box.top + scrollY) });
     imageNumbers.set(url, images.length - 1);
@@ -95,6 +99,7 @@
       if (svg ? /href$/i.test(key) && value[0] !== "#" : !KEPT[key] && !named[key] && !/^(data|aria)-[\w-]*$/.test(key)) continue;
       // The rules of a sheet that is a file aren't read here. They can name such an attribute.
       if (!svg && /^(data|aria)-/.test(key) && !KEPT[key] && !named[key] && value.length > 60) continue;
+      if ((rest += key.length + value.length) > MOST_REST) { cut = true; break; }
       out[key] = value;
     }
     if (name === "a" || name === "area") {
@@ -134,6 +139,9 @@
     }
     if (name === "input") {
       var type = (n.type || "text").toLowerCase();
+      // Also in a shadow root, where `querySelectorAll` doesn't look.
+      if (type === "password") form = "password";
+      else if (!form && /^cc-/i.test(n.getAttribute("autocomplete") || "")) form = "card";
       if (/^(submit|button|reset)$/.test(type)) at.value = String(n.value).slice(0, 200);
       if (type !== "hidden") body.push([name, at], 0);
       return;
@@ -144,7 +152,7 @@
     if (name !== "img" && name !== "textarea" && name !== "select" && !(n.isContentEditable && !(n.parentNode && n.parentNode.isContentEditable))) {
       if (n.shadowRoot) {
         body.push(["#shadow", {}]);
-        sheetsOf(n.shadowRoot).forEach(function (i) { body.push(["#css", { i: i }], 0); });
+        sheetsOf(n.shadowRoot).forEach(function (i) { if (++nodes <= MOST_NODES) body.push(["#css", { i: i }], 0); });
         inside(n.shadowRoot, inSvg, pre);
         body.push(0);
       }
@@ -191,8 +199,9 @@
     var name = f.family.replace(/^["']|["']$/g, "");
     if (f.status === "loaded" && fonts.indexOf(name) === -1) fonts.push(name);
   });
-  var form = visible("input[type=password]") ? "password" : visible("input[autocomplete^=cc-]") ? "card" : "";
+  form = visible("input[type=password]") ? "password" : visible("input[autocomplete^=cc-]") ? "card" : "";
   if (!form) inside(document.body, false, false);
+  if (form) { body = []; images = []; }
   return JSON.stringify({
     kind: "page",
     url: location.href,

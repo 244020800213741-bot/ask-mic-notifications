@@ -661,7 +661,8 @@ pub fn page_files(view: &WebView, _urls: Vec<String>, done: FilesDone) -> Enough
         match archive {
             // It is in memory already, so this doesn't wait.
             Ok(stream) => {
-                while let Ok(part) = stream.read_bytes(1 << 20, gio::Cancellable::NONE)
+                while bytes.len() < crate::timemachine::files::MOST_OF_A_PAGE
+                    && let Ok(part) = stream.read_bytes(1 << 20, gio::Cancellable::NONE)
                     && !part.is_empty()
                 {
                     bytes.extend_from_slice(&part);

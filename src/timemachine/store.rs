@@ -611,6 +611,17 @@ impl Store {
             .optional()
     }
 
+    /// The same, but only when it belongs to this snapshot.
+    pub fn file_of(&self, id: i64, hash: &[u8]) -> Answer<Option<(String, Vec<u8>)>> {
+        self.conn
+            .query_row(
+                "SELECT mime, packed, data FROM blobs JOIN uses ON uses.blob = blobs.id WHERE hash = ?1 AND uses.snapshot = ?2",
+                params![hash, id],
+                |row| Ok((row.get(0)?, unpacked(row.get(1)?, row.get(2)?))),
+            )
+            .optional()
+    }
+
     /// Pages whose address, title, note or saved text holds `query`, the newest of each. Text is only
     /// looked through until `enough` says so.
     pub fn search(&self, query: &str, most: usize, enough: &dyn Fn() -> bool) -> Answer<Vec<Found>> {

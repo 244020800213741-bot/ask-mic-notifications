@@ -548,6 +548,9 @@ pub struct Browser {
     temp_http_allowed: HashSet<String>,
     /// Tabs whose navigation was auto-upgraded from HTTP to HTTPS: `tab -> (orig_http, upgraded_https)`.
     https_upgraded: HashMap<TabId, (String, String)>,
+    /// The address of the warning that a tab got here. Its page says which one is meant, and anybody can write an
+    /// address for that page.
+    https_warnings: HashMap<TabId, String>,
     /// Per-tab native error page state (`gunwale://error`); cleaned on close or navigation.
     tab_errors: HashMap<TabId, TabErrorInfo>,
     /// Addresses with a user name or a password in them, which only the engine gets.
@@ -1096,6 +1099,7 @@ impl Browser {
             video_mark: random_seed(),
             temp_http_allowed: HashSet::new(),
             https_upgraded: HashMap::new(),
+            https_warnings: HashMap::new(),
             tab_errors: HashMap::new(),
             login_addresses: HashMap::new(),
             replaced_loads: HashSet::new(),
@@ -2140,6 +2144,7 @@ impl Browser {
         self.pending_sleep.remove(&id);
         self.clear_block_counts(id);
         self.https_upgraded.remove(&id);
+        self.https_warnings.remove(&id);
         self.login_addresses.remove(&id);
         self.tab_errors.remove(&id);
         self.replaced_loads.remove(&id);
@@ -3393,7 +3398,9 @@ impl Browser {
             && navigation::host_of(&url) == navigation::host_of(&upgraded)
             && may_open_over_http(&code)
         {
-            let encoded = utf8_percent_encode(&navigation::without_credentials(&original), NON_ALPHANUMERIC).to_string();
+            let original = navigation::without_credentials(&original).into_owned();
+            let encoded = utf8_percent_encode(&original, NON_ALPHANUMERIC).to_string();
+            self.https_warnings.insert(id, original);
             self.load_in_tab(Some(id), &format!("{}?url={encoded}", InternalPage::HttpsWarning.display_url()));
             return;
         }
@@ -4384,6 +4391,14 @@ impl Browser {
             }
             IpcMessage::HttpsWarningAction { action, url } => {
                 let Some(id) = source_tab else { return };
+                if action != HttpsWarningAction::Back && self.https_warnings.get(&id) != Some(&url) {
+                    // The page of an earlier start, or one that nobody was sent to. Asking for the address again
+                    // brings the warning when it is due.
+                    if is_web(&url) {
+                        self.load_in_tab(Some(id), &url);
+                    }
+                    return;
+                }
                 match action {
                     HttpsWarningAction::Back => {
                         self.go_back();

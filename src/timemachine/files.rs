@@ -6,11 +6,14 @@ use std::collections::HashMap;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
+/// More than this is not taken from one page (bytes, as the engine writes them).
+pub const MOST_OF_A_PAGE: usize = 24 * 1024 * 1024;
+
 /// What `platform::page_files` answers.
 pub enum PageFiles {
     /// WebView2: for each address the answer of `Page.getResourceContent`.
     Answers(Vec<(String, String)>),
-    /// WebKitGTK: the whole page as MHTML.
+    /// WebKitGTK: the whole page as MHTML. A file that is cut at the end is left out.
     Mhtml(Vec<u8>),
     /// WKWebView: files that are unpacked already.
     Files(Vec<(String, Vec<u8>)>),
@@ -178,6 +181,8 @@ mod tests {
         assert_eq!(files["https://a.example/i.png#x"], b"\x89PNG");
         assert_eq!(files["https://a.example/"], "<p class=\"x\">énd".as_bytes());
         assert_eq!(files.len(), 2);
+        let cut = archive.as_bytes()[..archive.len() - 30].to_vec();
+        assert!(!PageFiles::Mhtml(cut).read(&["https://a.example/i.png".into()]).contains_key("https://a.example/i.png"), "half a file");
         for odd in ["", "x", "Content-Type: a; boundary=\n\n--\n--", "Content-Type: a; boundary=b\n\n--b\n--b\n--b"] {
             assert!(PageFiles::Mhtml(odd.as_bytes().to_vec()).read(&["x".into()]).is_empty(), "{odd}");
         }
