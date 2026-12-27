@@ -77,12 +77,26 @@
     return entries;
   }
 
-  // Lower is better; -1 when the word isn't there.
+  // 0 at the start of the text, 1 at the start of a word, 2 inside one, -1 when it isn't there.
+  function match(text, word) {
+    var found = -1;
+    for (var at = text.indexOf(word); at !== -1; at = text.indexOf(word, at + 1)) {
+      if (at === 0) return 0;
+      if (/[\s("'\-]/.test(text[at - 1])) return 1;
+      found = 2;
+    }
+    return found;
+  }
+
+  // Lower is better; -1 when the word isn't there. "ram" is a word of the Memory Saver and only a
+  // part of "Paramètres".
   function rank(entry, word) {
-    var at = entry.heading.indexOf(word);
-    if (at === 0) return 0;
-    if (at > 0) return /[\s("'\-]/.test(entry.heading[at - 1]) ? 1 : 2;
-    if (entry.text.indexOf(word) !== -1) return 4;
+    var name = match(entry.heading, word);
+    if (name === 0 || name === 1) return name;
+    var text = match(entry.text, word);
+    if (text === 0 || text === 1) return 2;
+    if (name === 2) return 3;
+    if (text === 2) return 4;
     // The heading of its group or section helps a longer search, but isn't a match of the row.
     return entry.group.indexOf(word) !== -1 || entry.name.indexOf(word) !== -1 ? 9 : -1;
   }

@@ -615,10 +615,10 @@
 
         <div class="group" data-title="settings.performance.memorySaver" data-note="settings.performance.memorySaverHint">
           <div class="card">
-            <label class="setting" data-switch="performance.memorySaver" data-label="settings.performance.memorySaverToggle"></label>
+            <label class="setting" data-switch="performance.memorySaver" data-label="settings.performance.memorySaverToggle" data-search="settings.words.memory"></label>
             <div class="setting" data-select="performance.sleepAfter" data-requires="performance.memorySaver" data-label="settings.performance.sleepAfter" data-options="5m=settings.performance.options.5m 10m=settings.performance.options.10m 15m=settings.performance.options.15m 30m=settings.performance.options.30m 1h=settings.performance.options.1h never=settings.performance.options.never"></div>
             <label class="setting" data-switch="performance.sleepWhenLow" data-requires="performance.memorySaver" data-label="settings.performance.sleepWhenLow" data-hint="settings.performance.sleepWhenLowHint"></label>
-            <div class="setting" data-select="performance.awakeLimit" data-number data-requires="performance.memorySaver" data-label="settings.performance.awakeLimit" data-hint="settings.performance.awakeLimitHint" data-options="0=settings.performance.awakeNoLimit 3=3 5=5 10=10 15=15 20=20 30=30 50=50"></div>
+            <div class="setting" data-select="performance.awakeLimit" data-number data-requires="performance.memorySaver" data-label="settings.performance.awakeLimit" data-hint="settings.performance.awakeLimitHint" data-search="settings.words.memory" data-options="0=settings.performance.awakeNoLimit 3=3 5=5 10=10 15=15 20=20 30=30 50=50"></div>
             <label class="setting" data-switch="performance.keepPinnedAwake" data-requires="performance.memorySaver" data-label="settings.performance.keepPinned"></label>
             <div class="setting" data-label="settings.performance.sleepNow">
               <div class="hint" id="tab-status"></div>
@@ -629,7 +629,7 @@
 
         <div class="group" data-os="windows" data-title="settings.performance.processesGroup">
           <div class="card">
-            <label class="setting" data-switch="performance.shareSites" data-label="settings.performance.shareSites" data-hint="settings.performance.shareSitesHint">
+            <label class="setting" data-switch="performance.shareSites" data-label="settings.performance.shareSites" data-hint="settings.performance.shareSitesHint" data-search="settings.words.memory">
               <div class="hint warn" data-restart="shareSites" data-i18n="settings.performance.restartRequired" hidden></div>
             </label>
           </div>
@@ -675,10 +675,10 @@
 
         <div class="group" data-title="settings.adblock.group">
           <div class="card">
-            <label class="setting" data-switch="adblock.enabled" data-label="settings.privacy.adBlockerToggle">
+            <label class="setting" data-switch="adblock.enabled" data-label="settings.privacy.adBlockerToggle" data-search="settings.words.ads">
               <div class="hint" id="blocked-count"></div>
             </label>
-            <label class="setting" data-switch="adblock.blockAds" data-requires="adblock.enabled" data-label="settings.adblock.blockAds" data-hint="settings.adblock.blockAdsHint"></label>
+            <label class="setting" data-switch="adblock.blockAds" data-requires="adblock.enabled" data-label="settings.adblock.blockAds" data-hint="settings.adblock.blockAdsHint" data-search="settings.words.ads"></label>
             <label class="setting" data-switch="adblock.blockTrackers" data-requires="adblock.enabled" data-label="settings.adblock.blockTrackers" data-hint="settings.adblock.blockTrackersHint"></label>
             <label class="setting" data-switch="adblock.blockAnnoyances" data-requires="adblock.enabled" data-label="settings.adblock.blockAnnoyances" data-hint="settings.adblock.blockAnnoyancesHint"></label>
             <label class="setting" data-switch="adblock.cosmeticHiding" data-requires="adblock.enabled" data-label="settings.adblock.cosmeticHiding" data-hint="settings.adblock.cosmeticHidingHint"></label>
@@ -730,7 +730,7 @@
         <div class="group" data-title="settings.privacy.networkGroup">
           <div class="card">
             <label class="setting" data-switch="privacy.httpsOnly" data-label="settings.privacy.httpsOnly" data-hint="settings.privacy.httpsOnlyHint"></label>
-            <label class="setting" id="smart-screen" data-os="windows" data-switch="privacy.smartScreen" data-label="settings.privacy.smartScreen" data-hint="settings.privacy.smartScreenHint">
+            <label class="setting" id="smart-screen" data-os="windows" data-switch="privacy.smartScreen" data-label="settings.privacy.smartScreen" data-hint="settings.privacy.smartScreenHint" data-search="settings.words.safety">
               <div class="hint warn" data-restart="smartScreen" data-i18n="settings.performance.restartRequired" hidden></div>
             </label>
             <label class="setting" data-switch="privacy.blockThirdPartyCookies" data-label="settings.privacy.blockThirdPartyCookies" data-hint="settings.privacy.blockThirdPartyCookiesHint"></label>
@@ -935,7 +935,7 @@
         <header class="with-action">
           <div>
             <h2 data-i18n="settings.nav.scripts"></h2>
-            <p data-i18n="settings.scripts.description"></p>
+            <p data-i18n="settings.scripts.description" data-search="settings.words.scripts"></p>
           </div>
           <button class="btn primary" id="add-script" type="button" data-i18n="settings.scripts.addButton"></button>
         </header>

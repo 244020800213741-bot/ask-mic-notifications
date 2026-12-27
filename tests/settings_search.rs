@@ -111,3 +111,81 @@ fn nothing_found_and_nothing_typed_are_empty() {
         assert_eq!(eval("en", &format!("titles({})", serde_json::json!(query))), "", "{query:?}");
     }
 }
+
+/// The rows of the page as they are, one for each tag with a label, and one for each section.
+fn real_rows() -> String {
+    let html = include_str!("../ui/pages/settings.html");
+    let value = |tag: &str, name: &str| {
+        let from = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+        Some(tag[from..].split('"').next()?.to_string())
+    };
+    let (mut section, mut group, mut rows) = (String::new(), String::new(), Vec::new());
+    for tag in html.split('<').filter_map(|part| part.split('>').next()) {
+        if tag.starts_with("section ") {
+            section = value(tag, "id").unwrap_or_default();
+            group.clear();
+        }
+        group = value(tag, "data-title").unwrap_or(group);
+        let label = value(tag, "data-label").or_else(|| value(tag, "data-i18n").filter(|_| tag.starts_with("h2 ")));
+        let more = [value(tag, "data-hint"), value(tag, "data-search")].into_iter().flatten();
+        let more: Vec<String> = more.flat_map(|keys| keys.split(' ').map(str::to_string).collect::<Vec<_>>()).collect();
+        match (label, rows.last_mut()) {
+            (Some(label), _) => rows.push((section.clone(), group.clone(), label, more)),
+            // Words of a section stand in the line under its title.
+            (None, Some((_, _, label, words))) if tag.starts_with("p ") && label.starts_with("settings.nav.") => words.extend(more),
+            _ => {}
+        }
+    }
+    assert!(rows.len() > 100, "{}", rows.len());
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|(section, group, label, more)| {
+            let texts: Vec<String> = more.iter().map(|key| format!("t({key:?})")).collect();
+            let group = if group.is_empty() { "\"\"".to_string() } else { format!("t({group:?})") };
+            format!(
+                "{{section: {section:?}, place: 0, title: {label:?}, heading: S.normalize(t({label:?})), \
+                 text: S.normalize([{}].join(\" \")), group: S.normalize({group}), name: \"\"}}",
+                texts.join(", ")
+            )
+        })
+        .collect();
+    format!("rows = [{}]; ", rows.join(","))
+}
+
+/// What people type who don't know our names: somebody looked for SmartScreen in the settings of
+/// Windows.
+#[test]
+fn the_words_that_people_know_find_the_row() {
+    let rows = real_rows();
+    let (safety, ads) = ("settings.privacy.smartScreen", "settings.privacy.adBlockerToggle");
+    let (scripts, memory) = ("settings.nav.scripts", "settings.performance.memorySaverToggle");
+    for (lang, query, first) in [
+        ("en", "smartscreen", safety),
+        ("en", "antivirus", safety),
+        ("en", "blocked download", safety),
+        ("en", "exe", safety),
+        ("pt-BR", "smartscreen", safety),
+        ("pt-BR", "antivirus", safety),
+        ("pt-BR", "arquivo bloqueado", safety),
+        ("fr", "fichier bloqué", safety),
+        ("ru", "вирус", safety),
+        ("en", "adblock", ads),
+        ("en", "youtube ads", "settings.adblock.blockAds"),
+        ("pt-BR", "anúncios youtube", "settings.adblock.blockAds"),
+        ("pt-BR", "propaganda", ads),
+        ("fr", "pub youtube", "settings.adblock.blockAds"),
+        ("ru", "адблок", ads),
+        ("en", "tampermonkey", scripts),
+        ("pt-BR", "extensão", scripts),
+        ("en", "ram", memory),
+        // Not "enquadramento".
+        ("pt-BR", "ram", memory),
+        ("fr", "ram", memory),
+        ("ru", "озу", memory),
+    ] {
+        let found = eval(lang, &format!("{rows} titles({})", serde_json::json!(query)));
+        assert_eq!(found.split('|').next(), Some(first), "{lang}: {query}: {found}");
+    }
+    let found = eval("en", &format!("{rows} titles(\"download\")"));
+    assert!(found.split('|').any(|title| title == safety), "{found}");
+}
