@@ -446,11 +446,6 @@ impl Downloads {
         RESERVED_NAMES.with_borrow(|names| unique_path(dir, &name, taken, names))
     }
 
-    /// The window closes, and what still runs in it ends: other windows may have the names.
-    pub fn release_names(&self) {
-        self.items.iter().filter(|d| is_running(d)).for_each(|d| release(&d.path));
-    }
-
     pub fn get(&self, id: u64) -> Option<&DownloadItem> {
         self.items.iter().find(|d| d.id == id)
     }
@@ -954,7 +949,8 @@ mod tests {
         }
         d.start("https://x.com/b.jpg", Path::new("/dl"), "b.jpg", |_| false);
         assert_eq!((d.items().len(), d.items()[0].file_name.as_str()), (MAX_SESSION_ITEMS, "b.jpg"));
-        d.release_names();
+        let left = d.items()[0].id;
+        d.cancel(left);
     }
 
     #[test]
@@ -1076,14 +1072,18 @@ mod tests {
         assert_eq!(chosen(&mut a, "setup.exe"), named("setup (2).exe"), "the end of the old one comes late");
         b.finish(again, false, None);
         assert_eq!(chosen(&mut a, "setup.exe"), named("setup.exe"));
-        b.release_names();
+        let close = |d: &mut Downloads| {
+            let running: Vec<u64> = d.items().iter().filter(|d| is_running(d)).map(|d| d.id).collect();
+            running.into_iter().for_each(|id| assert!(d.finish(id, false, None).is_some()));
+        };
+        close(&mut b);
         assert_eq!(start(&mut a).1, named("setup.exe"), "that window closed");
-        a.release_names();
+        close(&mut a);
         // A whole file that could not get its name is never replaced by the next one.
         std::fs::write(named("setup.exe.gwpart"), "whole").unwrap();
         assert_eq!(start(&mut a).1, named("setup (1).exe"));
         assert_eq!(chosen(&mut b, "setup.exe"), named("setup (2).exe"), "the dialog doesn't show it");
-        a.release_names();
+        close(&mut a);
     }
 
     #[test]

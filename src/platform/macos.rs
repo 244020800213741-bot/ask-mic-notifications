@@ -62,6 +62,9 @@ use crate::timemachine::files::PageFiles;
 
 pub const NATIVE_POPUPS: bool = false;
 pub const NATIVE_DOWNLOADS: bool = false;
+
+/// Whether the downloads of the engine go on when their window closed, and still tell their end.
+pub const DOWNLOADS_GO_ON: bool = false;
 /// Without a handler, wry gives the camera and the microphone to any site.
 pub const NATIVE_PERMISSIONS: bool = false;
 /// The navigation handler of `wry` answers for every page.

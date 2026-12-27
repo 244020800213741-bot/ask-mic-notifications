@@ -628,14 +628,7 @@ impl Browser {
         // To ask for it again, without what the engine had.
         self.download_requests.insert(id, PendingDownload { offer: None, ..req });
         if self.download_requests.len() > downloads::MAX_SESSION_ITEMS {
-            let keep: std::collections::HashSet<u64> =
-                self.downloads.borrow().items().iter().map(|d| d.id).collect();
-            self.download_requests.retain(|k, _| keep.contains(k));
-            while self.download_requests.len() > downloads::MAX_SESSION_ITEMS {
-                let Some(&oldest) = self.download_requests.keys().min() else { break };
-                self.download_requests.remove(&oldest);
-            }
-            maybe_shrink_map(&mut self.download_requests);
+            self.prune_download_requests();
         }
     }
 
@@ -970,9 +963,10 @@ impl Browser {
         self.chrome_dirty = true;
     }
 
-    /// The window closes, and what runs in it ends. The engine may have a whole file whose end it didn't
-    /// tell: that one stays.
+    /// The window closes, and what runs in it ends, except where the engine goes on without it. It may have a
+    /// whole file whose end it didn't tell: that one stays.
     pub(super) fn end_downloads(&mut self) {
+        let ours: Vec<u64> = self.active_downloads.keys().copied().collect();
         for ctrl in self.active_downloads.values() {
             ctrl.cancel();
         }
@@ -980,21 +974,20 @@ impl Browser {
         self.offered.clear();
         let ids: Vec<u64> =
             self.downloads.borrow().items().iter().filter(|d| downloads::is_running(d)).map(|d| d.id).collect();
+        self.gone.set(true);
         self.views.end_downloads();
-        for id in ids {
-            self.views.engine().cancel_download(id);
+        for id in ids.into_iter().filter(|id| !platform::DOWNLOADS_GO_ON || ours.contains(id)) {
             {
                 // Nobody would tell the end later, and the other windows would show it as one that runs. When
                 // its file could not be removed, the next start does that, but only for one without an end.
                 let mut model = self.downloads.borrow_mut();
-                let gone = |d: &DownloadItem| !downloads::is_taken(&downloader::part_path_for(&d.path));
-                if model.get(id).is_some_and(|d| downloads::is_running(d) && gone(d)) {
+                let left = |d: &DownloadItem| downloads::is_taken(&downloader::part_path_for(&d.path));
+                if model.get(id).is_some_and(|d| downloads::is_running(d) && !left(d)) {
                     model.finish(id, false, None);
                 }
             }
             self.store_end(id);
         }
-        self.downloads.borrow().release_names();
     }
 
     /// The stored list changes, which the other windows show too.
@@ -1019,11 +1012,9 @@ impl Browser {
 
     /// The stored list learns how a download ended.
     fn store_end(&self, id: u64) {
-        if self.storage_policy.allows_download_history_write()
-            && let Some(item) = self.downloads.borrow().get(id).filter(|d| !downloads::is_running(d))
-            && let Some(db) = item.db_id
-        {
-            self.store_download(finish_job(db, item));
+        let job = end_of_download(&self.downloads.borrow(), id);
+        if let Some(job) = job.filter(|_| self.storage_policy.allows_download_history_write()) {
+            self.store_download(job);
         }
     }
 
@@ -2383,6 +2374,12 @@ pub(crate) fn run_network_diagnostics(url: &str, fallback_host: &str) -> serde_j
         "tcpOk": tcp_ok,
         "latencyMs": latency_ms,
     })
+}
+
+/// What the stored list has to know of a download that is over. One of a private window isn't in it.
+pub(super) fn end_of_download(model: &downloads::Downloads, id: u64) -> Option<Job> {
+    let item = model.get(id).filter(|d| !downloads::is_running(d))?;
+    Some(finish_job(item.db_id?, item))
 }
 
 fn finish_job(db_id: i64, item: &DownloadItem) -> Job {

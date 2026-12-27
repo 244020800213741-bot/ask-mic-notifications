@@ -118,6 +118,9 @@ use crate::timemachine::files::PageFiles;
 pub const NATIVE_POPUPS: bool = false;
 /// `DownloadStarting` tells about each download, see `windows_downloads`.
 pub const NATIVE_DOWNLOADS: bool = true;
+
+/// Whether the downloads of the engine go on when their window closed, and still tell their end.
+pub const DOWNLOADS_GO_ON: bool = false;
 /// Permission requests are answered natively (see [`Engine::attach_tab`]).
 pub const NATIVE_PERMISSIONS: bool = true;
 /// The navigation handler of `wry` answers for every page.

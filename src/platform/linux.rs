@@ -60,6 +60,10 @@ use crate::timemachine::files::PageFiles;
 pub const NATIVE_POPUPS: bool = true;
 /// Downloads are handled natively on the shared context.
 pub const NATIVE_DOWNLOADS: bool = true;
+
+/// Whether the downloads of the engine go on when their window closed and others are open. Their end is
+/// told all the same, so the file is not lost.
+pub const DOWNLOADS_GO_ON: bool = true;
 /// Permission requests are answered natively (see [`Engine::attach_tab`]).
 pub const NATIVE_PERMISSIONS: bool = true;
 /// See [`decide_navigation`].

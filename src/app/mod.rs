@@ -520,6 +520,8 @@ pub struct Browser {
     proxy: EventLoopProxy<UserEvent>,
     storage: StorageHandle,
     storage_policy: StoragePolicy,
+    /// This window closed: what the engine still tells of its downloads goes to the stored list.
+    gone: Rc<std::cell::Cell<bool>>,
     private_profile: Option<PrivateProfile>,
     adblock: Rc<AdBlocker>,
     shared_privacy: Rc<RefCell<PrivacySettings>>,
@@ -914,6 +916,7 @@ impl Browser {
         // Placeholder WindowId updated immediately once Views::new creates the window;
         // download hooks read the final window id via an Rc<Cell<Option<WindowId>>>.
         let win_cell: Rc<std::cell::Cell<Option<WindowId>>> = Rc::new(std::cell::Cell::new(None));
+        let gone: Rc<std::cell::Cell<bool>> = Rc::default();
         let hooks = {
             let (m_start, f_start, p_start, w_start) =
                 (Rc::clone(&downloads), Rc::clone(&download_folder), proxy.clone(), Rc::clone(&win_cell));
@@ -921,6 +924,7 @@ impl Browser {
                 (Rc::clone(&downloads), proxy.clone(), Rc::clone(&win_cell));
             let (m_progress, p_progress, w_progress) = (Rc::clone(&downloads), proxy.clone(), Rc::clone(&win_cell));
             let (m_finish, p_finish, w_finish) = (Rc::clone(&downloads), proxy.clone(), Rc::clone(&win_cell));
+            let (s_finish, gone) = (storage.clone(), Rc::clone(&gone));
             let (m_failed, m_url) = (Rc::clone(&downloads), Rc::clone(&downloads));
             let (m_unsure, p_unsure, w_unsure) = (Rc::clone(&downloads), proxy.clone(), Rc::clone(&win_cell));
             let ask_flag = Rc::clone(&ask_before_download);
@@ -965,9 +969,15 @@ impl Browser {
                 }),
                 finish: Rc::new(move |id, success, path| {
                     m_finish.borrow_mut().finish(id, success, path);
-                    if let Some(window) = w_finish.get() {
+                    let Some(window) = w_finish.get() else { return };
+                    if !gone.get() {
                         let _ =
                             p_finish.send_event(UserEvent::Download { window, notice: DownloadNotice::Finished(id) });
+                    } else if let Some(job) = pages::end_of_download(&m_finish.borrow(), id) {
+                        // Its window closed: the stored list hears of it here, and so do the other windows.
+                        s_finish.send(job);
+                        let news = News::Downloads { cleared: false };
+                        let _ = p_finish.send_event(UserEvent::News { from: window, news });
                     }
                 }),
                 failed: Rc::new(move |id, error| m_failed.borrow_mut().set_error(id, Some(error))),
@@ -1044,6 +1054,7 @@ impl Browser {
             proxy,
             storage,
             storage_policy,
+            gone,
             private_profile,
             adblock,
             shared_privacy,
