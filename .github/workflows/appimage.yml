@@ -1,0 +1,59 @@
+name: AppImage on other systems
+
+# Opens an AppImage on Arch and on CachyOS, with and without the engine that it needs from the system.
+# The one of the last release first: that is what people have.
+on:
+  push:
+    branches: ["feat/**"]
+    paths:
+      - ".github/workflows/appimage.yml"
+      - "packaging/linux/**"
+
+concurrency:
+  group: appimage-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  open:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Arch, image: "archlinux:latest" }
+          - { name: CachyOS, image: "cachyos/cachyos:latest" }
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Get the AppImage of the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out
+          gh release download v1.0.0-beta.7.1 --pattern '*.AppImage' --dir out
+          mv out/*.AppImage out/release.AppImage
+          chmod +x out/release.AppImage
+          sudo modprobe fuse || true
+          ls -la /dev/fuse out
+
+      # With all rights, so that a limit of the container can't pass for a fault of the program.
+      - name: Open it
+        run: |
+          docker run --rm --privileged --device /dev/fuse -v "$PWD:/work" ${{ matrix.image }} \
+            bash /work/packaging/linux/try_appimage.sh /work/out/release.AppImage /work/out
+
+      - name: Keep the pictures and the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: appimage-${{ matrix.name }}
+          path: |
+            out/*.png
+            out/*.log
+          if-no-files-found: ignore
