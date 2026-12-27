@@ -528,7 +528,14 @@
   // The name of a setting, as its row says it. The rows of a section that was not opened yet are in
   // its template.
   function nameOf(path) {
-    if (path === "adblock.tier") return MB.t("settings.adblock.listsGroup");
+    var label = {
+      "adblock.tier": "settings.adblock.listsGroup",
+      "autofill.clipboardClearSecs": "settings.autofill.clipboardClear",
+      "performance.preload.mode": "settings.performance.preloadGroup",
+      "updates.channel": "settings.about.updateChannel",
+      timeMachine: "timeMachine.title",
+    }[path];
+    if (label) return MB.t(label);
     var found = null;
     [document].concat(Array.prototype.map.call(document.querySelectorAll(".section template"), function (t) { return t.content; }))
       .some(function (root) { return (found = root.querySelector('[data-switch="' + path + '"]')); });

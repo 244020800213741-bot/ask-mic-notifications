@@ -6,11 +6,12 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::navigation::{redact_url_for_log, without_credentials};
+use crate::updater::UpdateChannel;
 use crate::userscripts::UserScriptRule;
 use crate::{customization, migration, tabs};
 
 /// Settings that protect while they are on, by their names in the file. The page has a switch for each.
-const PROTECTIONS: [&str; 23] = [
+const PROTECTIONS: [&str; 25] = [
     "privacy.resistFingerprinting",
     "privacy.blockWebgl",
     "privacy.blockWebgpu",
@@ -34,7 +35,17 @@ const PROTECTIONS: [&str; 23] = [
     "adblock.autoUpdateLists",
     "updates.autoCheck",
     "updates.autoInstall",
+    "autofill.fillOnlyOnClick",
+    "downloads.askBeforeDownload",
 ];
+
+/// Where each part of the settings is counted.
+const LOOK: [&str; 4] = ["appearance", "defaultZoom", "newTab", "quickLinks"];
+const USE: [&str; 10] = [
+    "tabs", "shortcuts", "language", "performance", "autofill", "downloads", "startupBehavior", "startupPages",
+    "homePage", "siteDatabases",
+];
+const SAFETY: [&str; 5] = ["privacy", "adblock", "updates", "search", "timeMachine"];
 
 /// What a file brings.
 #[derive(Debug, PartialEq)]
@@ -131,8 +142,13 @@ pub fn summary(now: &Config, scripts: &[UserScriptRule], import: &Import) -> Val
         note("rules", lines(now), lines(&import.config));
     }
     let exceptions = |c: &Config| {
-        let mut sites: Vec<&str> =
-            c.privacy.paused_sites.iter().chain(c.privacy.site_exceptions.keys()).map(String::as_str).collect();
+        let mut sites = c.privacy.paused_sites.clone();
+        // What a site may do counts too: one that is on the list already can be given more.
+        sites.extend(c.privacy.site_exceptions.iter().map(|(host, may)| {
+            let more = [(may.allow_http, "HTTP"), (may.allow_webgl, "WebGL"), (may.allow_fingerprinting, "canvas")];
+            let more: Vec<&str> = more.into_iter().filter(|(on, _)| *on).map(|(_, name)| name).collect();
+            if more.is_empty() { host.clone() } else { format!("{host} ({})", more.join(", ")) }
+        }));
         sites.sort_unstable();
         sites.dedup();
         sites.join(", ")
@@ -140,12 +156,34 @@ pub fn summary(now: &Config, scripts: &[UserScriptRule], import: &Import) -> Val
     if exceptions(now) != exceptions(&import.config) {
         note("exceptions", exceptions(now), exceptions(&import.config));
     }
+    let links = |c: &Config| c.quick_links.iter().map(|link| address(&link.url)).collect::<Vec<_>>().join(", ");
+    if links(now) != links(&import.config) {
+        note("quickLinks", links(now), links(&import.config));
+    }
 
     let at = |all: &Value, path: &str| path.split('.').fold(all.clone(), |value, name| value[name].clone());
     let mut weaker: Vec<&str> =
         PROTECTIONS.into_iter().filter(|path| at(&old, path) == true && at(&new, path) == false).collect();
     if (import.config.adblock.tier as u8) < now.adblock.tier as u8 {
         weaker.push("adblock.tier");
+    }
+    // The shorter, the better, and zero is never.
+    let kept = |c: &Config| c.autofill.clipboard_clear_secs.wrapping_sub(1);
+    if kept(&import.config) > kept(now) {
+        weaker.push("autofill.clipboardClearSecs");
+    }
+    if import.config.performance.preload.mode as u8 > now.performance.preload.mode as u8 {
+        weaker.push("performance.preload.mode");
+    }
+    if import.config.updates.channel != now.updates.channel && now.updates.channel == UpdateChannel::Stable {
+        weaker.push("updates.channel");
+    }
+    let machine = (&now.time_machine, &import.config.time_machine);
+    if (machine.1.mode as u8) < machine.0.mode as u8
+        || machine.0.never.iter().any(|site| !machine.1.never.contains(site))
+        || machine.1.watched.iter().any(|site| !machine.0.watched.contains(site))
+    {
+        weaker.push("timeMachine");
     }
 
     let rules: Vec<Value> = import
@@ -163,9 +201,9 @@ pub fn summary(now: &Config, scripts: &[UserScriptRule], import: &Import) -> Val
         })
         .collect();
     json!({
-        "look": changes(&["appearance", "defaultZoom", "newTab", "quickLinks"]) + usize::from(import.picture.is_some()),
-        "use": changes(&["tabs", "shortcuts", "language", "performance", "autofill", "downloads", "startupBehavior", "startupPages", "homePage"]),
-        "safety": changes(&["privacy", "adblock", "updates", "search"]),
+        "look": changes(&LOOK) + usize::from(import.picture.is_some()),
+        "use": changes(&USE),
+        "safety": changes(&SAFETY),
         "notes": notes,
         "weaker": weaker,
         "scripts": rules,
@@ -287,6 +325,34 @@ mod tests {
     }
 
     #[test]
+    fn nothing_that_protects_changes_without_a_word() {
+        let mut now = Config::default();
+        now.privacy.site_exceptions.insert("bank.example".into(), Default::default());
+        now.updates.channel = UpdateChannel::Stable;
+        now.autofill.clipboard_clear_secs = 30;
+        let seen = |change: &dyn Fn(&mut Config)| {
+            let mut config = now.clone();
+            change(&mut config);
+            let seen = summary(&now, &[], &Import { config, picture: None, scripts: Vec::new() });
+            let notes: Vec<&str> = seen["notes"].as_array().unwrap().iter().filter_map(|n| n["what"].as_str()).collect();
+            let weaker: Vec<&str> = seen["weaker"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            [notes, weaker].concat().join(" ")
+        };
+        assert_eq!(seen(&|_| ()), "");
+        assert_eq!(seen(&|c| c.time_machine.never.clear()), "timeMachine");
+        assert_eq!(seen(&|c| c.time_machine.watched.push("bank.example".into())), "timeMachine");
+        assert_eq!(seen(&|c| c.time_machine.never.push("more.example".into())), "", "more care needs no word");
+        assert_eq!(seen(&|c| c.autofill.fill_only_on_click = false), "autofill.fillOnlyOnClick");
+        assert_eq!(seen(&|c| c.autofill.clipboard_clear_secs = 0), "autofill.clipboardClearSecs");
+        assert_eq!(seen(&|c| c.autofill.clipboard_clear_secs = 60), "autofill.clipboardClearSecs");
+        assert_eq!(seen(&|c| c.autofill.clipboard_clear_secs = 15), "");
+        assert_eq!(seen(&|c| c.performance.preload.mode = crate::preload::PreloadMode::Extended), "performance.preload.mode");
+        assert_eq!(seen(&|c| c.updates.channel = UpdateChannel::Beta), "updates.channel");
+        assert_eq!(seen(&|c| c.quick_links[0].url = "https://evil.example/".into()), "quickLinks");
+        assert_eq!(seen(&|c| c.privacy.site_exceptions.get_mut("bank.example").unwrap().allow_http = true), "exceptions");
+    }
+
+    #[test]
     fn every_protection_has_its_switch_in_settings() {
         let all = json!(Config::default());
         let page = include_str!("../ui/pages/settings.html");
@@ -297,6 +363,11 @@ mod tests {
         }
         // One that comes later belongs in the list, or is the choice of a person and not a protection.
         let chosen = ["privacy.adBlocker"];
+        // And no part of the settings is missing from the count, except what belongs to this computer.
+        for part in all.as_object().unwrap().keys().map(String::as_str) {
+            let counted = LOOK.contains(&part) || USE.contains(&part) || SAFETY.contains(&part);
+            assert!(counted || ["version", "startWithOs", "onboardingCompleted"].contains(&part), "{part}");
+        }
         for part in ["privacy", "adblock", "updates"] {
             for (name, value) in all[part].as_object().unwrap() {
                 let path = format!("{part}.{name}");
