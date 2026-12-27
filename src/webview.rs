@@ -715,7 +715,7 @@ impl Views {
                     builder = builder.with_initialization_script(privacy_script);
                 }
                 if !self.is_private && inject_login_detector {
-                    let login_js = crate::autofill::build_login_detector_script(&token);
+                    let login_js = crate::autofill::build_login_detector_script(&crate::ipc::login_token(&token));
                     if !login_js.is_empty() {
                         builder = builder.with_initialization_script_for_main_only(login_js, true);
                     }

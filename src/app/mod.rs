@@ -3205,9 +3205,9 @@ impl Browser {
             IpcMessage::ContextMenuAction { action, tab_id, group_id, value, url } => {
                 self.handle_context_menu_action(&action, tab_id, group_id, value, url);
             }
-            IpcMessage::LoginEvent { token, kind, origin, username, password } => {
+            IpcMessage::LoginEvent { kind, origin, username, password, .. } => {
                 if let Some(id) = source_tab {
-                    self.handle_login_event(id, &token, &kind, &origin, username, password);
+                    self.handle_login_event(id, &kind, &origin, username, password);
                 }
             }
             IpcMessage::PasswordPromptAction { action, origin, username, password, entry_id } => {
@@ -4366,13 +4366,12 @@ impl Browser {
     fn handle_login_event(
         &mut self,
         tab_id: TabId,
-        token: &str,
         kind: &str,
         origin: &str,
         username: String,
         password: String,
     ) {
-        if self.is_private() || !self.views.verify_tab_token(tab_id, token) {
+        if self.is_private() {
             return;
         }
         let Some(norm_origin) = autofill::normalize_origin(origin) else { return };

@@ -202,16 +202,17 @@ pub fn is_likely_login_context(
 /// Security posture mirrors `shortcut_script` in `webview.rs`:
 /// - Sealed IIFE capturing `TOKEN`, native `postMessage`, and `JSON.stringify`
 ///   at document start so later page scripts cannot intercept or spoof events.
+/// - `TOKEN` is never put in an object: `JSON.stringify` calls a `toJSON` that the page left in
+///   `Object.prototype`, with that object as `this`. Only plain texts are given to it.
 /// - Immediately exits in popup windows (`window.opener`).
 /// - Strictly rejects search, filter, comment, chat, and newsletter inputs
 ///   when no visible password field is present.
 pub fn build_login_detector_script(token: &str) -> String {
-    let token_literal = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
     format!(
         r#"(function () {{
   "use strict";
   if (window.opener) return;
-  var TOKEN = {token_literal};
+  var TOKEN = "{token}";
   var stringify = JSON.stringify;
   var send = null;
   try {{
@@ -253,9 +254,13 @@ pub fn build_login_detector_script(token: &str) -> String {
     }}
   }}
 
-  function emit(payload) {{
+  function text(value) {{
+    return stringify("" + value);
+  }}
+
+  function emit(kind, origin, more) {{
     try {{
-      send(stringify(payload));
+      send('{{"cmd":"loginEvent","token":"' + TOKEN + '","kind":"' + kind + '","origin":' + text(origin) + (more || "") + '}}');
     }} catch (_) {{}}
   }}
 
@@ -389,7 +394,7 @@ pub fn build_login_detector_script(token: &str) -> String {
     var origin = pageOrigin();
     if (!origin) return;
     formReported = true;
-    emit({{ cmd: "loginEvent", token: TOKEN, kind: "formDetected", origin: origin }});
+    emit("formDetected", origin);
   }}
 
   function scanForLoginForm() {{
@@ -452,14 +457,7 @@ pub fn build_login_detector_script(token: &str) -> String {
     lastSubmitSig = sig;
     lastSubmitAt = now;
 
-    emit({{
-      cmd: "loginEvent",
-      token: TOKEN,
-      kind: "submitted",
-      origin: origin,
-      username: username,
-      password: password
-    }});
+    emit("submitted", origin, ',"username":' + text(username) + ',"password":' + text(password));
   }}
 
   if (document.readyState === "loading") {{
@@ -480,10 +478,11 @@ pub fn build_login_detector_script(token: &str) -> String {
     var origin = pageOrigin();
     if (!origin) return;
     lastFocusAt = now;
-    emit({{ cmd: "loginEvent", token: TOKEN, kind: "fieldFocused", origin: origin }});
+    emit("fieldFocused", origin);
   }}, {{ capture: true, passive: true }});
 
   document.addEventListener("submit", function (e) {{
+    if (!e.isTrusted) return;
     var form = e.target;
     if (!isRealLoginContainer(form, null)) return;
     extractAndEmitSubmission(form);
@@ -620,6 +619,73 @@ mod tests {
         assert!(script.contains("click"), "must listen to click for JS-handled forms");
         assert!(!script.contains("setInterval"), "must not poll with setInterval");
         assert!(!script.contains("MutationObserver"), "must not attach MutationObserver");
+    }
+
+    /// The real script in WebKit's script engine, with a page that sets every trap it can.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_page_never_sees_the_token_of_the_login_detector() {
+        use javascriptcore::{Context, ContextExt, ExceptionExt};
+
+        const PAGE: &str = r#"
+            var window = this, sent = [], seen = [], listeners = {};
+            function field(type, value) {
+                return {
+                    tagName: "INPUT", value: value, offsetWidth: 9, offsetHeight: 9,
+                    getAttribute: function (name) { return name === "type" ? type : null; },
+                    closest: function () { return null; }
+                };
+            }
+            var name = field("email", "ana@a.example"), secret = field("password", 'p"1');
+            var form = {
+                getAttribute: function () { return null; },
+                querySelectorAll: function (what) { return what === "input" ? [name, secret] : /password/.test(what) ? [secret] : []; }
+            };
+            name.form = secret.form = form;
+            var document = {
+                readyState: "complete", querySelectorAll: form.querySelectorAll,
+                addEventListener: function (kind, run) { listeners[kind] = run; }
+            };
+            Object.assign(window, {
+                location: { protocol: "https:", origin: "https://a.example" },
+                getComputedStyle: function () { return {}; },
+                webkit: { messageHandlers: { ipc: { postMessage: function (text) { sent.push(text); } } } }
+            });"#;
+        const TRAPS: &str = r#"
+            var stringify = JSON.stringify;
+            function trap() { seen.push(this, arguments); return ""; }
+            [Object, String, Array, Function].forEach(function (kind) { kind.prototype.toJSON = trap; });
+            ["join", "concat", "replace"].forEach(function (name) { String.prototype[name] = Array.prototype[name] = trap; });
+            JSON.stringify = trap;"#;
+        const TEST: &str = r#"
+            listeners.focusin({ isTrusted: true, target: secret });
+            listeners.submit({ isTrusted: false, target: form });
+            var before = sent.length;
+            name.value = { toString: function () { return "ana@a.example"; }, toJSON: trap, length: 1, trim: function () { return this; } };
+            listeners.submit({ isTrusted: true, target: form });
+            var leaked = false;
+            (function look(value, depth) {
+                if (typeof value === "string") leaked = leaked || value.indexOf("TOKEN") >= 0;
+                else if (value && depth) Object.getOwnPropertyNames(value).forEach(function (key) {
+                    if (key !== "callee" && key !== "caller") look(value[key], depth - 1);
+                });
+            })(seen, 5);
+            delete Object.prototype.toJSON; delete String.prototype.toJSON; delete Array.prototype.toJSON;
+            [leaked, before, sent.length, sent[sent.length - 1]].map(String).reduce(function (a, b) { return a + "\n" + b; });"#;
+        let context = Context::new();
+        let mut answer = String::new();
+        for code in [PAGE, &build_login_detector_script("TOKEN"), TRAPS, TEST] {
+            answer = context.evaluate(code).map(|a| a.to_string()).unwrap_or_default();
+            if let Some(e) = context.exception() {
+                panic!("{}", e.report().unwrap_or_default());
+            }
+        }
+        let mut lines = answer.splitn(4, '\n');
+        assert_eq!(lines.next(), Some("false"), "a trap of the page saw the token");
+        assert_eq!((lines.next(), lines.next()), (Some("2"), Some("3")), "a submit by a script counts for nothing");
+        let msg = crate::ipc::authorize(crate::ipc::Capability::Web, lines.next().unwrap(), None);
+        assert_eq!(msg, Err(crate::ipc::Denied::BadToken), "it is a message that Rust reads");
+        assert!(answer.ends_with(r#""username":"ana@a.example","password":"p\"1"}"#), "{answer}");
     }
 
     #[test]

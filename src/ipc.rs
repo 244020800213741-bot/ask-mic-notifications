@@ -10,6 +10,7 @@
 //!   keeps inside a closure (page scripts cannot read it).
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config::{Config, NewTabPrefs, QuickLink};
 use crate::migration::{DuplicatePolicy, HistoryRange};
@@ -937,12 +938,22 @@ pub fn authorize(cap: Capability, body: &str, tab_token: Option<&str>) -> Result
             | IpcMessage::PageUsed { token } => Some(token.as_str()),
             _ => return Err(Denied::NotAllowed),
         };
-        match (given, tab_token) {
+        // The login detector has a secret of its own: one that leaks there opens nothing else.
+        let expected = match &msg {
+            IpcMessage::LoginEvent { .. } => tab_token.map(login_token),
+            _ => tab_token.map(str::to_owned),
+        };
+        match (given, expected) {
             (Some(given), Some(expected)) if constant_time_eq(given.as_bytes(), expected.as_bytes()) => {}
             _ => return Err(Denied::BadToken),
         }
     }
     Ok(msg)
+}
+
+/// The secret of the login detector of a tab, made from the tab's own. It can't be turned back.
+pub fn login_token(tab_token: &str) -> String {
+    Sha256::digest(format!("login {tab_token}")).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The capability table.
@@ -1741,8 +1752,14 @@ mod tests {
             assert!(authorize(Capability::Web, &with_token, Some("tok")).is_err(), "{with_token}");
         }
 
-        // LoginEvent on Capability::Web requires the exact per-tab secret token.
-        let login = r#"{"cmd":"loginEvent","token":"secret","kind":"formDetected","origin":"https://example.com"}"#;
+        // LoginEvent on Capability::Web requires the secret of the tab's login detector.
+        let login = |token: &str| {
+            format!(r#"{{"cmd":"loginEvent","token":"{token}","kind":"formDetected","origin":"https://example.com"}}"#)
+        };
+        let (own, shortcut) = (login_token("secret"), r#"{"cmd":"shortcut","action":"escape","token":"TOKEN"}"#);
+        assert_eq!(authorize(Capability::Web, &login("secret"), Some("secret")), Err(Denied::BadToken));
+        assert_eq!(authorize(Capability::Web, &shortcut.replace("TOKEN", &own), Some("secret")), Err(Denied::BadToken));
+        let login = &*login(&own);
         assert!(matches!(
             authorize(Capability::Web, login, Some("secret")),
             Ok(IpcMessage::LoginEvent { kind, .. }) if kind == "formDetected"
