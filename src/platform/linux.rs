@@ -1260,13 +1260,13 @@ unsafe extern "C" fn on_identifiers(
         let name = unsafe { CStr::from_ptr(id) };
         if !name.to_str().is_ok_and(|name| ctx.keep.owns_list(name)) {
             tracing::debug!("removing old content filter {name:?}");
-            // SAFETY: fire-and-forget removal; no callback data.
+            // SAFETY: the store is alive and copies the name; the callback takes no data.
             unsafe {
                 wk::webkit_user_content_filter_store_remove(
                     ctx.store.0,
                     id,
                     std::ptr::null_mut(),
-                    None,
+                    Some(on_removed),
                     std::ptr::null_mut(),
                 )
             };
@@ -1275,6 +1275,22 @@ unsafe extern "C" fn on_identifiers(
     }
     // SAFETY: frees the strv returned above.
     unsafe { glib::ffi::g_strfreev(ids) };
+}
+
+/// The removal needs somebody to tell its end to: WebKit does nothing without it.
+unsafe extern "C" fn on_removed(
+    store: *mut glib::gobject_ffi::GObject,
+    result: *mut gio::ffi::GAsyncResult,
+    _data: glib::ffi::gpointer,
+) {
+    let mut error = std::ptr::null_mut();
+    // SAFETY: called by the store, with a result of its own.
+    unsafe { wk::webkit_user_content_filter_store_remove_finish(store.cast(), result, &mut error) };
+    if !error.is_null() {
+        // SAFETY: the error is a valid GError we own.
+        let error: glib::Error = unsafe { glib::translate::from_glib_full(error) };
+        tracing::debug!("an old content filter stays: {error}");
+    }
 }
 
 fn start_filter_load(filters_dir: &Path, state: SharedFilter, rules: NativeFilter) {
