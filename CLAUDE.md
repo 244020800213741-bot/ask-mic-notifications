@@ -87,7 +87,7 @@ src/
 build.rs, build/   compile-time minifier (minify.rs), UI compression, public-suffix table (suffix_hash.rs), Windows icon
 .cargo/config.toml LIBSQLITE3_FLAGS: SQLite without the features the app never uses
 assets/icons/      pure vector UI ship mark (`ship-mark.svg`), immutable Quick Link SVGs (`quicklinks/`), and OS app icons (`.ico`, `.png`)
-packaging/         `check_tag.sh` (a tag must be the version of Cargo.toml), Windows NSIS (runs as the person, `/REMOVE_DATA=1|0`, tested by `test_installer.py`) + portable zip + MSIX for the Microsoft Store (`make_msix.ps1`, `STORE.md`), Linux .desktop/.deb/AppImage (`AppRun` says what to install when the engine is missing, `try_appimage.sh` tries that on other systems), macOS .app/.dmg + `smoke_test.sh` (opens the packaged app: window, screenshot, clean quit)
+packaging/         `check_tag.sh` (a tag must be the version of Cargo.toml), `release_version.sh` (the version in the names of the files), Windows NSIS (runs as the person, `/REMOVE_DATA=1|0`, tested by `test_installer.py`) + portable zip + MSIX for the Microsoft Store (`make_msix.ps1`, `STORE.md`), Linux .desktop/.deb/AppImage (`AppRun` says what to install when the engine is missing, `try_appimage.sh` tries that on other systems), macOS .app/.dmg + `smoke_test.sh` (opens the packaged app: window, screenshot, clean quit)
 .github/workflows/ ci.yml (Windows and Linux: check/clippy/test/locale parity) + macos.yml (the same steps on macOS, never cancelled by a push, and a GUI smoke test that opens `Gunwale.app`: it decides the build, so no tag without it) + release.yml (tag builds) + store.yml (MSIX for the Microsoft Store) + appimage.yml (the AppImage on Arch, CachyOS, Fedora, openSUSE, Debian and Ubuntu) + audit.yml (known vulnerabilities)
 ui/
   locales/         en.json + pt-BR.json + fr.json + ru.json (100% key parity)
@@ -385,7 +385,7 @@ Windows 11). Linux: `libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev`.
 - **Copied passwords.** `platform::copy_secret` marks them so that clipboard histories leave them out. They go when the browser closes, too.
 - **macOS.** Without an Edit menu `Cmd+C` and `Cmd+V` do nothing in a `wry` view: `macos_menu.rs` makes it. Nobody has tried it by hand yet, only the engine test on GitHub.
 - **Double clicks.** A button in a row that acts goes through `MB.single` or `L.removeButton`: the second click landed on the next row.
-- **Releases.** `check_tag.sh` stops a tag that isn't the version. The tools of the AppImage are fixed by version and SHA-256.
+- **Releases.** `check_tag.sh` stops a tag that isn't the version, and `release_version.sh` a version that isn't one: the jobs that build only see its answer. Actions are pinned by commit (Dependabot raises them), and what goes to people is built without a cache; `tests/workflows.rs` checks both. The tools of the AppImage are fixed by version and SHA-256.
 - **Tests.** `any_text.rs` feeds odd text to every parser, `ui_texts.rs` finds texts that are asked for and don't exist, `themes.rs` checks contrast, `link_preview.rs` the address in the corner. `benchmarks/tabs_bench.py` measures tabs on Linux and macOS.
 
 ### Second half of beta.8
