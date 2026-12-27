@@ -208,7 +208,11 @@ fn export_name(snapshot: &Snapshot, ending: &str) -> String {
 /// Write a file into the downloads folder. The answer has its name, or what went wrong.
 fn save_as(folder: &std::path::Path, name: &str, bytes: &[u8]) -> Option<Value> {
     match downloads::save_new(folder, name, bytes, false) {
-        Ok(path) => Some(json!({ "name": path.file_name().map(|n| n.to_string_lossy()) })),
+        Ok(path) => {
+            // What is in it came from a website.
+            crate::downloader::mark_as_download(&path);
+            Some(json!({ "name": path.file_name().map(|n| n.to_string_lossy()) }))
+        }
         Err(e) => {
             tracing::warn!("could not save a file of the Time Machine: {e}");
             None
@@ -772,8 +776,15 @@ impl Browser {
                 let (name, bytes) = lib.ask(|store| {
                     let Some((mime, bytes)) = store.file(&hash)? else { return Ok(None) };
                     let snapshot = store.snapshot(id)?;
+                    // A picture of this snapshot, and not any file that another page brought.
                     let image = store.images(id)?.into_iter().find(|image| image.file == Some(hash));
-                    let name = image.map(|image| downloads::file_name_from_url(&image.url)).unwrap_or_default();
+                    let Some(image) = image.filter(|_| mime.starts_with("image/")) else { return Ok(None) };
+                    // In its page it can run nothing. Opened as a file, a drawing is a page of its own.
+                    let drawn = mime == "image/svg+xml";
+                    let Some(bytes) = (if drawn { crate::favicons::sanitize_svg(&bytes) } else { Some(bytes) }) else {
+                        return Ok(None);
+                    };
+                    let name = downloads::file_name_from_url(&image.url);
                     // The picture was made smaller, and can be of another kind than its address says.
                     let stem = name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem);
                     let stem = if stem.is_empty() { snapshot.domain.as_str() } else { stem };

@@ -234,54 +234,68 @@ pub fn sanitize_svg(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() as u64 > MAX_DOWNLOAD {
         return None;
     }
-    let text = std::str::from_utf8(bytes).ok()?;
-    let lower = text.to_ascii_lowercase();
-    if !lower.contains("<svg") {
-        return None;
-    }
-    const FORBIDDEN: [&str; 9] = [
-        "<script",
-        "javascript:",
-        "<foreignobject",
-        "<!entity",
-        "<!doctype",
-        "@import",
-        "<iframe",
-        "<embed",
-        "<object",
-    ];
-    if FORBIDDEN.iter().any(|f| lower.contains(f)) {
-        return None;
-    }
-    // Event handler attributes: whitespace + "on" + letters + optional spaces + "=".
-    let b = lower.as_bytes();
-    for i in 0..b.len().saturating_sub(3) {
-        if b[i].is_ascii_whitespace() && b[i + 1] == b'o' && b[i + 2] == b'n' {
-            let mut j = i + 3;
-            while j < b.len() && b[j].is_ascii_alphabetic() {
-                j += 1;
+    let lower = std::str::from_utf8(bytes).ok()?.to_ascii_lowercase();
+    let safe = lower.contains("<svg") && runs_nothing(&lower) && (!lower.contains("&#") || runs_nothing(&with_letters(&lower)));
+    safe.then(|| bytes.to_vec())
+}
+
+/// The numbers that stand for letters (`&#106;`, `&#x6a;`) as those letters.
+fn with_letters(text: &str) -> String {
+    let mut parts = text.split("&#");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let letter = part.split_once(';').and_then(|(number, rest)| {
+            let code = match number.strip_prefix('x') {
+                Some(hex) => u32::from_str_radix(hex, 16),
+                None => number.parse(),
+            };
+            Some((char::from_u32(code.ok()?)?, rest))
+        });
+        match letter {
+            Some((letter, rest)) => {
+                out.push(letter.to_ascii_lowercase());
+                out.push_str(rest);
             }
-            while j < b.len() && b[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j > i + 3 && j < b.len() && b[j] == b'=' {
-                return None;
-            }
+            None => out.push_str(part),
         }
     }
-    // Only fragment references (#id) are allowed in href/src/url().
-    for pat in ["href=\"", "href='", "src=\"", "src='", "url("] {
-        let mut from = 0;
-        while let Some(pos) = lower[from..].find(pat) {
-            let start = from + pos + pat.len();
-            let rest = lower[start..].trim_start_matches(['"', '\'', ' ']);
-            if !rest.starts_with('#') {
-                return None;
+    out
+}
+
+fn runs_nothing(lower: &str) -> bool {
+    // An address may have line ends and tabs between its letters.
+    let joined: String = lower.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+    if joined.contains("javascript:") || ["<!entity", "<!doctype", "@import"].iter().any(|f| lower.contains(f)) {
+        return false;
+    }
+    // By the name behind a prefix too: `<x:script>` is a script when `x` stands for SVG.
+    const FORBIDDEN: [&str; 7] = ["script", "foreignobject", "iframe", "embed", "object", "handler", "listener"];
+    let runs = |tag: &str| {
+        let name = tag.split(|c: char| c.is_whitespace() || matches!(c, '>' | '/')).next().unwrap_or_default();
+        FORBIDDEN.contains(&name.rsplit(':').next().unwrap_or_default())
+    };
+    if lower.split('<').skip(1).any(runs) {
+        return false;
+    }
+    // Attributes: handlers of events, what an animation makes one of, and addresses outside the drawing.
+    for (at, _) in lower.match_indices('=') {
+        let before = lower[..at].trim_end();
+        let name = before.rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '/')).next().unwrap_or_default();
+        let value = lower[at + 1..].trim_start().trim_start_matches(['"', '\'']).trim_start();
+        let is_handler = |name: &str| name.len() > 2 && name.starts_with("on") && name.bytes().all(|b| b.is_ascii_alphabetic());
+        let refused = match name.rsplit(':').next().unwrap_or_default() {
+            "href" | "src" => !value.starts_with('#'),
+            "attributename" => {
+                let target = value.split(['"', '\'']).next().unwrap_or_default().trim();
+                target.ends_with("href") || is_handler(target)
             }
-            from = start;
+            name => is_handler(name),
+        };
+        if refused {
+            return false;
         }
     }
-    Some(bytes.to_vec())
+    lower.match_indices("url(").all(|(at, _)| lower[at + 4..].trim_start_matches(['"', '\'', ' ']).starts_with('#'))
 }
 
 /// A stored picture as an icon file of the desktop. One that is drawn (SVG) has none.
@@ -630,6 +644,12 @@ mod tests {
             r#"<!DOCTYPE svg [<!ENTITY x "y">]><svg>&x;</svg>"#,
             r#"<svg><style>@import url(https://evil.example/a.css);</style></svg>"#,
             r#"<svg><rect fill="url(https://evil.example/#x)"/></svg>"#,
+            r#"<svg xmlns:x="http://www.w3.org/2000/svg"><x:script>alert(1)</x:script></svg>"#,
+            r#"<svg><a href = "&#106;avascript:alert(1)"><rect/></a></svg>"#,
+            r#"<svg><a><animate attributeName="xlink:href" values="x"/></a></svg>"#,
+            r##"<svg><a href="#a"><set attributeName='onclick' to="x()"/></a></svg>"##,
+            r##"<svg><a href="#a"><set to="java&#x0A;script:x()"/></a></svg>"##,
+            r#"<?xml-stylesheet href="https://evil.example/a.css"?><svg/>"#,
         ] {
             assert!(sanitize_svg(bad.as_bytes()).is_none(), "{bad}");
         }

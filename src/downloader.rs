@@ -658,17 +658,22 @@ fn open_part(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+/// Tell the system that a file came from the Internet. FAT32, exFAT and some network drives have no
+/// place for that: the file is as good there as before.
+pub fn mark_as_download(file: &Path) {
+    #[cfg(windows)]
+    let marked = mark_from_internet(file);
+    #[cfg(not(windows))]
+    let marked = crate::platform::quarantine(file);
+    if let Err(e) = marked {
+        tracing::warn!("a file could not be marked as coming from the Internet: {e}");
+    }
+}
+
 /// Atomically finalize `<dest>.gwpart` -> `<dest>` (handling Windows overwrite semantics).
 fn finalize_part_file(part: &Path, dest: &Path) -> io::Result<()> {
-    // The rename keeps the mark, so the file never has its own name without it. FAT32, exFAT and
-    // some network drives have no place for one: the download is as good there as before.
-    #[cfg(windows)]
-    let marked = mark_from_internet(part);
-    #[cfg(not(windows))]
-    let marked = crate::platform::quarantine(part);
-    if let Err(e) = marked {
-        tracing::warn!("a download could not be marked as coming from the Internet: {e}");
-    }
+    // The rename keeps the mark, so the file never has its own name without it.
+    mark_as_download(part);
     match crate::config::patiently(|| fs::rename(part, dest)) {
         Ok(()) => Ok(()),
         Err(first_err) => {
