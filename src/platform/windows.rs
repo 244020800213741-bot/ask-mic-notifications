@@ -2580,8 +2580,9 @@ fn attach(
         // The page of a frame is a "document" for the handler below, as the page of the tab is. Only
         // this event tells them apart, and it comes first. A frame that is cancelled here asks its
         // server all the same, and gets its answer below; so does one that comes while the rules are
-        // being read (`false`), because only there it can wait for them.
-        let frames: Rc<RefCell<VecDeque<(String, bool)>>> = Rc::default();
+        // being read (`false`), because only there it can wait for them. Not for long: the person may
+        // open the same address as a page later.
+        let frames: Rc<RefCell<VecDeque<(String, bool, Instant)>>> = Rc::default();
         {
             let (block, signal) = (Rc::clone(&block), Rc::clone(&signal));
             let (doc_url, frames) = (Rc::clone(&current_doc_url), Rc::clone(&frames));
@@ -2602,7 +2603,7 @@ fn attach(
                     if stop != Some(false) {
                         let mut frames = frames.borrow_mut();
                         frames.truncate(31);
-                        frames.push_front((uri, stop.is_some()));
+                        frames.push_front((uri, stop.is_some(), Instant::now()));
                     }
                     Ok(())
                 })),
@@ -2661,10 +2662,11 @@ fn attach(
                 let mut kind = resource_type(context);
                 if kind == ResourceType::Document {
                     let mut frames = frames.borrow_mut();
-                    let at = frames.iter().position(|(frame, _)| crate::navigation::is_same_page(frame, &uri));
+                    frames.retain(|(_, _, since)| since.elapsed() < Duration::from_secs(10));
+                    let at = frames.iter().position(|(frame, _, _)| crate::navigation::is_same_page(frame, &uri));
                     match at.and_then(|at| frames.remove(at)) {
-                        Some((_, true)) => return refuse(&env, &args),
-                        Some((_, false)) => kind = ResourceType::Subdocument,
+                        Some((_, true, _)) => return refuse(&env, &args),
+                        Some((_, false, _)) => kind = ResourceType::Subdocument,
                         None => {}
                     }
                 }

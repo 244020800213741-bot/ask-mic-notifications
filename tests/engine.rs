@@ -744,7 +744,8 @@ fn ads(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&str, 
 
     const FRONT: &str = "<!doctype html><style>* { border: 0 }</style><img src='/ad/picture' width=80 height=60>\
         <iframe src='/ad/frame' width=80 height=60></iframe><iframe src='/frame' width=80 height=60></iframe>\
-        <img src='/picture' width=80 height=60><script>setTimeout(() => open('/window'), 100)</script>";
+        <img src='/picture' width=80 height=60><iframe src='/go' width=80 height=60></iframe>\
+        <script>setTimeout(() => open('/window'), 100)</script>";
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
     let address = format!("http://{}", listener.local_addr().expect("its address"));
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -754,6 +755,10 @@ fn ads(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&str, 
             let mut request = [0; 4096];
             let read = stream.read(&mut request).unwrap_or_default();
             let place = String::from_utf8_lossy(&request[..read]).split(' ').nth(1).unwrap_or_default().to_string();
+            if place == "/go" {
+                let _ = write!(stream, "HTTP/1.1 302 Found\r\nLocation: /ad/behind\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                continue;
+            }
             let (kind, body) = match place.as_str() {
                 "/" => ("text/html", FRONT),
                 "/frame" => ("text/html", "<iframe src='/ad/inner'></iframe>"),
@@ -773,7 +778,6 @@ fn ads(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&str, 
     let into = Rc::clone(&stopped);
     let mut hooks = failure_hooks(Told::default(), |_| {});
     hooks.block = Rc::new(|url, _, _| Some(url.contains("/ad/")));
-    hooks.filter_active = Rc::new(|_| true);
     hooks.signal = Rc::new(move |signal| {
         if let TabSignal::Blocked { shown: Some(url), .. } = signal {
             into.borrow_mut().push(url);
@@ -783,12 +787,13 @@ fn ads(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&str, 
     view.load_url(&address).expect("the engine loads it");
     let ads = ["picture", "frame", "inner"].map(|name| format!("{address}/ad/{name}"));
     if cfg!(windows) {
-        wait_for(Duration::from_secs(10), || stopped.borrow().len() >= ads.len());
+        let mut all = ads.to_vec();
+        all.push(format!("{address}/ad/behind"));
+        all.sort();
+        wait_for(Duration::from_secs(10), || stopped.borrow().len() >= all.len());
         let mut told = stopped.take();
         told.sort();
-        let mut all = ads.to_vec();
-        all.sort();
-        check("the blocker stops pictures and frames, also in a frame", &told.join(" "), &all.join(" "));
+        check("the blocker stops pictures and frames, also in a frame and behind a redirect", &told.join(" "), &all.join(" "));
         wait_for(Duration::from_secs(1), || false);
         let loaded: Vec<String> = asked.lock().expect("the list").iter().filter(|place| place.starts_with("/ad/")).cloned().collect();
         check("and nothing of them is asked for", &loaded.join(" "), "");
@@ -811,7 +816,7 @@ fn ads(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&str, 
         seen = seen.take().or(told.try_recv().ok());
         seen.is_some()
     });
-    check("their boxes are gone, and only theirs", &seen.unwrap_or_default(), "\"0 0 60 60\"");
+    check("their boxes are gone, and only theirs", &seen.unwrap_or_default(), "\"0 0 60 60 60\"");
 }
 
 /// The engine keeps what a site gives only once, and a program ends although the engine never says so
