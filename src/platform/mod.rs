@@ -8,6 +8,8 @@
 //! * [`attach_console`], [`activation_token`], [`raise_window`] and
 //!   [`InstanceListener`] — command line output and handing a launch over to
 //!   the copy that is already running.
+//! * [`search_only_the_system`] — a library that is asked for by its name comes from Windows, never from the
+//!   folder of the program.
 //! * [`keep_hooks_out`] — no file of another program is loaded into this one (Windows).
 //! * [`keep_event_window`] and [`Handling`] — nobody closes the window that brings the events, and no
 //!   timer enters the handler of the event loop a second time (Windows).
@@ -283,6 +285,9 @@ pub fn folder_in_memory() -> Option<std::path::PathBuf> {
 pub fn without_disk_cache(_web_data: &std::path::Path) {}
 
 /// Only Windows loads files of other programs into this one.
+#[cfg(not(target_os = "windows"))]
+pub fn search_only_the_system() {}
+
 #[cfg(not(target_os = "windows"))]
 pub fn keep_hooks_out() {}
 

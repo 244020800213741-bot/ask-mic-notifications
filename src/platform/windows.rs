@@ -55,6 +55,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Power::{
@@ -229,6 +230,17 @@ impl WebViewHost {
 }
 
 pub fn prepare_environment(_hardware_acceleration: bool, _data_dir: &Path) {}
+
+/// The portable program runs from the downloads folder, where any site can leave a `uxtheme.dll`: Windows
+/// looks there first. The libraries that Windows loads before `main` have a flag of the linker for the same
+/// (`build.rs`).
+pub fn search_only_the_system() {
+    // SAFETY: no pointers. Nothing is loaded yet that would need another folder.
+    if let Err(e) = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } {
+        // The log doesn't write yet.
+        eprintln!("libraries are looked for in the folder of the program too: {e}");
+    }
+}
 
 /// Programs that hook every window of the computer (on-screen displays of sound and graphics
 /// drivers, for one) have a file of theirs loaded into each process that opens a window. One of

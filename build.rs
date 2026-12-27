@@ -12,6 +12,11 @@ fn main() {
     asset_minify::build_all();
     suffix_table::build();
     web_process_libraries::build();
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // The libraries that Windows loads before `main` come from System32 only, not from the folder of the
+        // program (LOAD_LIBRARY_SEARCH_SYSTEM32). `platform::search_only_the_system` does it for the others.
+        println!("cargo:rustc-link-arg-bin=gunwale=/DEPENDENTLOADFLAG:0x800");
+    }
 
     #[cfg(windows)]
     windows_rc::embed_resources();

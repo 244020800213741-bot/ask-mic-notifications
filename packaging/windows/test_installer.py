@@ -142,9 +142,15 @@ def try_mode(setup, work, everyone):
         waiting.kill()
     check(waiting.returncode == 0, "the program that waited ends without opening anything")
     set_autostart(r"C:\Another folder\gunwale.exe")
+    # Any program of the person can put a junction in the data; an uninstaller with more rights must not follow it.
+    elsewhere = work / "elsewhere"
+    elsewhere.mkdir(exist_ok=True)
+    (elsewhere / "file").write_text("x")
+    subprocess.run(["cmd", "/c", "mklink", "/J", ROAMING / DATA / "junction", elsewhere], check=True)
     run(entry()["QuietUninstallString"] + " /REMOVE_DATA=1")
     check(wait_for(lambda: not left()), f"nothing is left: {left()}")
     check(wait_for(lambda: not (ROAMING / DATA).exists() and not (LOCAL / DATA).exists()), "the data goes when asked")
+    check((elsewhere / "file").exists(), "what a junction in it leads to stays")
     check(NAME in values(USER, RUN), "the entry of another copy stays")
     set_autostart(None)
 

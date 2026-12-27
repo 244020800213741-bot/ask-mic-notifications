@@ -260,6 +260,7 @@ fn open_request(
 }
 
 fn main() {
+    platform::search_only_the_system();
     if !branding::FROM_STORE
         && let Some((plan, program)) = update_install::helper_plan(std::env::args_os().skip(1))
     {

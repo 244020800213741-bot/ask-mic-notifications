@@ -703,13 +703,17 @@ Function un.RemoveData
   SetShellVarContext current
   ; The web engine keeps its files open for a moment after the browser closes, so try for up to
   ; 5 seconds. An empty base folder would point at the root of the drive: never delete then.
+  ; `rd` removes a junction and leaves alone what it leads to. `RMDir /r` goes in and deletes there, and
+  ; after an installation for everyone this runs with the rights of an administrator.
   StrCpy $2 0
   ${Do}
     ${If} $APPDATA != ""
-      RMDir /r "$APPDATA\${DATA_FOLDER}"
+      nsExec::Exec '"$SYSDIR\cmd.exe" /d /c rd /s /q "$APPDATA\${DATA_FOLDER}"'
+      Pop $3
     ${EndIf}
     ${If} $LOCALAPPDATA != ""
-      RMDir /r "$LOCALAPPDATA\${DATA_FOLDER}"
+      nsExec::Exec '"$SYSDIR\cmd.exe" /d /c rd /s /q "$LOCALAPPDATA\${DATA_FOLDER}"'
+      Pop $3
     ${EndIf}
     ${IfNot} ${FileExists} "$APPDATA\${DATA_FOLDER}\*.*"
     ${AndIfNot} ${FileExists} "$LOCALAPPDATA\${DATA_FOLDER}\*.*"
