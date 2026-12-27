@@ -177,7 +177,7 @@ Same laptop (i7-11800H, Windows 11 build 26300), WebView2 `159.0.4402.78`, relea
 
 The gain is in the start and in memory that goes back to Windows once a window has been minimized for 30 s. That memory can come back when the window does: the private bytes, which also count what Windows may write to its page file, don't go down. Real websites take a little more, because the ad blocker now applies the hiding rules for classes and names that `1.0-b7.1` left out; with the blocker off both versions take the same. At rest both use about 0.6% of one processor core, with the graphics card at 0% and none of its own memory. The pictures of the New Tab page are opt-in: a gradient or a pattern costs 2 to 3 MB, a photo about 29 MB.
 
-**Disk at rest** (2026-12-27, samples of 30 s, the Time Machine on): the whole process tree reads and writes less than 0.01 MB/s each, with the New Tab page or five real websites open, on the screen or minimized. Loading those five sites took 1.1 MB/s read and 1.4 written. A site can still save files of its own: the first visit to YouTube in a profile stores 47 MB for offline use, in Edge too.
+**Disk at rest** (2026-12-27, samples of 30 s, the Time Machine on): the whole process tree reads and writes less than 0.01 MB/s each with the New Tab page, and 0.02 at most with five real websites open (two runs); minimized, less than 0.004. Loading those five sites took 1.0 to 1.2 MB/s read and 1.3 to 1.5 written. A site can still save files of its own: the first visit to YouTube in a profile stores 47 MB for offline use, in Edge too.
 
 ### `1.0-b5` against `1.0-b4`
 
