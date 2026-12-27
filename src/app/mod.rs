@@ -19,6 +19,7 @@
 mod overlay;
 mod pages;
 mod render;
+mod titles;
 mod updates;
 
 use std::cell::{Cell, RefCell};
@@ -88,7 +89,7 @@ const POWER_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Minimum time between two session writes.
 const SESSION_SAVE_DELAY: Duration = Duration::from_secs(3);
 /// Minimum interval between batched local statistics flushes to SQLite.
-const STATS_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+const STATS_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a tab may take to report its scroll position before sleeping.
 const SLEEP_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 /// Where the engine has the blocker's rules itself, ours leave memory when they were not used for this
@@ -584,6 +585,7 @@ pub struct Browser {
     chrome_dirty: bool,
     downloads_dirty: bool,
     session_dirty: bool,
+    titles: titles::TitleSaver,
     last_session_save: Instant,
     next_memory_check: Instant,
     updates: Updates,
@@ -1032,6 +1034,7 @@ impl Browser {
             chrome_dirty: true,
             downloads_dirty: false,
             session_dirty: false,
+            titles: titles::TitleSaver::default(),
             last_session_save: now,
             next_memory_check: now + memory::CHECK_INTERVAL,
             updates: Updates::default(),
@@ -1962,6 +1965,9 @@ impl Browser {
         self.recent_download_tabs.remove(&id);
         self.pending_aborts.remove(&id);
         self.cards.forget(id);
+        if let Some((url, title)) = self.titles.forget(id) {
+            self.storage.send(Job::SetTitle { url, title });
+        }
         maybe_shrink_map(&mut self.pending_sleep);
         maybe_shrink_map(&mut self.blocked_urls);
         maybe_shrink_map(&mut self.blocked_network_by_tab);
@@ -2759,7 +2765,14 @@ impl Browser {
             && !self.tab_errors.contains_key(&tab)
             && !self.engine_errors.contains(&tab)
         {
-            self.storage.send(Job::SetTitle { url: t.url.clone(), title: title.to_string() });
+            if self.titles.changed(tab, &t.url, title, Instant::now()) {
+                self.storage.send(Job::SetTitle { url: t.url.clone(), title: title.to_string() });
+                self.mark_changed();
+            } else {
+                // The session takes it with the history: see `tick`.
+                self.chrome_dirty = true;
+            }
+            return;
         }
         self.mark_changed();
     }
@@ -5440,6 +5453,15 @@ impl Browser {
             push_deadline(next);
         }
 
+        let (titles, next) = self.titles.due(now);
+        for (url, title) in titles {
+            self.storage.send(Job::SetTitle { url, title });
+            self.session_dirty = true;
+        }
+        if let Some(next) = next {
+            push_deadline(next);
+        }
+
         if self.session_dirty && self.storage_policy.allows_session_write() {
             let save_at = self.last_session_save + SESSION_SAVE_DELAY;
             if now >= save_at {
@@ -5450,10 +5472,11 @@ impl Browser {
         }
 
         if !self.is_private() {
-            self.record_energy_elapsed(now);
+            // The time with the Energy Saver on is no reason to write: it goes with the rest.
             if self.stats.is_dirty() {
                 let flush_at = self.last_stats_flush + STATS_FLUSH_INTERVAL;
                 if now >= flush_at {
+                    self.record_energy_elapsed(now);
                     self.flush_stats(now);
                 } else {
                     push_deadline(flush_at);

@@ -1669,9 +1669,20 @@ fn spare_unread(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Write `bytes` to a file of the profile atomically. Only the owner may read it.
+/// Whether the file has just these bytes. Reading them back comes from the memory of the system; the
+/// write that it saves goes to the disk, and waits for it.
+fn holds(path: &Path, bytes: &[u8]) -> bool {
+    fs::metadata(path).is_ok_and(|file| file.len() == bytes.len() as u64)
+        && fs::read(path).is_ok_and(|there| there == bytes)
+}
+
+/// Write `bytes` to a file of the profile atomically, unless it has them already. Only the owner may
+/// read it.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     spare_unread(path)?;
+    if holds(path, bytes) {
+        return Ok(());
+    }
     let dir = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
     crate::owner_only::create_dir(dir)?;
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("data");
@@ -2326,6 +2337,24 @@ mod tests {
         // No temp files left behind.
         let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap()).unwrap().collect();
         assert_eq!(leftovers.len(), 1);
+    }
+
+    #[test]
+    fn the_same_content_is_not_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE);
+        write_atomic(&path, b"one").unwrap();
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let set_back = || fs::File::options().write(true).open(&path).unwrap().set_modified(long_ago).unwrap();
+        let written = || fs::metadata(&path).unwrap().modified().unwrap() > long_ago + std::time::Duration::from_secs(60);
+        set_back();
+        write_atomic(&path, b"one").unwrap();
+        assert!(!written(), "nothing changed");
+        write_atomic(&path, b"two").unwrap();
+        assert!(written() && fs::read(&path).unwrap() == b"two", "the same length, other bytes");
+        fs::remove_file(&path).unwrap();
+        write_atomic(&path, b"two").unwrap();
+        assert!(path.exists(), "a file that somebody removed comes back");
     }
 
     #[test]
