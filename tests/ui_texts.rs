@@ -96,7 +96,9 @@ fn every_text_that_is_asked_for_exists() {
 /// The files of the packages have texts of their own, and a new language is easily forgotten there.
 #[test]
 fn the_packages_speak_each_language() {
-    let read = |file: &str| fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging").join(file)).unwrap();
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging");
+    // On Windows Git may write its own line ends.
+    let read = |file: &str| fs::read_to_string(folder.join(file)).unwrap().replace('\r', "");
     let (entry, start, app) = (read("linux/gunwale.desktop"), read("linux/AppRun"), read("macos/build_app.sh"));
     for (code, _) in i18n::available_languages() {
         assert!(app.contains(&format!("\nusage_texts {code} \"")), "{code}: build_app.sh");
