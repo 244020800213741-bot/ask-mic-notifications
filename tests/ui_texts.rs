@@ -108,7 +108,7 @@ fn the_packages_speak_each_language() {
     }
     // Each language of the start script has every text.
     let languages = i18n::available_languages().len();
-    for text in ["title", "engine", "with_command", "with_any", "missing", "old"] {
+    for text in ["title", "engine", "library", "with_command", "with_any", "missing", "old"] {
         assert_eq!(start.matches(&format!("\n    {text}=\"")).count(), languages, "{text}");
     }
 }

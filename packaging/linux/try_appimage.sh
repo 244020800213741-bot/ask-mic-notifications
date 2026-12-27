@@ -40,6 +40,7 @@ say "Without the engine"
 CODE=$?
 cat "${OUT}/bare.log"
 check "it ends at once, as a program that can't start (${CODE})" test "${CODE}" = 127
+ldd "${TRY}/squashfs-root/usr/bin/gunwale" 2>&1 | grep 'version'
 if grep -q GLIBC_ "${OUT}/bare.log"; then
   echo "result: this system is too old for the file"
   exit "${FAILED}"
@@ -84,7 +85,7 @@ case "${COMMAND}" in
 esac
 check "the command works" sh -c "{ ${TRIED}; } >>'${OUT}/packages.log' 2>&1 || { tail -n 15 '${OUT}/packages.log'; false; }"
 "${RUN}" --version 2>&1 | tee "${OUT}/version.log"
-check "the program starts" grep -qiE '^gunwale.* [0-9]+\.' "${OUT}/version.log"
+check "the program starts" grep -qE '^Gunwale [0-9]+\.[0-9]+\.[0-9]+' "${OUT}/version.log"
 echo "The look at the libraries takes:"
 time (LC_ALL=C ldd "${TRY}/squashfs-root/usr/bin/gunwale" >/dev/null)
 if ! command -v pacman >/dev/null; then exit "${FAILED}"; fi

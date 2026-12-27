@@ -146,7 +146,7 @@ Priority: optional
 Architecture: ${ARCH}
 Maintainer: Gunwale Contributors <https://github.com/Hansolox80/gunwale>
 Homepage: https://github.com/Hansolox80/gunwale
-Depends: libwebkit2gtk-4.1-0, libgtk-3-0, libsoup-3.0-0, gstreamer1.0-libav
+Depends: libwebkit2gtk-4.1-0, libgtk-3-0, libsoup-3.0-0, libssl3t64 | libssl3, gstreamer1.0-libav
 Provides: www-browser, x-www-browser
 Installed-Size: ${INSTALLED_SIZE}
 Description: Lightweight, minimalist desktop web browser
