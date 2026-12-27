@@ -251,6 +251,7 @@ fn main() {
                     if answer.is_some() && there && page.can_go_back().unwrap_or(false) {
                         check("an address that a page gives itself is told, and that it can go back", "", "");
                         snapshot(page, &mut check);
+                        protected_video(page, &mut check);
                         app = None;
                         *flow = ControlFlow::ExitWithCode(check("every step ran", "", "").min(1));
                     }
@@ -663,6 +664,41 @@ fn snapshot(view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
         !has("<script"),
     ];
     check("with its text, style, picture and links, and without scripts", &format!("{kept:?}"), "[true, true, true, true, true]");
+}
+
+/// Which key systems the engine has for films that sites protect. Windows has to give keys for
+/// Widevine: 1.0-b7.1 switched it off with `--disable-component-update`, and Netflix answered
+/// D7701-1003. What WebKit offers depends on the system, so there it is only written down.
+fn protected_video(view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
+    const ASK: &str = r#"window.keySystems = '';
+(async () => {
+  const video = [{ contentType: 'video/mp4;codecs="avc1.42E01E"' }];
+  const said = [];
+  for (const name of ['com.widevine.alpha', 'com.microsoft.playready', 'com.apple.fps', 'org.w3.clearkey']) {
+    let answer = 'keys';
+    try {
+      const kinds = [{ initDataTypes: ['cenc', 'sinf', 'keyids'], videoCapabilities: video }];
+      await (await navigator.requestMediaKeySystemAccess(name, kinds)).createMediaKeys();
+    } catch (e) { answer = navigator.requestMediaKeySystemAccess ? e.name : 'no such interface'; }
+    said.push(name + ': ' + answer);
+  }
+  window.keySystems = said.join(', ');
+})()"#;
+    view.evaluate_script(ASK).expect("the page runs scripts");
+    let said = Rc::new(RefCell::new(String::new()));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while said.borrow().len() < 3 && Instant::now() < deadline {
+        let soon = Instant::now() + Duration::from_millis(200);
+        wait_for(Duration::from_secs(1), || Instant::now() > soon);
+        let (tell, told) = std::sync::mpsc::channel();
+        view.evaluate_script_with_callback("window.keySystems", move |answer| drop(tell.send(answer))).expect("the page runs scripts");
+        wait_for(Duration::from_secs(2), || told.try_recv().map(|answer| said.replace(answer)).is_ok());
+    }
+    println!("engine: protected films - {}", said.borrow());
+    if cfg!(windows) {
+        let has = if said.borrow().contains("com.widevine.alpha: keys") { "keys".to_string() } else { said.borrow().clone() };
+        check("protected films get keys from Widevine", &has, "keys");
+    }
 }
 
 /// The sidebar opens over a page: the part under it is neither seen nor gets the pointer, and the page

@@ -172,7 +172,10 @@ const fn colorref(r: u8, g: u8, b: u8) -> u32 {
 /// * no translate/shopping/sidebar/collections/discover/media-router helpers
 ///   and no spare renderer kept warm,
 /// * no background networking, crash reporting, domain reliability, sync,
-///   component updates, default apps/extensions, or `<a ping>`,
+///   default apps/extensions, or `<a ping>`,
+/// * no component updates: the first check would come after a year of running. Never
+///   `--disable-component-update`: with it the engine doesn't register the Widevine that Windows
+///   already has in the engine's folder, and Netflix answers with the error D7701-1003,
 /// * no reload of an error page 1 s later: ours takes its place.
 ///
 /// [`browser_args`] adds what depends on the settings.
@@ -180,7 +183,7 @@ const DEFAULT_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,\
 msEdgeTranslate,Translate,SpareRendererForSitePerProcess,msShoppingTrigger,\
 msEdgeCollections,msEdgeSidebarV2,msEdgeDiscover,OptimizationHints,MediaRouter,DialMediaRouteProvider,\
 InterestFeedContentSuggestions,AutofillServerCommunication,HeavyAdIntervention{smart_screen} \
---disable-background-networking --disable-component-update --disable-sync --no-pings \
+--disable-background-networking --component-updater=initial-delay=31536000,disable-pings --disable-sync --no-pings \
 --disable-breakpad --disable-crash-reporter --disable-domain-reliability \
 --no-first-run --disable-default-apps --disable-extensions \
 --disable-speech-api --disable-auto-reload";
@@ -3295,6 +3298,15 @@ mod tests {
         assert!(!on.contains("SmartScreen") && !on.contains("phishing"), "{on}");
         for args in [off, on] {
             assert!(!args.contains(['{', '}']) && args.matches("--disable-features").count() == 1, "{args}");
+        }
+    }
+
+    #[test]
+    fn the_engine_keeps_its_widevine_and_still_downloads_no_components() {
+        for share_sites in [false, true] {
+            let args = browser_args(EngineSwitches { share_sites, ..USUAL });
+            assert!(!args.contains("--disable-component-update"), "Netflix needs what it switches off: {args}");
+            assert!(args.contains(" --component-updater=initial-delay=31536000,disable-pings "), "{args}");
         }
     }
 
