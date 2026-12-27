@@ -1432,6 +1432,62 @@ fn apply_hw_accel_policy(wv: &webkit2gtk::WebView) {
     }
 }
 
+/// Without compositing, the first animation between two states of a page (`startViewTransition`)
+/// or between two pages (`@view-transition`) ends the whole browser, because WebKit has nothing to
+/// draw it with: <https://bugs.webkit.org/show_bug.cgi?id=324730>. Without them pages just change.
+fn keep_view_transitions_out(settings: &webkit2gtk::Settings) {
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    type New = unsafe extern "C" fn() -> *mut c_void;
+    type Length = unsafe extern "C" fn(*mut c_void) -> usize;
+    type Get = unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void;
+    type Name = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+    type Set = unsafe extern "C" fn(*mut webkit2gtk::ffi::WebKitSettings, *mut c_void, glib::ffi::gboolean);
+    type Free = unsafe extern "C" fn(*mut c_void);
+    let without = ["WEBKIT_DISABLE_COMPOSITING_MODE", "WEBKIT_DISABLE_DMABUF_RENDERER"];
+    if !without.iter().any(|name| std::env::var_os(name).is_some()) {
+        return;
+    }
+    // SAFETY: WebKitGTK has these functions, with these signatures, since 2.42. They are looked up
+    // so that the program still starts with an older one. The list is freed once, at the end, and
+    // nothing of it is kept.
+    unsafe {
+        let functions = [
+            c"webkit_settings_get_all_features",
+            c"webkit_feature_list_get_length",
+            c"webkit_feature_list_get",
+            c"webkit_feature_get_identifier",
+            c"webkit_settings_set_feature_enabled",
+            c"webkit_feature_list_unref",
+        ]
+        .map(|name| dlsym(std::ptr::null_mut(), name.as_ptr()));
+        if functions.iter().any(|function| function.is_null()) {
+            return;
+        }
+        let [new, length, get, name, set, free] = functions;
+        let new: New = std::mem::transmute(new);
+        let length: Length = std::mem::transmute(length);
+        let get: Get = std::mem::transmute(get);
+        let name: Name = std::mem::transmute(name);
+        let set: Set = std::mem::transmute(set);
+        let free: Free = std::mem::transmute(free);
+        let features = new();
+        if features.is_null() {
+            return;
+        }
+        for feature in (0..length(features)).map(|index| get(features, index)) {
+            let name = name(feature);
+            if !name.is_null()
+                && [c"ViewTransitions", c"CrossDocumentViewTransitions"].contains(&CStr::from_ptr(name))
+            {
+                set(settings.as_ptr(), feature, glib::ffi::GFALSE);
+            }
+        }
+        free(features);
+    }
+}
+
 /// Lean per-tab settings: no legacy storage APIs, no hyperlink auditing pings,
 /// on-demand hardware compositing, and native WebGL/WebRTC privacy toggles.
 fn tune_settings(wv: &webkit2gtk::WebView, options: Option<EngineOptions>) {
@@ -1442,6 +1498,7 @@ fn tune_settings(wv: &webkit2gtk::WebView, options: Option<EngineOptions>) {
         settings.set_enable_html5_database(options.is_some_and(|opts| opts.site_databases));
         settings.set_enable_offline_web_application_cache(false);
         settings.set_enable_smooth_scrolling(true);
+        keep_view_transitions_out(&settings);
         if let Some(opts) = options {
             settings.set_enable_webgl(!opts.block_webgl);
             settings.set_enable_webrtc(!opts.webrtc_ip_protection);
