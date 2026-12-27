@@ -1232,6 +1232,9 @@ impl Engine {
         extend_page_menu(Rc::clone(&hooks.text));
         let wv = view.webview();
         let wk_ref: &WKWebView = &wv;
+        // A page opens windows only after a click or a key. On macOS WebKit asks the program for that.
+        // SAFETY: called on the main thread on a live WKWebView, whose preferences these are.
+        unsafe { wk_ref.configuration().preferences().setJavaScriptCanOpenWindowsAutomatically(false) };
         super::macos_loads::watch(wk_ref, &hooks);
         let manager = view.manager();
         let initial_url = MacFilterState::current_url(wk_ref);

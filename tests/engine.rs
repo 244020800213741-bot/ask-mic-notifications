@@ -588,8 +588,11 @@ fn clearing(engine: &Engine, view: &WebView, check: &mut dyn FnMut(&str, &str, &
     check("clearing the whole profile changes no choice of the browser", &choices(), &before);
 }
 
-/// The card of a tab says what its process takes and shows its page. The number was missing on all
-/// three systems until 1.0-b8, and nothing said so.
+thread_local! {
+    /// The windows that pages wanted to open and that the engine let through.
+    static WINDOWS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
 /// A page as a tab has it, with everything that the engine gets for one.
 fn page_of_a_tab(
     engine: &Engine,
@@ -606,7 +609,10 @@ fn page_of_a_tab(
             size: LogicalSize::new(800, 600).into(),
         })
         .with_html(PAGE)
-        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_new_window_req_handler(|url, _| {
+            WINDOWS.with_borrow_mut(|all| all.push(url));
+            NewWindowResponse::Deny
+        })
         .with_on_page_load_handler(move |event, _| {
             if matches!(event, wry::PageLoadEvent::Finished) {
                 tell.send(()).unwrap_or_default();
@@ -618,6 +624,8 @@ fn page_of_a_tab(
     page
 }
 
+/// The card of a tab says what its process takes and shows its page. The number was missing on all
+/// three systems until 1.0-b8, and nothing said so.
 fn tab_card(view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
     let (tell, told) = std::sync::mpsc::channel();
     platform::tab_memory(view, false, Box::new(move |memory| tell.send(memory).expect("the test waits")));
@@ -776,6 +784,7 @@ fn ads(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&str, 
 
     let stopped: Rc<RefCell<Vec<String>>> = Rc::default();
     let into = Rc::clone(&stopped);
+    WINDOWS.take();
     let mut hooks = failure_hooks(Told::default(), |_| {});
     hooks.block = Rc::new(|url, _, _| Some(url.contains("/ad/")));
     hooks.signal = Rc::new(move |signal| {
@@ -805,6 +814,11 @@ fn ads(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&str, 
     } else {
         wait_for(Duration::from_secs(10), || asked.lock().expect("the list").iter().any(|place| place == "/ad/inner"));
         wait_for(Duration::from_secs(1), || false);
+        check("a page opens no window by itself", &WINDOWS.take().join(" "), "");
+        // WebKit takes a script of ours for a gesture of the person.
+        view.evaluate_script("open('/ours')").expect("the page runs scripts");
+        wait_for(Duration::from_secs(5), || WINDOWS.with_borrow(|all| !all.is_empty()));
+        check("but it does after a gesture", &WINDOWS.take().join(" "), &format!("{address}/ours"));
     }
     view.evaluate_script(&hide_boxes(&ads)).expect("the page runs scripts");
     let (sent, told) = std::sync::mpsc::channel();
