@@ -21,8 +21,7 @@
     availableEnergyModes: ["off", "always"],
     autostartEnabled: false,
     autostartBlocked: false,
-    adblockSources: [],
-    adblockRuleCount: 0,
+    adblockLists: { inUse: [], missing: [], rules: 0 },
     wallpaperUrl: null,
     latestImportBatch: null,
     restartRequired: [],
@@ -1865,7 +1864,7 @@
   SECTIONS.privacy = function () {
     var rules = $("adblock-custom-rules");
     var clearError = false;
-    var listStatus = ""; // "" | updating | updated | upToDate | updateError
+    var listResult = ""; // of the last check: "" | updated | upToDate | updatedPartly | updateError
 
     // Filter lists
     rules.addEventListener("input", function () {
@@ -1873,31 +1872,35 @@
       config.adblock.customRules = rules.value;
       save(400);
     });
-    onClick("update-adblock-lists", function () {
-      listStatus = "updating";
-      renderLists();
-      MB.send({ cmd: "updateAdblockLists" });
-    });
-    handlers.adblockUpdateStatus = function (msg) {
-      if (typeof msg.ruleCount === "number") state.adblockRuleCount = msg.ruleCount;
-      listStatus = msg.status === "updated" || msg.status === "upToDate" ? msg.status : "updateError";
+    onClick("update-adblock-lists", function () { MB.send({ cmd: "updateAdblockLists" }); });
+    handlers.adblockLists = function (msg) {
+      state.adblockLists = msg.lists;
+      listResult = msg.lists.checking ? "" : msg.result || listResult;
       renderLists();
     };
 
     function renderLists() {
-      var names = state.adblockSources.map(function (s) { return s.name; }).filter(Boolean).join(", ");
+      var lists = state.adblockLists;
+      var rules = lists.rules.toLocaleString(MB.meta.language || undefined);
       setText($("adblock-in-use"), [
-        names,
-        state.adblockRuleCount
-          ? MB.t("settings.adblock.ruleCount", { count: state.adblockRuleCount.toLocaleString(MB.meta.language || undefined) })
-          : "",
+        lists.inUse.join(", ") || MB.t("settings.adblock.onlyBuiltIn"),
+        lists.rules ? MB.t("settings.adblock.ruleCount", { count: rules }) : "",
       ].filter(Boolean).join(". "));
+      var missing = $("adblock-missing");
+      var lines = lists.missing.map(function (list) {
+        return MB.t("settings.adblock." + (list.kept ? "listOld" : "listMissing"), { name: list.name }) +
+          " " + MB.t("settings.adblock.reasons." + list.reason);
+      });
+      if (lines.length && lists.triesAgain) lines.push(MB.t("settings.adblock.triesAgain"));
+      missing.replaceChildren.apply(missing, lines.map(function (line) { return el("div", "", line); }));
+      missing.hidden = !lines.length;
+      var status = lists.checking ? "updating" : listResult;
       setStatus(
         $("adblock-update-status"),
-        listStatus ? MB.t("settings.adblock." + listStatus) : "",
-        listStatus === "updateError" ? "error" : listStatus === "updated" ? "ok" : ""
+        status ? MB.t("settings.adblock." + status) : "",
+        status === "updateError" || status === "updatedPartly" ? "error" : status === "updated" ? "ok" : ""
       );
-      $("update-adblock-lists").disabled = listStatus === "updating";
+      $("update-adblock-lists").disabled = !!lists.checking;
     }
 
     function renderAllowedSites() {

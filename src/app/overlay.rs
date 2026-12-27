@@ -679,6 +679,7 @@ impl Browser {
                     "blockedNetwork": self.blocked_network_by_tab.get(&active.id).copied().unwrap_or(0),
                     "blockedCosmetic": self.blocked_cosmetic_by_tab.get(&active.id).copied().unwrap_or(0),
                     "blockedTotal": self.adblock.blocked_count(),
+                    "listsMissing": self.lists_are_missing(),
                     "protections": {
                         "resistFingerprinting": p.resist_fingerprinting,
                         "blockWebgl": p.block_webgl,

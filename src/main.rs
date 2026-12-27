@@ -537,7 +537,7 @@ fn event_window_id(event: &UserEvent) -> Option<WindowId> {
         | UserEvent::MigrationProgress { window, .. }
         | UserEvent::MigrationPreview { window, .. }
         | UserEvent::AdblockLoaded { window }
-        | UserEvent::AdblockUpdated { window, .. }
+        | UserEvent::ListsChecked { window, .. }
         | UserEvent::DiagnosticsReady { window, .. }
         | UserEvent::DeferredNavigationAbort { window, .. }
         | UserEvent::UninstallStarted { window, .. }

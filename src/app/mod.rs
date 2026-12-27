@@ -18,6 +18,7 @@
 //! * `timemachine.rs` — snapshots of pages and sessions;
 //! * `windows.rs` — what several normal windows have in common.
 
+mod lists;
 mod overlay;
 mod pages;
 mod render;
@@ -39,7 +40,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 use tao::window::{Fullscreen, WindowId};
 
-use crate::adblock::{self, AdBlocker, ListUpdateResult};
+use crate::adblock::{self, AdBlockTier, AdBlocker};
 use crate::autofill;
 use crate::branding;
 use crate::config::{
@@ -407,10 +408,11 @@ pub enum UserEvent {
     AdblockLoaded {
         window: WindowId,
     },
-    AdblockUpdated {
+    /// The filter lists of `tier` were asked for.
+    ListsChecked {
         window: WindowId,
-        reply: Option<(TabId, Capability)>,
-        result: Result<ListUpdateResult, String>,
+        tier: AdBlockTier,
+        checked: crate::filter_lists::Checked,
     },
     /// On-demand network diagnostics finished for the native error page.
     DiagnosticsReady {
@@ -637,8 +639,7 @@ pub struct Browser {
     /// The next start restores the tabs, whatever the startup preference says.
     restarting: bool,
     restart_helper: Option<update_install::Helper>,
-    /// Deferred weekly AdBlock list update check.
-    pending_adblock_update: Option<Instant>,
+    lists: lists::Lists,
     /// Pages that finished loading before the blocker had its rules.
     unhidden: HashSet<TabId>,
     settling: HashMap<TabId, Settling>,
@@ -1022,11 +1023,6 @@ impl Browser {
         } else {
             UserScriptStore::load_lazy(&paths.userscripts_file())
         };
-        let pending_adblock_update = if leads && !is_private && adblock::should_auto_update(&config.adblock, unix_now()) {
-            Some(now + Duration::from_secs(updater::STARTUP_DELAY_SECS + 5))
-        } else {
-            None
-        };
         let notes_text = if !is_private && config.new_tab.show_notes {
             std::fs::read_to_string(paths.notes_file()).unwrap_or_default()
         } else {
@@ -1117,7 +1113,7 @@ impl Browser {
             updates: Updates::default(),
             restarting: false,
             restart_helper: None,
-            pending_adblock_update,
+            lists: lists::Lists::default(),
             unhidden: HashSet::new(),
             settling: HashMap::new(),
             overlay: OverlayState::default(),
@@ -1140,6 +1136,7 @@ impl Browser {
         browser.show_wallpaper();
         browser.open_first_tabs(session, launch_urls);
         browser.start_updates();
+        browser.start_lists();
         if !is_private {
             browser.query(QueryTarget::Startup, Query::ZoomLevels);
             browser.query(QueryTarget::BookmarkCache, Query::Bookmarks { text: String::new() });
@@ -2829,9 +2826,7 @@ impl Browser {
                 self.on_migration_preview(tab, cap, preview);
             }
             UserEvent::AdblockLoaded { .. } => self.on_adblock_loaded(),
-            UserEvent::AdblockUpdated { reply, result, .. } => {
-                self.on_adblock_updated(reply, result);
-            }
+            UserEvent::ListsChecked { tier, checked, .. } => self.on_lists_checked(tier, checked),
             UserEvent::DiagnosticsReady { tab, url, payload, .. } => {
                 // The tab may show the error of another address by now.
                 if self.tab_errors.get(&tab).is_some_and(|e| e.url == url) {
@@ -4159,9 +4154,7 @@ impl Browser {
                     self.undo_import_batch(id, cap, &batch_id);
                 }
             }
-            IpcMessage::UpdateAdblockLists => {
-                self.start_adblock_list_update(source_tab.map(|t| (t, cap)));
-            }
+            IpcMessage::UpdateAdblockLists => self.check_lists(true),
             IpcMessage::OpenDefaultApps => {
                 let ok = platform::open_default_apps_settings();
                 if let Some(id) = source_tab {
@@ -5359,15 +5352,15 @@ impl Browser {
     // Preferences
     // ------------------------------------------------------------------
 
-    fn apply_config(&mut self, next: Config) {
+    /// What the person chose. What the browser keeps there for itself stays as it is.
+    fn apply_config(&mut self, mut next: Config) {
+        next.updates = self.config.updates.accept_choices(&next.updates);
+        next.adblock = self.config.adblock.accept_choices(&next.adblock);
         self.take_config(next, true);
     }
 
     /// `own`: changed in this window, which saves them. Otherwise another window did.
     fn take_config(&mut self, mut next: Config, own: bool) {
-        if own {
-            next.updates = self.config.updates.accept_choices(&next.updates);
-        }
         next.new_tab.has_wallpaper = !self.is_private() && self.paths.wallpaper().exists();
         if self.is_private() {
             // They are the same in every window.
@@ -5386,23 +5379,14 @@ impl Browser {
             || next.performance.energy_saver != self.config.performance.energy_saver;
         let lang_changed = next.language != self.config.language;
         let keys_changed = next.shortcuts != self.config.shortcuts;
-        let filters_changed =
-            next.adblock != self.config.adblock || next.privacy.paused_sites != self.config.privacy.paused_sites;
+        let filters_changed = next.adblock.rule_key_differs(&self.config.adblock)
+            || next.privacy.paused_sites != self.config.privacy.paused_sites;
         let notes_turned_on = next.new_tab.show_notes && !self.config.new_tab.show_notes;
         let tier = next.adblock.tier;
-        let tier_rules = self.paths.filters_dir().join(adblock::tier_rules_filename(tier));
-        // Lists picked for the first time are not on disk yet: do not wait for the weekly update.
-        if (tier != self.config.adblock.tier || (next.adblock.enabled && !self.config.adblock.enabled))
-            && next.adblock.enabled
-            && next.adblock.auto_update_lists
-            && self.leads
-            && !self.is_private()
-            && !tier_rules.is_file()
-        {
-            self.pending_adblock_update = Some(Instant::now());
-        }
+        let lists_choice = |blocker: &adblock::AdBlockConfig| (blocker.tier, blocker.enabled, blocker.auto_update_lists);
+        let lists_choice_changed = lists_choice(&next.adblock) != lists_choice(&self.config.adblock);
         self.adblock.set_cache_path(self.paths.filters_dir().join(adblock::tier_snapshot_filename(tier)));
-        self.adblock.set_override_rules_path(tier_rules);
+        self.adblock.set_override_rules_path(self.paths.filters_dir().join(adblock::tier_rules_filename(tier)));
         self.adblock.configure(&next.adblock, &next.privacy.paused_sites);
         let video_script = |c: &Config| video_ads::script(self.video_mark, &c.adblock, &c.privacy.paused_sites);
         let video_ads = video_script(&next);
@@ -5430,6 +5414,9 @@ impl Browser {
         let picture = |prefs: &NewTabPrefs| (prefs.has_wallpaper, prefs.image_blur);
         let picture_changed = picture(&next.new_tab) != picture(&self.config.new_tab);
         self.config = next;
+        if lists_choice_changed {
+            self.other_lists();
+        }
         if !self.shows_card_pictures() {
             self.cards.clear();
         }
@@ -5671,13 +5658,8 @@ impl Browser {
             push_deadline(at);
         }
 
-        if let Some(ad_at) = self.pending_adblock_update {
-            if now >= ad_at {
-                self.pending_adblock_update = None;
-                self.start_adblock_list_update(None);
-            } else {
-                push_deadline(ad_at);
-            }
+        if let Some(at) = self.tick_lists(now) {
+            push_deadline(at);
         }
 
         deadline

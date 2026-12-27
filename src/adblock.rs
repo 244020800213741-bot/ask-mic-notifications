@@ -34,10 +34,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
-use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::filter_lists::{self, MissingList};
 use crate::public_suffix;
 
 const SECTION_ADS_MARKER: &str = "! === SECTION: ADS ===";
@@ -98,32 +99,16 @@ const COMPACT_TRACKER_RULES: &str = "\
 /1x1.gif?$image,third-party
 ";
 
-/// Minimum interval between automatic filter-list update checks (1 week).
-pub const RULES_UPDATE_INTERVAL_SECS: i64 = 7 * 24 * 3600;
-
 /// Hiding rules in one style sheet. The public lists have about 1,500 for every page, which take 8 ms
 /// once in a page of 6,000 elements (WebView2). The ones for a class or an id are 54,000: only
 /// those whose names are in the page go there.
 pub const MAX_COSMETIC_SELECTORS: usize = 3_000;
-
-/// Maximum size accepted when downloading a single remote filter-list update (8 MiB).
-pub const MAX_LIST_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024;
-
-/// Maximum size accepted for a merged multi-source tier cache file on disk (24 MiB).
-const MAX_MERGED_RULES_BYTES: u64 = 24 * 1024 * 1024;
 
 /// Maximum size retained from user-supplied custom rules (256 KiB).
 pub const MAX_CUSTOM_RULES_BYTES: usize = 256 * 1024;
 
 /// Duration of a one-time temporary host bypass triggered from `gunwale://error`.
 pub const TEMP_ALLOW_DURATION: Duration = Duration::from_secs(30);
-
-/// Characters percent-encoded when packing per-source ETags into a composite string.
-const ETAG_ENCODE_SET: &AsciiSet = &CONTROLS.add(b';').add(b'=').add(b'%').add(b'|');
-
-const SOURCE_START_PREFIX: &str = "! === GUNWALE_SOURCE_START: ";
-const SOURCE_END_PREFIX: &str = "! === GUNWALE_SOURCE_END: ";
-const SOURCE_MARKER_SUFFIX: &str = " ===";
 
 /// Magic/version header for serialized [`RuleEngine`] snapshots.
 const SNAPSHOT_MAGIC: &[u8; 4] = b"MBAB";
@@ -215,68 +200,6 @@ pub enum AdBlockTier {
     Full,
 }
 
-/// Metadata for a curated public Adblock Plus / uBlock filter list source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PublicFilterSource {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub url: &'static str,
-    pub license: &'static str,
-    pub min_tier: AdBlockTier,
-}
-
-/// Catalog of curated public filter lists available for tier updates.
-pub const PUBLIC_FILTER_SOURCES: &[PublicFilterSource] = &[
-    PublicFilterSource {
-        id: "peter-lowe",
-        name: "Peter Lowe's Ad and Tracking Server List",
-        url: "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext",
-        license: "Permissive (pgl.yoyo.org)",
-        min_tier: AdBlockTier::Compact,
-    },
-    PublicFilterSource {
-        id: "easylist",
-        name: "EasyList",
-        url: "https://easylist.to/easylist/easylist.txt",
-        license: "GPL-3.0 / CC BY-SA 3.0",
-        min_tier: AdBlockTier::Balanced,
-    },
-    PublicFilterSource {
-        id: "easyprivacy",
-        name: "EasyPrivacy",
-        url: "https://easylist.to/easylist/easyprivacy.txt",
-        license: "GPL-3.0 / CC BY-SA 3.0",
-        min_tier: AdBlockTier::Balanced,
-    },
-    PublicFilterSource {
-        id: "ublock-filters",
-        name: "uBlock Origin Filters",
-        url: "https://ublockorigin.github.io/uAssets/filters/filters.txt",
-        license: "GPL-3.0",
-        min_tier: AdBlockTier::Balanced,
-    },
-    PublicFilterSource {
-        id: "easylist-cookie",
-        name: "EasyList Cookie",
-        url: "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt",
-        license: "GPL-3.0 / CC BY-SA 3.0",
-        min_tier: AdBlockTier::Full,
-    },
-    PublicFilterSource {
-        id: "fanboy-annoyances",
-        name: "Fanboy's Annoyances",
-        url: "https://secure.fanboy.co.nz/fanboy-annoyance.txt",
-        license: "GPL-3.0 / CC BY-SA 3.0",
-        min_tier: AdBlockTier::Full,
-    },
-];
-
-/// Returns the public filter list sources included in `tier`.
-pub fn sources_for_tier(tier: AdBlockTier) -> Vec<&'static PublicFilterSource> {
-    PUBLIC_FILTER_SOURCES.iter().filter(|s| s.min_tier <= tier).collect()
-}
-
 /// Binary snapshot filename for `tier`.
 pub fn tier_snapshot_filename(tier: AdBlockTier) -> &'static str {
     match tier {
@@ -308,8 +231,12 @@ pub struct AdBlockConfig {
     pub cosmetic_hiding: bool,
     pub custom_rules: String,
     pub auto_update_lists: bool,
-    pub last_updated: i64,
-    pub lists_etag: String,
+    /// When all lists of the tier were asked for, in seconds since 1970. 0: not by this version.
+    pub lists_checked: i64,
+    /// Names the content of the file with the lists.
+    pub lists_version: String,
+    /// The lists that didn't come the last time.
+    pub lists_missing: Vec<MissingList>,
 }
 
 impl Default for AdBlockConfig {
@@ -323,8 +250,9 @@ impl Default for AdBlockConfig {
             cosmetic_hiding: true,
             custom_rules: String::new(),
             auto_update_lists: true,
-            last_updated: 0,
-            lists_etag: String::new(),
+            lists_checked: 0,
+            lists_version: String::new(),
+            lists_missing: Vec::new(),
         }
     }
 }
@@ -334,7 +262,21 @@ impl AdBlockConfig {
         self.block_annoyances || self.tier == AdBlockTier::Full
     }
 
-    fn rule_key_differs(&self, other: &Self) -> bool {
+    /// The settings pages send back the whole configuration, as it was when they opened. What the
+    /// checks of the lists wrote since then stays.
+    pub fn accept_choices(&self, from_page: &Self) -> Self {
+        // Another tier is another file: nothing is known about it.
+        let known = if from_page.tier == self.tier { self.clone() } else { Self::default() };
+        Self {
+            lists_checked: known.lists_checked,
+            lists_missing: known.lists_missing,
+            lists_version: self.lists_version.clone(),
+            ..from_page.clone()
+        }
+    }
+
+    /// Whether other rules apply with `other`.
+    pub fn rule_key_differs(&self, other: &Self) -> bool {
         self.enabled != other.enabled
             || self.tier != other.tier
             || self.block_ads != other.block_ads
@@ -342,7 +284,7 @@ impl AdBlockConfig {
             || self.block_annoyances != other.block_annoyances
             || self.cosmetic_hiding != other.cosmetic_hiding
             || self.custom_rules != other.custom_rules
-            || self.lists_etag != other.lists_etag
+            || self.lists_version != other.lists_version
     }
 }
 
@@ -399,15 +341,6 @@ impl ResourceType {
 /// Anything that can decide whether a request should be blocked.
 pub trait ContentFilter {
     fn should_block(&self, url: &str, source_url: &str, kind: ResourceType) -> bool;
-}
-
-/// Result of checking a remote filter-list endpoint for updates.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ListUpdateResult {
-    /// Server returned `304 Not Modified`; local rules are still current.
-    NotModified,
-    /// Server returned a new validated rule list (already persisted atomically).
-    Updated { rules: String, etag: String },
 }
 
 fn strip_http_scheme(raw: &str) -> Option<&str> {
@@ -699,9 +632,9 @@ fn enabled_sources(cfg: &AdBlockConfig, merged: String) -> String {
     let mut out = String::with_capacity(merged.len());
     let mut skipping = false;
     for line in merged.split_inclusive('\n') {
-        if let Some(id) = line.strip_prefix(SOURCE_START_PREFIX) {
-            skipping = !source_enabled(cfg, id.trim_end().trim_end_matches(SOURCE_MARKER_SUFFIX).trim());
-        } else if line.starts_with(SOURCE_END_PREFIX) {
+        if let Some(id) = line.strip_prefix(filter_lists::START) {
+            skipping = !source_enabled(cfg, id.trim_end().trim_end_matches(filter_lists::CLOSE).trim());
+        } else if line.starts_with(filter_lists::END) {
             skipping = false;
         } else if !skipping {
             out.push_str(line);
@@ -713,7 +646,7 @@ fn enabled_sources(cfg: &AdBlockConfig, merged: String) -> String {
 /// Reads downloaded rules, unless the file is missing, too big or not a filter list.
 fn read_rules_file(path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
-    if meta.len() > MAX_MERGED_RULES_BYTES {
+    if meta.len() > filter_lists::MAX_FILE_BYTES {
         return None;
     }
     let text = fs::read_to_string(path).ok()?;
@@ -786,6 +719,30 @@ fn is_plain_css(selector: &str) -> bool {
     open.is_empty() && quote.is_none()
 }
 
+/// Whether the matcher or a style sheet can apply this line of a list. The rules that need a script,
+/// or a file that a request gets in place of its own, would only take memory.
+pub(crate) fn is_usable_rule(line: &str) -> bool {
+    if line.is_empty() || line.starts_with(['!', '[']) {
+        return false;
+    }
+    // As the matcher tells the two kinds apart: `site##what to hide`, or an address.
+    if !line.starts_with('|') && !line.starts_with("@@|")
+        && let Some((_, rest)) = line.split_once('#')
+        && let Some(end) = rest.bytes().take(4).position(|b| b == b'#')
+    {
+        let (mark, hidden) = (&rest[..end], &rest[end + 1..]);
+        return matches!(mark, "" | "@" | "?" | "@?") && !hidden.starts_with(['+', '^']) && is_plain_css(hidden);
+    }
+    let Some((_, options)) = line.rsplit_once('$') else { return true };
+    let mut files = options.split(',').filter_map(|option| option.strip_prefix("redirect"));
+    // An empty file and a refusal are the same for most pages. A player that waits for a script isn't
+    // helped by either: it plays with its ads.
+    files.all(|file| file.strip_prefix('=').is_some_and(|name| EMPTY_FILES.iter().any(|empty| name.starts_with(empty))))
+}
+
+/// How the lists call files with nothing in them.
+const EMPTY_FILES: [&str; 7] = ["noop", "empty", "none", "1x1", "2x2", "3x2", "32x32"];
+
 const HIDE: &str = " { display: none !important; }\n";
 
 /// The classes (`.`) or ids (`#`) that the built-in list hides on every site.
@@ -811,7 +768,7 @@ fn format_cosmetic_css(selectors: impl IntoIterator<Item = String>) -> Option<(S
     Some((css, clean.len()))
 }
 
-fn write_bytes_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_bytes_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1363,7 +1320,7 @@ fn fix_separators(rule: &str, url_filter: &mut String) {
 
 /// Size and time of the downloaded lists, unless they are missing or too big.
 fn lists_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
-    let meta = fs::metadata(path).ok().filter(|m| m.len() <= MAX_MERGED_RULES_BYTES)?;
+    let meta = fs::metadata(path).ok().filter(|m| m.len() <= filter_lists::MAX_FILE_BYTES)?;
     Some((meta.len(), meta.modified().ok()))
 }
 
@@ -1384,29 +1341,6 @@ pub fn fingerprint(rules: &str) -> String {
     format!("mb-{:016x}", h.finish())
 }
 
-/// Returns `true` when automatic list updates are enabled and due (weekly).
-pub fn should_auto_update(cfg: &AdBlockConfig, now: i64) -> bool {
-    cfg.enabled
-        && cfg.auto_update_lists
-        && (cfg.last_updated <= 0 || now.saturating_sub(cfg.last_updated) >= RULES_UPDATE_INTERVAL_SECS)
-}
-
-fn validate_update_url(raw: &str) -> Result<(), String> {
-    let url = Url::parse(raw).map_err(|e| format!("invalid filter list URL: {e}"))?;
-    match url.scheme() {
-        "https" => Ok(()),
-        "http" => {
-            let host = url.host_str().unwrap_or("");
-            if matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
-                Ok(())
-            } else {
-                Err("filter list updates require HTTPS".into())
-            }
-        }
-        _ => Err("unsupported filter list URL scheme".into()),
-    }
-}
-
 fn validate_filter_list(text: &str) -> Result<(), String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1424,323 +1358,6 @@ fn validate_filter_list(text: &str) -> Result<(), String> {
         return Err("downloaded filter list contains no rules".into());
     }
     Ok(())
-}
-
-/// Fetches an updated filter list using conditional `If-None-Match` (`ETag`).
-///
-/// Uses a 12s timeout and an 8 MiB response limit. `304 Not Modified` returns
-/// [`ListUpdateResult::NotModified`] without rewriting `cache_path`. Validated
-/// updates are persisted atomically to `cache_path`.
-pub fn update_rules_blocking(url: &str, etag: &str, cache_path: &Path) -> Result<ListUpdateResult, String> {
-    validate_update_url(url)?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::NativeTls)
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .https_only(!cfg!(test))
-        .timeout_global(Some(Duration::from_secs(12)))
-        .timeout_connect(Some(Duration::from_secs(5)))
-        .max_redirects(3)
-        .http_status_as_error(false)
-        .user_agent("Gunwale-AdBlock/1.0")
-        .build()
-        .into();
-
-    let mut req = agent.get(url);
-    let clean_etag = etag.trim();
-    if !clean_etag.is_empty() {
-        req = req.header("If-None-Match", clean_etag);
-    }
-
-    let mut res = req.call().map_err(|e| format!("filter list request failed: {e}"))?;
-    let status = res.status().as_u16();
-    if status == 304 {
-        return Ok(ListUpdateResult::NotModified);
-    }
-    if status != 200 {
-        return Err(format!("unexpected HTTP status {status}"));
-    }
-
-    let new_etag = res
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| v.len() <= 256)
-        .unwrap_or("")
-        .to_string();
-
-    let body = res
-        .body_mut()
-        .with_config()
-        .limit(MAX_LIST_DOWNLOAD_BYTES)
-        .read_to_vec()
-        .map_err(|e| format!("failed to read filter list body: {e}"))?;
-    let text = String::from_utf8(body).map_err(|e| format!("filter list is not valid UTF-8: {e}"))?;
-    validate_filter_list(&text)?;
-    write_bytes_atomic(cache_path, text.as_bytes()).map_err(|e| format!("failed to save filter list: {e}"))?;
-
-    Ok(ListUpdateResult::Updated { rules: text, etag: new_etag })
-}
-
-fn parse_composite_etag(raw: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let trimmed = raw.trim();
-    let body = trimmed.strip_prefix("v1|").unwrap_or(trimmed);
-    for pair in body.split(';') {
-        let Some((id, val)) = pair.split_once('=') else {
-            continue;
-        };
-        let id = id.trim();
-        let val = val.trim();
-        if id.is_empty() || val.is_empty() {
-            continue;
-        }
-        if let Ok(decoded) = percent_decode_str(val).decode_utf8() {
-            let clean = decoded.trim();
-            if !clean.is_empty() && clean.len() <= 256 {
-                map.insert(id.to_string(), clean.to_string());
-            }
-        }
-    }
-    map
-}
-
-fn format_composite_etag(entries: &[(String, String)]) -> String {
-    let parts: Vec<String> = entries
-        .iter()
-        .filter(|(id, val)| !id.is_empty() && !val.is_empty())
-        .map(|(id, val)| format!("{id}={}", utf8_percent_encode(val, ETAG_ENCODE_SET)))
-        .collect();
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!("v1|{}", parts.join(";"))
-    }
-}
-
-fn parse_cached_tier_sections(cache_path: &Path) -> HashMap<String, String> {
-    let mut sections = HashMap::new();
-    let Ok(meta) = fs::metadata(cache_path) else {
-        return sections;
-    };
-    if meta.len() > MAX_MERGED_RULES_BYTES {
-        return sections;
-    }
-    let Ok(content) = fs::read_to_string(cache_path) else {
-        return sections;
-    };
-    let mut current_id: Option<String> = None;
-    let mut buf = String::new();
-    for line in content.lines() {
-        if let Some(rest) = line.strip_prefix(SOURCE_START_PREFIX)
-            && let Some(id) = rest.strip_suffix(SOURCE_MARKER_SUFFIX)
-        {
-            current_id = Some(id.trim().to_string());
-            buf.clear();
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix(SOURCE_END_PREFIX)
-            && let Some(id) = rest.strip_suffix(SOURCE_MARKER_SUFFIX)
-        {
-            if current_id.as_deref() == Some(id.trim()) && !buf.trim().is_empty() {
-                sections.insert(id.trim().to_string(), std::mem::take(&mut buf));
-            }
-            current_id = None;
-            continue;
-        }
-        if current_id.is_some() {
-            buf.push_str(line);
-            buf.push('\n');
-        }
-    }
-    sections
-}
-
-fn sanitize_merged_list_body(raw: &str) -> String {
-    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let mut out = String::with_capacity(stripped.len());
-    for line in stripped.lines() {
-        let trimmed = line.trim();
-        // Skip duplicate ABP header lines when concatenating multiple lists.
-        if trimmed.starts_with("[Adblock") && trimmed.ends_with(']') {
-            continue;
-        }
-        // Avoid accidental marker collisions from untrusted comments.
-        if trimmed.starts_with(SOURCE_START_PREFIX) || trimmed.starts_with(SOURCE_END_PREFIX) {
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
-}
-
-fn update_sources_blocking(
-    sources: &[(&str, &str)],
-    etag: &str,
-    cache_path: &Path,
-) -> Result<ListUpdateResult, String> {
-    if sources.is_empty() {
-        return Err("no filter list sources configured for tier".into());
-    }
-    for &(_, url) in sources {
-        validate_update_url(url)?;
-    }
-
-    let prev_etags = parse_composite_etag(etag);
-    let cached_sections = parse_cached_tier_sections(cache_path);
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::NativeTls)
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .https_only(!cfg!(test))
-        .timeout_global(Some(Duration::from_secs(20)))
-        .timeout_connect(Some(Duration::from_secs(6)))
-        .max_redirects(3)
-        .http_status_as_error(false)
-        .user_agent("Gunwale-AdBlock/1.0")
-        .build()
-        .into();
-
-    let mut any_updated = false;
-    let mut succeeded = 0usize;
-    let mut last_err = String::new();
-    let mut merged = String::from("! Gunwale merged public filter lists\n");
-    let mut new_etags: Vec<(String, String)> = Vec::with_capacity(sources.len());
-
-    for &(id, url) in sources {
-        let cached_body = cached_sections.get(id);
-        let prev_tag = prev_etags.get(id);
-
-        let mut req = agent.get(url);
-        // Only send If-None-Match when we have a cached section to preserve on 304.
-        if cached_body.is_some()
-            && let Some(tag) = prev_tag
-        {
-            req = req.header("If-None-Match", tag.as_str());
-        }
-
-        let fetched = (|| -> Result<Option<(String, String)>, String> {
-            let mut res = req.call().map_err(|e| format!("{id}: request failed: {e}"))?;
-            let status = res.status().as_u16();
-            if status == 304 {
-                return Ok(None);
-            }
-            if status != 200 {
-                return Err(format!("{id}: unexpected HTTP status {status}"));
-            }
-            let resp_etag = res
-                .headers()
-                .get("etag")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|v| v.len() <= 256)
-                .unwrap_or("")
-                .to_string();
-            let body = res
-                .body_mut()
-                .with_config()
-                .limit(MAX_LIST_DOWNLOAD_BYTES)
-                .read_to_vec()
-                .map_err(|e| format!("{id}: failed to read body: {e}"))?;
-            let text = String::from_utf8(body).map_err(|e| format!("{id}: invalid UTF-8: {e}"))?;
-            validate_filter_list(&text).map_err(|e| format!("{id}: {e}"))?;
-            Ok(Some((sanitize_merged_list_body(&text), resp_etag)))
-        })();
-
-        match fetched {
-            Ok(None) => {
-                // 304 Not Modified: keep cached section and prior ETag.
-                if let Some(body) = cached_body {
-                    merged.push_str(SOURCE_START_PREFIX);
-                    merged.push_str(id);
-                    merged.push_str(SOURCE_MARKER_SUFFIX);
-                    merged.push('\n');
-                    merged.push_str(body);
-                    if !body.ends_with('\n') {
-                        merged.push('\n');
-                    }
-                    merged.push_str(SOURCE_END_PREFIX);
-                    merged.push_str(id);
-                    merged.push_str(SOURCE_MARKER_SUFFIX);
-                    merged.push('\n');
-                    if let Some(tag) = prev_tag {
-                        new_etags.push((id.to_string(), tag.clone()));
-                    }
-                    succeeded += 1;
-                }
-            }
-            Ok(Some((body, resp_etag))) => {
-                any_updated = true;
-                succeeded += 1;
-                merged.push_str(SOURCE_START_PREFIX);
-                merged.push_str(id);
-                merged.push_str(SOURCE_MARKER_SUFFIX);
-                merged.push('\n');
-                merged.push_str(&body);
-                if !body.ends_with('\n') {
-                    merged.push('\n');
-                }
-                merged.push_str(SOURCE_END_PREFIX);
-                merged.push_str(id);
-                merged.push_str(SOURCE_MARKER_SUFFIX);
-                merged.push('\n');
-                if !resp_etag.is_empty() {
-                    new_etags.push((id.to_string(), resp_etag));
-                }
-            }
-            Err(err) => {
-                last_err = err;
-                if let Some(body) = cached_body {
-                    merged.push_str(SOURCE_START_PREFIX);
-                    merged.push_str(id);
-                    merged.push_str(SOURCE_MARKER_SUFFIX);
-                    merged.push('\n');
-                    merged.push_str(body);
-                    if !body.ends_with('\n') {
-                        merged.push('\n');
-                    }
-                    merged.push_str(SOURCE_END_PREFIX);
-                    merged.push_str(id);
-                    merged.push_str(SOURCE_MARKER_SUFFIX);
-                    merged.push('\n');
-                    if let Some(tag) = prev_tag {
-                        new_etags.push((id.to_string(), tag.clone()));
-                    }
-                }
-            }
-        }
-    }
-
-    if succeeded == 0 {
-        return Err(if last_err.is_empty() { "all filter list downloads failed".into() } else { last_err });
-    }
-    if !any_updated {
-        return Ok(ListUpdateResult::NotModified);
-    }
-
-    validate_filter_list(&merged)?;
-    write_bytes_atomic(cache_path, merged.as_bytes()).map_err(|e| format!("failed to save merged filter list: {e}"))?;
-    Ok(ListUpdateResult::Updated { rules: merged, etag: format_composite_etag(&new_etags) })
-}
-
-/// Fetches all public filter list sources for `tier`, merges validated rules cleanly,
-/// and writes them atomically to `cache_path`. Uses composite per-source `ETag`
-/// headers so unchanged lists return [`ListUpdateResult::NotModified`].
-pub fn update_tier_lists_blocking(
-    tier: AdBlockTier,
-    etag: &str,
-    cache_path: &Path,
-) -> Result<ListUpdateResult, String> {
-    let sources: Vec<(&str, &str)> = sources_for_tier(tier).into_iter().map(|s| (s.id, s.url)).collect();
-    update_sources_blocking(&sources, etag, cache_path)
 }
 
 /// Clean destination extracted from an ad/tracker click-redirect URL.
@@ -2153,7 +1770,7 @@ impl AdBlocker {
         let current_stamp = override_path
             .as_ref()
             .and_then(|p| fs::metadata(p).ok())
-            .filter(|m| m.len() <= MAX_MERGED_RULES_BYTES)
+            .filter(|m| m.len() <= filter_lists::MAX_FILE_BYTES)
             .map(|m| (m.len(), m.modified().ok()));
 
         if let Some(cached) = self.cached_rule_count.get()
@@ -2498,9 +2115,8 @@ impl AdBlocker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use crate::filter_lists::{CLOSE, END, Reason, START};
     use std::rc::Rc;
-    use std::net::TcpListener;
 
     const PAGE: &str = "https://news.example.com/article";
 
@@ -2779,7 +2395,7 @@ mod tests {
         let lists = dir.join("lists.txt");
         fs::write(
             &lists,
-            format!("{SOURCE_START_PREFIX}easylist{SOURCE_MARKER_SUFFIX}\n||listed-ad.example^\n{SOURCE_END_PREFIX}easylist{SOURCE_MARKER_SUFFIX}\n"),
+            format!("{START}easylist{CLOSE}\n||listed-ad.example^\n{END}easylist{CLOSE}\n"),
         )
         .unwrap();
         let blocker = AdBlocker::new(true, &[]);
@@ -3025,53 +2641,34 @@ mod tests {
     }
 
     #[test]
-    fn auto_update_weekly_throttle_and_etag_fetch() {
-        let now = 1_700_000_000;
-        let mut cfg = AdBlockConfig::default();
-        assert!(should_auto_update(&cfg, now), "never updated yet");
-        cfg.last_updated = now;
-        assert!(!should_auto_update(&cfg, now + RULES_UPDATE_INTERVAL_SECS - 1));
-        assert!(should_auto_update(&cfg, now + RULES_UPDATE_INTERVAL_SECS));
-        cfg.auto_update_lists = false;
-        assert!(!should_auto_update(&cfg, now + RULES_UPDATE_INTERVAL_SECS * 10));
-        cfg.auto_update_lists = true;
-        cfg.enabled = false;
-        assert!(!should_auto_update(&cfg, now + RULES_UPDATE_INTERVAL_SECS * 10));
-
-        // Local HTTP server test for 200 + ETag and 304 Not Modified.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 1024];
-                let n = stream.read(&mut buf).unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-                if req.contains("if-none-match: \"v1\"") {
-                    stream.write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-                } else {
-                    let body = "! test\n||example-tracker.test^$third-party\n";
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    stream.write_all(resp.as_bytes()).unwrap();
-                }
-            }
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        let cache = dir.path().join("override.txt");
-        let url = format!("http://{addr}/list.txt");
-        match update_rules_blocking(&url, "", &cache).unwrap() {
-            ListUpdateResult::Updated { rules, etag } => {
-                assert_eq!(etag, "\"v1\"");
-                assert!(rules.contains("example-tracker.test"));
-            }
-            ListUpdateResult::NotModified => panic!("expected 200"),
+    fn rules_that_need_a_script_or_a_file_are_left_out() {
+        for used in [
+            "||ads.test^$script,third-party", "@@||ads.test^#$domain=a.test", "/banner/*/ad.js", "##.ad", "###ad", "a.test##div:has(> .ad)",
+            "a.test,~b.a.test#@#.ad", "a.test#?#.ad:not(.b)", "/^https:\\/\\/a\\.test\\/#x$/$script", "||a.test^$script,redirect=noopjs",
+            "||a.test^$media,redirect=noop-0.1s.mp3:100,domain=b.test", "||a.test/x.gif$image,redirect=1x1.gif", "ads.test",
+        ] {
+            assert!(is_usable_rule(used), "{used}");
         }
-        assert_eq!(update_rules_blocking(&url, "\"v1\"", &cache).unwrap(), ListUpdateResult::NotModified);
-        handle.join().unwrap();
+        for unused in [
+            "", "! a comment", "[Adblock Plus 2.0]", "a.test##+js(set, a, true)", "a.test#@#+js()", "a.test##^script:has-text(ad)",
+            "a.test##.b:has-text(Ad)", "a.test##.b:upward(2)", "a.test#$#.b { color: red }", "a.test#%#window.a = 1", "a.test#@%#window.a = 1",
+            "a.test#$?#.b:has(.c) { color: red }", "||imasdk.googleapis.com/js/sdkloader/ima3.js$script,redirect=google-ima.js,domain=a.test",
+            "||a.test^$script,redirect-rule=noopjs", "a.test##.b[title=\"x\"",
+        ] {
+            assert!(!is_usable_rule(unused), "{unused}");
+        }
+    }
+
+    #[test]
+    fn a_page_changes_only_the_choices() {
+        let missing = vec![MissingList { id: "easylist".into(), reason: Reason::Server, kept: true }];
+        let now = AdBlockConfig { lists_checked: 7, lists_version: "b".into(), lists_missing: missing, ..Default::default() };
+        // As the page got it, before a check.
+        let page = AdBlockConfig { lists_checked: 1, lists_version: "a".into(), block_ads: false, ..Default::default() };
+        assert_eq!(now.accept_choices(&page), AdBlockConfig { block_ads: false, ..now.clone() });
+        let other = AdBlockConfig { tier: AdBlockTier::Full, ..page };
+        let next = now.accept_choices(&other);
+        assert_eq!((next.tier, next.lists_checked, next.lists_missing.len()), (AdBlockTier::Full, 0, 0), "its lists are due");
     }
 
     #[test]
@@ -3115,8 +2712,8 @@ mod tests {
         let lists = dir.path().join("adblock-standard.txt");
         let write = |ad: &str| {
             let text = format!(
-                "{SOURCE_START_PREFIX}easylist{SOURCE_MARKER_SUFFIX}\n||{ad}^\n{SOURCE_END_PREFIX}easylist{SOURCE_MARKER_SUFFIX}\n\
-                 {SOURCE_START_PREFIX}easyprivacy{SOURCE_MARKER_SUFFIX}\n||listed-tracker.test^$third-party\n{SOURCE_END_PREFIX}easyprivacy{SOURCE_MARKER_SUFFIX}\n"
+                "{START}easylist{CLOSE}\n||{ad}^\n{END}easylist{CLOSE}\n\
+                 {START}easyprivacy{CLOSE}\n||listed-tracker.test^$third-party\n{END}easyprivacy{CLOSE}\n"
             );
             fs::write(&lists, text).unwrap();
         };
@@ -3301,22 +2898,6 @@ mod tests {
         assert_eq!(tier_rules_filename(AdBlockTier::Balanced), "adblock-standard.txt");
         assert_eq!(tier_rules_filename(AdBlockTier::Full), "adblock-full.txt");
 
-        assert_eq!(MAX_LIST_DOWNLOAD_BYTES, 8 * 1024 * 1024);
-
-        let compact = sources_for_tier(AdBlockTier::Compact);
-        let standard = sources_for_tier(AdBlockTier::Balanced);
-        let full = sources_for_tier(AdBlockTier::Full);
-
-        assert_eq!(compact.len(), 1);
-        assert!(compact[0].url.contains("pgl.yoyo.org"));
-        assert_eq!(standard.len(), 4);
-        assert!(standard.iter().any(|s| s.url == "https://easylist.to/easylist/easylist.txt"));
-        assert!(standard.iter().any(|s| s.url == "https://easylist.to/easylist/easyprivacy.txt"));
-        assert!(standard.iter().any(|s| s.url == "https://ublockorigin.github.io/uAssets/filters/filters.txt"));
-        assert_eq!(full.len(), 6);
-        assert!(full.iter().any(|s| s.url == "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt"));
-        assert!(full.iter().any(|s| s.url == "https://secure.fanboy.co.nz/fanboy-annoyance.txt"));
-
         // Tier change invalidates rule key.
         let mut other = def.clone();
         other.tier = AdBlockTier::Full;
@@ -3401,66 +2982,6 @@ mod tests {
     }
 
     #[test]
-    fn multi_source_tier_update_merges_and_respects_composite_etag() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || {
-            for _ in 0..4 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 2048];
-                let n = stream.read(&mut buf).unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let req_lower = req.to_ascii_lowercase();
-                if req.starts_with("GET /list-a ") {
-                    if req_lower.contains("if-none-match: \"etag-a1\"") {
-                        stream
-                            .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                            .unwrap();
-                    } else {
-                        let body = "[Adblock Plus 2.0]\n! list A\n||tracker-a.test^$third-party\n";
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nETag: \"etag-a1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        stream.write_all(resp.as_bytes()).unwrap();
-                    }
-                } else if req_lower.contains("if-none-match: \"etag-b1\"") {
-                    stream
-                        .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        .unwrap();
-                } else {
-                    let body = "! list B\n||ad-b.test^\n";
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nETag: \"etag-b1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    stream.write_all(resp.as_bytes()).unwrap();
-                }
-            }
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        let cache = dir.path().join("adblock-standard.txt");
-        let url_a = format!("http://{addr}/list-a");
-        let url_b = format!("http://{addr}/list-b");
-        let sources = [("list-a", url_a.as_str()), ("list-b", url_b.as_str())];
-
-        let etag = match update_sources_blocking(&sources, "", &cache).unwrap() {
-            ListUpdateResult::Updated { rules, etag } => {
-                assert!(rules.contains("||tracker-a.test^$third-party"));
-                assert!(rules.contains("||ad-b.test^"));
-                assert!(!etag.is_empty());
-                etag
-            }
-            ListUpdateResult::NotModified => panic!("expected merged update"),
-        };
-
-        // Second call with composite etag receives 304 for both lists -> NotModified.
-        assert_eq!(update_sources_blocking(&sources, &etag, &cache).unwrap(), ListUpdateResult::NotModified);
-        handle.join().unwrap();
-    }
-
-    #[test]
     fn clean_redirect_extractor_handles_real_ad_clicks_nested_hops_and_rejects_unsafe() {
         // Domain & click URL detection.
         assert!(is_ad_redirect_domain("ad.doubleclick.net"));
@@ -3494,7 +3015,7 @@ mod tests {
         let inner = "https://ad.doubleclick.net/searchads/link/click?ds_dest_url=https%3A%2F%2Fwww.rust-lang.org%2Flearn";
         let nested = format!(
             "https://www.googleadservices.com/pagead/aclk?sa=L&adurl={}",
-            utf8_percent_encode(inner, percent_encoding::NON_ALPHANUMERIC)
+            percent_encoding::utf8_percent_encode(inner, percent_encoding::NON_ALPHANUMERIC)
         );
         let nested_target = extract_clean_redirect_target(&nested).expect("should unwrap nested ad redirect");
         assert_eq!(nested_target.url, "https://www.rust-lang.org/learn");

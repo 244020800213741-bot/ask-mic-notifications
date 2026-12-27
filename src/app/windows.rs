@@ -118,7 +118,10 @@ impl Browser {
 
     pub fn on_news(&mut self, news: News) {
         match news {
-            News::Settings(config) => self.take_config(*config, false),
+            News::Settings(config) => {
+                self.take_config(*config, false);
+                self.tell_lists(None);
+            }
             News::Scripts(rules) => self.userscripts.rules = rules,
             News::Zoom { host, level } => {
                 if crate::zoom::is_default(level) {
@@ -142,6 +145,7 @@ impl Browser {
     /// The window that looked for updates closed. This one does it from now on.
     pub fn lead(&mut self) {
         self.leads = true;
+        self.start_lists();
         self.schedule_update_check(crate::updater::STARTUP_DELAY_SECS);
     }
 

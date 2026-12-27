@@ -93,6 +93,10 @@ body::after {
   text-wrap: pretty;
 }
 
+.note.warn {
+  color: var(--warning);
+}
+
 .section {
   padding: 12px 15px;
   border-top: 1px solid var(--border-subtle);

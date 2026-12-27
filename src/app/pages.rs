@@ -159,8 +159,7 @@ impl Browser {
                 "availableEnergyModes": energy::available_modes(self.power_status.has_battery),
                 "autostartEnabled": startup::is_autostart_enabled(),
                 "autostartBlocked": startup::is_autostart_blocked_by_os(),
-                "adblockSources": crate::adblock::sources_for_tier(self.config.adblock.tier),
-                "adblockRuleCount": self.adblock.active_rule_count(),
+                "adblockLists": self.lists_status(),
             }),
             Capability::Welcome => json!({
                 "type": "state",
@@ -175,8 +174,6 @@ impl Browser {
                 "availableEnergyModes": energy::available_modes(self.power_status.has_battery),
                 "autostartEnabled": startup::is_autostart_enabled(),
                 "autostartBlocked": startup::is_autostart_blocked_by_os(),
-                "adblockSources": crate::adblock::sources_for_tier(self.config.adblock.tier),
-                "adblockRuleCount": self.adblock.active_rule_count(),
             }),
             Capability::About => json!({
                 "type": "state",
@@ -1622,56 +1619,6 @@ impl Browser {
         self.notes_text = text.chars().take(NOTES_LIMIT).collect();
         let bytes = self.notes_text.clone().into_bytes();
         self.storage.send(Job::SaveFile { path: self.paths.notes_file(), bytes });
-    }
-
-    pub(super) fn start_adblock_list_update(&mut self, reply: Option<(TabId, Capability)>) {
-        let tier = self.config.adblock.tier;
-        let etag = self.config.adblock.lists_etag.clone();
-        let rules_path = self.paths.filters_dir().join(crate::adblock::tier_rules_filename(tier));
-        let proxy = self.proxy.clone();
-        let window = self.views.window_id();
-        let _ = std::thread::Builder::new().name("adblock-update".into()).spawn(move || {
-            let result = crate::adblock::update_tier_lists_blocking(tier, &etag, &rules_path);
-            let _ = proxy.send_event(UserEvent::AdblockUpdated { window, reply, result });
-        });
-    }
-
-    pub(super) fn on_adblock_updated(
-        &mut self,
-        reply: Option<(TabId, Capability)>,
-        result: Result<crate::adblock::ListUpdateResult, String>,
-    ) {
-        use crate::adblock::ListUpdateResult;
-        let payload = match result {
-            Ok(ListUpdateResult::Updated { rules, etag }) => {
-                let bytes = rules.len();
-                let mut next = self.config.clone();
-                next.adblock.last_updated = unix_now();
-                if !etag.is_empty() {
-                    next.adblock.lists_etag = etag;
-                }
-                self.apply_config(next);
-                let rule_count = self.adblock.active_rule_count();
-                json!({
-                    "type": "adblockUpdateStatus",
-                    "status": "updated",
-                    "bytes": bytes,
-                    "ruleCount": rule_count,
-                })
-            }
-            Ok(ListUpdateResult::NotModified) => {
-                self.config.adblock.last_updated = unix_now();
-                self.save_config();
-                json!({ "type": "adblockUpdateStatus", "status": "upToDate" })
-            }
-            Err(err) => {
-                tracing::debug!("adblock update failed: {err}");
-                json!({ "type": "adblockUpdateStatus", "status": "error", "error": err })
-            }
-        };
-        if let Some((tab, cap)) = reply {
-            self.send_to_page(tab, cap, &payload);
-        }
     }
 
     pub(super) fn on_migration_loaded(&mut self, tab: TabId, cap: Capability, payload: MigrationPayload) {

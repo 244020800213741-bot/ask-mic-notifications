@@ -458,7 +458,7 @@
     var m = shieldModel(content);
     var on = m.state === "on";
     panel.dataset.state = m.state;
-    refs = { key: m.key, status: el("p", "note"), also: el("p", "note"), toggles: [], counts: null };
+    refs = { key: m.key, status: el("p", "note"), lists: el("p", "note warn"), also: el("p", "note"), toggles: [], counts: null };
 
     var body = el("div", "body");
     body.appendChild(refs.status);
@@ -487,7 +487,7 @@
       }
       body.appendChild(actions);
     }
-    body.appendChild(refs.also);
+    body.append(refs.lists, refs.also);
     panel.append(head(icon("shield"), MB.t("overlay.shieldTitle")), body);
 
     if (m.fields.length) {
@@ -517,6 +517,8 @@
     if (refs.key !== m.key) return false;
     setText(refs.status, m.state === "off" ? MB.t("overlay.shieldOff")
       : MB.t(m.state === "paused" ? "overlay.shieldPaused" : "overlay.shieldOn", { host: m.host }));
+    refs.lists.hidden = m.state !== "on" || !content.listsMissing;
+    setText(refs.lists, MB.t("overlay.shieldLists"));
     refs.also.hidden = !m.active.length;
     setText(refs.also, m.active.length ? MB.t("overlay.shieldActiveProtections", { list: joinList(m.active) }) : "");
     if (refs.counts) {

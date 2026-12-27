@@ -52,8 +52,7 @@ pub fn read(text: &str, now: &Config, whole: bool) -> Option<Import> {
         // What belongs to this computer, and not to the choices of the person.
         config.start_with_os = now.start_with_os;
         config.onboarding_completed = now.onboarding_completed;
-        config.adblock.last_updated = now.adblock.last_updated;
-        config.adblock.lists_etag.clone_from(&now.adblock.lists_etag);
+        config.adblock = now.adblock.accept_choices(&config.adblock);
         let chosen = std::mem::replace(&mut config.updates, now.updates.clone());
         config.updates.auto_check = chosen.auto_check;
         config.updates.auto_install = chosen.auto_install;
