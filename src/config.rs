@@ -25,7 +25,7 @@ use crate::navigation::{self, SearchEngine};
 use crate::platform::{EngineSwitches, LinkClick};
 use crate::preload::PreloadConfig;
 use crate::privacy::PrivacySettings;
-use crate::tabs::TabGroupColor;
+use crate::tabs::{SplitOrientation, TabGroupColor};
 use crate::updater::UpdatePrefs;
 
 pub const CONFIG_FILE: &str = "config.json";
@@ -1491,6 +1491,18 @@ pub struct SessionGroup {
     pub pinned_to_bookmarks: bool,
 }
 
+/// The two tabs of a Split View, by their place in [`Session::tabs`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SessionSplit {
+    pub primary: usize,
+    pub secondary: usize,
+    #[serde(deserialize_with = "known")]
+    pub ratio: f32,
+    #[serde(deserialize_with = "known")]
+    pub orientation: SplitOrientation,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Session {
@@ -1500,6 +1512,8 @@ pub struct Session {
     pub active_index: usize,
     #[serde(deserialize_with = "each_known", skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<SessionGroup>,
+    #[serde(deserialize_with = "known", skip_serializing_if = "Option::is_none")]
+    pub split: Option<SessionSplit>,
     /// The browser closed to install an update: the next start opens these tabs, even when the
     /// person starts with other pages.
     #[serde(deserialize_with = "known", skip_serializing_if = "std::ops::Not::not")]
@@ -2453,6 +2467,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SESSION_FILE);
         let s = Session {
+            split: Some(SessionSplit { primary: 0, secondary: 1, ratio: 0.4, orientation: SplitOrientation::Vertical }),
             tabs: vec![
                 SessionTab {
                     url: "https://a.com/".into(),

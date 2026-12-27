@@ -39,7 +39,7 @@ use crate::adblock::{self, AdBlocker, ListUpdateResult};
 use crate::autofill;
 use crate::branding;
 use crate::config::{
-    Config, LayoutMode, NewTabPage, NewTabPlacement, NewTabPrefs, Paths, Session, SessionGroup, SessionTab, Search, StartupBehavior, Theme,
+    Config, LayoutMode, NewTabPage, NewTabPlacement, NewTabPrefs, Paths, Session, SessionGroup, SessionSplit, SessionTab, Search, StartupBehavior, Theme,
     ToolbarButtons, WebFontSize, WebFonts,
 };
 use crate::downloader::DownloadControl;
@@ -5825,6 +5825,14 @@ fn session_of(tabs: &TabManager, restart: bool, maximized: bool) -> Session {
                 pinned_to_bookmarks: g.pinned_to_bookmarks,
             })
             .collect(),
+        split: tabs.split_view().and_then(|sv| {
+            Some(SessionSplit {
+                primary: tabs.index_of(sv.primary)?,
+                secondary: tabs.index_of(sv.secondary)?,
+                ratio: sv.ratio,
+                orientation: sv.orientation,
+            })
+        }),
         restart,
         maximized: maximized && restart,
     }
@@ -5844,13 +5852,13 @@ fn reopen_tabs(tabs: &mut TabManager, session: &Session, now: Instant) -> Option
         }
         tabs.set_draft(id, DraftField::Omnibox, t.omnibox_draft.as_deref());
         tabs.set_draft(id, DraftField::Search, t.search_draft.as_deref());
-        ids.push((id, t.group));
+        ids.push((id, i, t.group));
         if i == session.active_index {
             active = Some(id);
         }
     }
     for (g, saved) in session.groups.iter().enumerate() {
-        let members: Vec<TabId> = ids.iter().filter(|(_, of)| *of == Some(g)).map(|&(id, _)| id).collect();
+        let members: Vec<TabId> = ids.iter().filter(|(.., of)| *of == Some(g)).map(|&(id, ..)| id).collect();
         if members.is_empty() {
             continue;
         }
@@ -5862,7 +5870,15 @@ fn reopen_tabs(tabs: &mut TabManager, session: &Session, now: Instant) -> Option
             tabs.toggle_group_collapsed(group);
         }
     }
-    active.or(ids.last().map(|&(id, _)| id))
+    let at_place = |place| ids.iter().find(|(_, i, _)| *i == place).map(|&(id, ..)| id);
+    if let Some(split) = session.split
+        && let Some(primary) = at_place(split.primary)
+        && let Some(secondary) = at_place(split.secondary)
+        && tabs.enter_split(primary, secondary, split.orientation)
+    {
+        tabs.set_split_ratio(split.ratio);
+    }
+    active.or(ids.last().map(|&(id, ..)| id))
 }
 
 /// Tabs with our own pages take the title of the language in use, also while they are asleep.
@@ -5945,6 +5961,7 @@ mod tests {
         tabs.set_draft(ids[3], DraftField::Search, Some("boats"));
         tabs.activate(ids[3], now);
         assert_ne!(empty, work);
+        assert!(tabs.enter_split(ids[3], ids[2], SplitOrientation::Vertical) && tabs.set_split_ratio(0.3));
 
         let saved = session_of(&tabs, true, true);
         assert!(saved.restart && saved.maximized);
@@ -5964,6 +5981,10 @@ mod tests {
         assert_eq!(front.url, "https://d.test/");
         assert_eq!(front.omnibox_draft.as_deref(), Some("half typed"));
         assert_eq!(front.search_draft.as_deref(), Some("boats"));
+        let split = back.split_view().unwrap();
+        let of = |id| back.get(id).unwrap().url.as_str();
+        assert_eq!((of(split.primary), of(split.secondary)), (urls(&tabs)[3].as_str(), urls(&tabs)[2].as_str()));
+        assert_eq!((split.ratio, split.orientation), (0.3, SplitOrientation::Vertical));
     }
 
     #[test]
