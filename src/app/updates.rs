@@ -499,7 +499,7 @@ impl Browser {
     fn may_restart_itself(&self) -> bool {
         self.updates.opened_at.is_some_and(|at| at.elapsed() < JUST_OPENED)
             && self.config.onboarding_completed
-            && !self.fullscreen
+            && !self.full_screen.is_on()
             && self.downloads.borrow().active_count() == 0
             && private_mode::open_windows() == 0
             && self.is_only_window()

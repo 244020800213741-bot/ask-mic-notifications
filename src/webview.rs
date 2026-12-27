@@ -98,6 +98,8 @@ pub struct Layout {
     /// How much the narrow sidebar is open over the page (see `drawer`), in physical pixels.
     pub drawer: u32,
     pub fullscreen: bool,
+    /// One page has the whole window, also when two share it (a video in full screen).
+    pub alone: bool,
     /// The top bar fills the window (New Tab page).
     pub expanded: bool,
     /// It still does, over the page that replaces the New Tab page.
@@ -719,6 +721,11 @@ impl Views {
         platform::set_titlebar_metrics(&self.window, metrics);
     }
 
+    /// Fill the monitor that the window is on, or go back to where it was.
+    pub fn set_full_screen(&self, metrics: platform::TitlebarMetrics) {
+        platform::set_full_screen(&self.window, metrics);
+    }
+
     pub fn minimize(&self) {
         platform::minimize_window(&self.window);
     }
@@ -1280,7 +1287,7 @@ impl Views {
 
     /// Whether the pointer is on the bar between the two split tabs.
     pub fn pointer_on_split_bar(&self, layout: Layout) -> bool {
-        if layout.expanded {
+        if layout.expanded || layout.alone {
             return false;
         }
         let (Some(sv), Some((x, y))) = (self.split, platform::pointer_in_window(&self.window)) else { return false };
@@ -1363,7 +1370,7 @@ impl Views {
             self.chrome_shown = show_chrome;
         }
         let rect = content_rect(&self.window, layout);
-        let active_split = if !layout.expanded {
+        let active_split = if !layout.expanded && !layout.alone {
             self.split.filter(|sv| self.tabs.contains_key(&sv.primary) && self.tabs.contains_key(&sv.secondary))
         } else {
             None
@@ -1863,6 +1870,7 @@ mod tests {
             sidebar_width: 48,
             drawer,
             fullscreen: false,
+            alone: false,
             expanded: false,
             covered: false,
         };
@@ -1983,12 +1991,12 @@ mod tests {
     #[test]
     fn fullscreen_layout_hides_chrome() {
         assert_eq!(
-            Layout { chrome_height: 82, sidebar_side: SidebarSide::None, sidebar_width: 0, drawer: 0, fullscreen: true, expanded: false, covered: false }
+            Layout { chrome_height: 82, sidebar_side: SidebarSide::None, sidebar_width: 0, drawer: 0, fullscreen: true, alone: false, expanded: false, covered: false }
                 .content_top(),
             0
         );
         assert_eq!(
-            Layout { chrome_height: 82, sidebar_side: SidebarSide::None, sidebar_width: 0, drawer: 0, fullscreen: false, expanded: false, covered: false }
+            Layout { chrome_height: 82, sidebar_side: SidebarSide::None, sidebar_width: 0, drawer: 0, fullscreen: false, alone: false, expanded: false, covered: false }
                 .content_top(),
             82
         );

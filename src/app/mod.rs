@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
-use tao::window::{Fullscreen, WindowId};
+use tao::window::WindowId;
 
 use crate::adblock::{self, AdBlockTier, AdBlocker, ResourceType};
 use crate::autofill;
@@ -54,6 +54,7 @@ use crate::downloads::{self, Downloads};
 use crate::drawer::Drawer;
 use crate::energy::{self, PowerStatus};
 use crate::favicons::{self, SharedFavicons};
+use crate::fullscreen::FullScreen;
 use crate::i18n;
 use crate::import_preview;
 use crate::ipc::{self, Capability, HttpsWarningAction, IpcMessage, Shortcut, Source, TabAction};
@@ -646,7 +647,7 @@ pub struct Browser {
     workspace: Option<String>,
     /// The site that this window is for.
     app: Option<WebApp>,
-    fullscreen: bool,
+    full_screen: FullScreen,
     maximized: bool,
     chrome_ready: bool,
     chrome_dirty: bool,
@@ -929,6 +930,7 @@ impl Browser {
             sidebar_width: look.sidebar_width_px(),
             drawer: 0,
             fullscreen: false,
+            alone: false,
             expanded: is_new_tab(&first_url),
             covered: false,
         };
@@ -1153,7 +1155,7 @@ impl Browser {
             pending_clipboard_clear: None,
             workspace: None,
             app,
-            fullscreen: false,
+            full_screen: FullScreen::default(),
             maximized,
             chrome_ready: false,
             chrome_dirty: true,
@@ -1457,7 +1459,8 @@ impl Browser {
             sidebar_side: sidebar_side_for(look.layout),
             sidebar_width: look.sidebar_width_px(),
             drawer: self.drawer_px(Instant::now()),
-            fullscreen: self.fullscreen,
+            fullscreen: self.full_screen.is_on(),
+            alone: self.full_screen.page().is_some(),
             expanded,
             covered: self.leaving.new_tab,
         }
@@ -1485,16 +1488,20 @@ impl Browser {
     }
 
     pub fn sync_titlebar_metrics(&self) {
+        self.views.set_titlebar_metrics(self.titlebar_metrics());
+    }
+
+    fn titlebar_metrics(&self) -> TitlebarMetrics {
         let drag_height = self.look().drag_height();
         let right_reserved = if platform::CUSTOM_WINDOW_CONTROLS { 138 } else { 44 };
         let left_reserved = platform::MACOS_TRAFFIC_LIGHTS_PAD + 200;
-        self.views.set_titlebar_metrics(TitlebarMetrics {
+        TitlebarMetrics {
             drag_height,
             left_reserved,
             right_reserved,
-            fullscreen: self.fullscreen,
+            fullscreen: self.full_screen.is_on(),
             maximized: self.maximized,
-        });
+        }
     }
 
     pub fn on_window_focused(&mut self) {
@@ -1800,6 +1807,7 @@ impl Browser {
         if self.find.tab.is_some_and(|t| t != act.current) {
             self.close_find();
         }
+        self.leave_page_full_screen(Some(act.current));
         self.hide_overlay();
         self.opened_behind = None;
         let stay_in_split = self.tabs.split_view().is_some_and(|sv| sv.primary == act.current || sv.secondary == act.current);
@@ -1864,6 +1872,9 @@ impl Browser {
     /// has stays on the screen until [`show_over`](Self::show_over) has the next one, as that of a
     /// closed tab does. Returns its new id.
     pub(super) fn leave_page(&mut self, id: TabId) -> Option<TabId> {
+        if self.full_screen.page() == Some(id) {
+            self.leave_page_full_screen(None);
+        }
         let left = self.tabs.spare_id();
         self.views.hand_over(id, left).then_some(left)
     }
@@ -1982,6 +1993,11 @@ impl Browser {
         if let Some(sv) = split {
             let active = self.tabs.active_id();
             for tid in [sv.primary, sv.secondary] {
+                if self.full_screen.page().is_some_and(|page| page != tid) {
+                    // The other one has the whole window for now.
+                    self.views.set_tab_visible(tid, false, false);
+                    continue;
+                }
                 let Some(url) = self.tabs.get(tid).map(|t| t.url.clone()) else { continue };
                 if !is_new_tab(&url) {
                     if let Some(tab) = self.tabs.get_mut(tid)
@@ -2602,11 +2618,52 @@ impl Browser {
     }
 
     fn toggle_fullscreen(&mut self) {
-        self.fullscreen = !self.fullscreen;
-        let mode = self.fullscreen.then_some(Fullscreen::Borderless(None));
-        self.views.window.set_fullscreen(mode);
+        let page = self.full_screen.toggle();
+        self.end_full_screen_of(page);
+        self.follow_full_screen();
+    }
+
+    /// The page of a tab has an element that fills it, or no longer has one.
+    fn on_page_full_screen(&mut self, id: TabId, on: bool) {
+        if on && self.tabs.active_id() != Some(id) && self.tabs.is_in_split(id) {
+            // The page beside the active one: it is the one that the person clicked.
+            self.activate_tab(id);
+        }
+        let before = self.full_screen;
+        self.full_screen.page_says(id, on);
+        // The engine can answer after another tab came to the front.
+        let late = self.full_screen.leave_other_than(self.tabs.active_id());
+        self.end_full_screen_of(late);
+        if self.full_screen != before {
+            self.follow_full_screen();
+        }
+    }
+
+    /// Another tab comes to the front, or this one gets another page: a video doesn't keep the window.
+    fn leave_page_full_screen(&mut self, active: Option<TabId>) {
+        if let Some(page) = self.full_screen.leave_other_than(active) {
+            self.end_full_screen_of(Some(page));
+            self.follow_full_screen();
+        }
+    }
+
+    /// Tell a page that no element of it fills it any more.
+    fn end_full_screen_of(&self, page: Option<TabId>) {
+        if let Some(id) = page {
+            self.views.eval_tab(id, page_scripts::LEAVE_FULL_SCREEN);
+        }
+    }
+
+    /// Bring the window, the pages and the top bar to what `full_screen` says.
+    fn follow_full_screen(&mut self) {
         self.hide_overlay();
-        self.relayout();
+        // Before the window: it asks for them while it changes.
+        self.views.set_full_screen(self.titlebar_metrics());
+        if self.tabs.split_view().is_some() {
+            self.sync_split_views();
+        } else {
+            self.relayout();
+        }
         self.chrome_dirty = true;
     }
 
@@ -2696,6 +2753,8 @@ impl Browser {
                     }
                 } else if self.find.tab.is_some() {
                     self.close_find();
+                } else if self.full_screen.escape() {
+                    self.follow_full_screen();
                 }
             }
             n => self.select_tab(n.tab_number().and_then(|n| self.tabs.nth(n))),
@@ -2749,7 +2808,7 @@ impl Browser {
     }
 
     fn focus_address_bar(&mut self) {
-        if self.app.is_some() || self.fullscreen && !self.layout().expanded {
+        if self.app.is_some() || self.full_screen.is_on() && !self.layout().expanded {
             return;
         }
         self.views.focus_chrome();
@@ -3188,6 +3247,7 @@ impl Browser {
                     self.put_away(id);
                 }
             }
+            TabSignal::FullScreen(on) => self.on_page_full_screen(id, on),
             TabSignal::AddressChanged => {
                 if self.views.has_view(id) && !self.tab_errors.contains_key(&id) {
                     self.follow_address(id);
@@ -3431,6 +3491,9 @@ impl Browser {
         // Keep the failing URL visible in the omnibox while loading `gunwale://error` internally.
         self.tabs.set_url(id, &url);
         self.tabs.set_loading(id, false);
+        if self.full_screen.page() == Some(id) {
+            self.leave_page_full_screen(None);
+        }
         self.views.destroy_tab_view(id);
         let visible = self.tabs.active_id() == Some(id) || self.tabs.is_in_split(id);
         let error_display = InternalPage::Error.display_url();
@@ -3853,7 +3916,7 @@ impl Browser {
                     drag_height,
                     left_reserved,
                     right_reserved,
-                    fullscreen: self.fullscreen,
+                    fullscreen: self.full_screen.is_on(),
                     maximized: self.maximized,
                 });
             }

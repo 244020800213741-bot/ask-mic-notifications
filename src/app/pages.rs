@@ -656,7 +656,7 @@ impl Browser {
     }
 
     fn notify_download_started(&self) {
-        if !self.fullscreen {
+        if !self.full_screen.is_on() {
             self.views.eval_chrome("window.mb && window.mb.onDownloadStarted && window.mb.onDownloadStarted();");
         }
     }

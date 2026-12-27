@@ -28,7 +28,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
-    CapturePreviewCompletedHandler,
+    CapturePreviewCompletedHandler, ContainsFullScreenElementChangedEventHandler,
     ClearBrowsingDataCompletedHandler, ContentLoadingEventHandler, ContextMenuRequestedEventHandler,
     DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler, GetCookiesCompletedHandler,
     GetNonDefaultPermissionSettingsCompletedHandler, GetProcessExtendedInfosCompletedHandler, HistoryChangedEventHandler,
@@ -3105,6 +3105,19 @@ fn attach(
                 tracing::warn!("add_DownloadStarting failed: {e}");
             }
         }
+
+        // A video in full screen: the engine only says so.
+        let signal = Rc::clone(&hooks.signal);
+        webview.add_ContainsFullScreenElementChanged(
+            &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _| {
+                let Some(sender) = sender else { return Ok(()) };
+                let mut on = BOOL::default();
+                sender.ContainsFullScreenElement(&mut on)?;
+                signal(TabSignal::FullScreen(on.as_bool()));
+                Ok(())
+            })),
+            &mut token,
+        )?;
 
         // Audio.
         if let Ok(w8) = webview.cast::<ICoreWebView2_8>() {

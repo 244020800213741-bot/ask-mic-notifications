@@ -312,7 +312,7 @@ impl Browser {
             can_reopen: self.tabs.closed_count() > 0,
             sleeping_count: self.tabs.sleeping_count(),
             memory_saver: self.config.performance.memory_saver,
-            fullscreen: self.fullscreen,
+            fullscreen: self.full_screen.is_on(),
             maximized: self.maximized,
             custom_window_controls: crate::platform::CUSTOM_WINDOW_CONTROLS,
             macos_traffic_lights_pad: crate::platform::MACOS_TRAFFIC_LIGHTS_PAD,

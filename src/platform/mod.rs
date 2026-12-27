@@ -484,6 +484,9 @@ pub fn link_click_now() -> Option<LinkClick> {
 pub enum TabSignal {
     /// The page started or stopped playing sound.
     PlayingAudio(bool),
+    /// An element of the page fills it now (a video in full screen), or no longer does. WebView2 leaves
+    /// the window to us, WebKitGTK the bars around the page. (WKWebView does all of it.)
+    FullScreen(bool),
     /// The address of the page, or its place in the history, may have changed without a load.
     AddressChanged,
     /// The content blocker stopped a request on this page.
@@ -646,6 +649,14 @@ pub struct TitlebarMetrics {
     pub fullscreen: bool,
     /// True when maximized (removes extra resize border padding).
     pub maximized: bool,
+}
+
+/// Fill the monitor that the window is on (`metrics.fullscreen`), or go back to the place and size from
+/// before. The hooks of the window learn it first: Windows asks them for the inside of the window while
+/// it changes, and with the old answer the page ended where the taskbar begins.
+pub fn set_full_screen(window: &tao::window::Window, metrics: TitlebarMetrics) {
+    set_titlebar_metrics(window, metrics);
+    window.set_fullscreen(metrics.fullscreen.then_some(tao::window::Fullscreen::Borderless(None)));
 }
 
 /// Which engine-side data "Clear browsing data" removes. An engine that keeps nothing of a kind has

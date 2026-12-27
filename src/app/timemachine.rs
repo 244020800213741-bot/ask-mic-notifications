@@ -523,7 +523,7 @@ impl Browser {
         let Some(due) = self.machine.due.remove(&tab) else { return };
         // It is looked at again when it comes back on the screen, or has loaded.
         let on_screen = (self.tabs.active_id() == Some(tab) || self.tabs.is_in_split(tab)) && !self.views.window.is_minimized();
-        let Some(page) = self.tabs.get(tab).filter(|t| on_screen && !t.loading && !self.fullscreen) else { return };
+        let Some(page) = self.tabs.get(tab).filter(|t| on_screen && !t.loading && !self.full_screen.is_on()) else { return };
         let url = address::clean(&page.url);
         let Some((kind, wait)) = self.config.time_machine.automatic(&url) else { return };
         if self.was_just_seen(tab, &url, wait) || self.machine.looks.contains_key(&tab) {
