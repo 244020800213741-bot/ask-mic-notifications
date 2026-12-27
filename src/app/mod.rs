@@ -719,9 +719,11 @@ fn categorize_error_code(code: &str) -> &'static str {
     }
 }
 
-/// Whether an address that failed over https may open without it: HTTPS-Only Mode asks then.
-fn may_open_over_http(category: &str) -> bool {
-    matches!(category, "conn" | "timeout" | "cert")
+/// Whether an address that failed over https may open without it: HTTPS-Only Mode asks then. Never
+/// after a bad certificate: there the server does speak https, and who sits in between wants just this.
+fn may_open_over_http(code: &str) -> bool {
+    // The server that asks for a certificate of the person speaks https too.
+    matches!(categorize_error_code(code), "conn" | "timeout") && code != "ERR_BAD_SSL_CLIENT_AUTH_CERT"
 }
 
 fn request_policy(p: &PrivacySettings) -> PrivacyRequestPolicy {
@@ -2900,7 +2902,9 @@ impl Browser {
                     self.views.eval_tab_with_result(tab, favicons::DISCOVERY_SCRIPT, ScriptKind::Favicon);
                 }
                 self.style_page(tab, &url); // Some sites throw away the sheets that they don't know.
-                for js in crate::userscripts::scripts(&self.userscripts.rules, &url) {
+                // For the page that is there now: a site can have sent the person on by itself.
+                let there = self.views.view(tab).and_then(|v| v.url().ok()).unwrap_or_default();
+                for js in crate::userscripts::scripts(&self.userscripts.rules, &there) {
                     self.views.eval_tab(tab, &js);
                 }
                 // Inject hover preloading (0 bytes when Off / Private / Energy Saver).
@@ -3160,7 +3164,7 @@ impl Browser {
         if let Some((original, upgraded)) = self.https_upgraded.remove(&id)
             && url.starts_with("https://")
             && navigation::host_of(&url) == navigation::host_of(&upgraded)
-            && may_open_over_http(&category)
+            && may_open_over_http(&code)
         {
             let encoded = utf8_percent_encode(&navigation::without_credentials(&original), NON_ALPHANUMERIC).to_string();
             self.load_in_tab(Some(id), &format!("{}?url={encoded}", InternalPage::HttpsWarning.display_url()));
@@ -3465,8 +3469,16 @@ impl Browser {
         }
     }
 
+    /// What the page of a tab may ask, from the view that it is in and its address.
+    fn rights_of(&self, tab: TabId, url: &str) -> Capability {
+        Capability::of_view(Source::Tab(tab), url, self.views.kind(tab) == Some(ViewKind::Internal))
+    }
+
     fn on_ipc(&mut self, source: Source, url: &str, body: &str) {
-        let cap = Capability::of(source, url);
+        let cap = match source {
+            Source::Tab(tab) => self.rights_of(tab, url),
+            Source::Chrome | Source::Overlay => Capability::of_view(source, url, true),
+        };
         let token = match source {
             Source::Tab(id) => self.views.token(id),
             Source::Chrome | Source::Overlay => None,
@@ -3483,7 +3495,8 @@ impl Browser {
                 }
             }
             Err(reason) => {
-                tracing::warn!("rejected IPC message from {source:?} ({url}): {reason:?}");
+                let page = navigation::redact_url_for_log(url);
+                tracing::warn!("rejected IPC message from {source:?} ({page}): {reason:?}");
                 // A file that was never read must not look imported.
                 if let Source::Tab(id) = source
                     && matches!(cap, Capability::Settings | Capability::Passwords)
@@ -5928,10 +5941,23 @@ mod tests {
 
     #[test]
     fn http_is_offered_only_where_it_may_work() {
-        let offered = |code| may_open_over_http(categorize_error_code(code));
-        for code in ["ERR_FAILED", "ERR_CONNECTION_REFUSED", "ERR_CONNECTION_TIMED_OUT", "ERR_CERT_DATE_INVALID"] {
+        let offered = |code: &str| may_open_over_http(code);
+        for code in ["ERR_FAILED", "ERR_CONNECTION_REFUSED", "ERR_CONNECTION_TIMED_OUT", "ERR_SSL_PROTOCOL_ERROR"] {
             assert!(offered(code), "{code}");
         }
+        for bad in [
+            "DATE_INVALID",
+            "AUTHORITY_INVALID",
+            "COMMON_NAME_INVALID",
+            "REVOKED",
+            "INVALID",
+            "WEAK_SIGNATURE_ALGORITHM",
+            "CONTAINS_ERRORS",
+            "NO_REVOCATION_MECHANISM",
+        ] {
+            assert!(!offered(&format!("ERR_CERT_{bad}")), "{bad}");
+        }
+        assert!(!offered("ERR_BAD_SSL_CLIENT_AUTH_CERT"));
         for code in ["ERR_NAME_NOT_RESOLVED", "ERR_INTERNET_DISCONNECTED", "ERR_UNSAFE_PORT", "HTTP ERROR 404"] {
             assert!(!offered(code), "{code}");
         }

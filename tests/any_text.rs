@@ -148,7 +148,7 @@ fn websites_stay_websites() {
         let site = format!("https://{}.{}/{}", r.of(&["gunwale", "a", "settings", "gunwale.settings"]), r.of(&["com", "netlify.app", "invalid.com"]), r.text(5));
         if url::Url::parse(&site).is_ok() {
             assert!(!protocol::is_internal(&site), "{site:?}");
-            assert_eq!(Capability::of(ipc::Source::Tab(1), &site), Capability::Web, "{site:?}");
+            assert_eq!(Capability::of_view(ipc::Source::Tab(1), &site, true), Capability::Web, "{site:?}");
         }
     });
 }

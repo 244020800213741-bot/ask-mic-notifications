@@ -247,7 +247,7 @@ impl Browser {
             return;
         }
         let Some(view) = self.views.view(tab) else { return };
-        let still_same = view.url().map(|u| Capability::of(Source::Tab(tab), &u) == cap).unwrap_or(false);
+        let still_same = view.url().is_ok_and(|u| self.rights_of(tab, &u) == cap);
         if still_same {
             self.views.eval_tab(tab, &format!("window.mbReceive && window.mbReceive({value});"));
         }
@@ -1956,7 +1956,7 @@ impl Browser {
             .tabs
             .tabs()
             .iter()
-            .map(|t| (t.id, Capability::of(Source::Tab(t.id), &t.url)))
+            .map(|t| (t.id, self.rights_of(t.id, &t.url)))
             .filter(|(id, cap)| {
                 matches!(cap, Capability::Settings | Capability::Passwords) && self.views.has_view(*id)
             })

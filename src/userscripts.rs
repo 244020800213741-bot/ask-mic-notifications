@@ -304,24 +304,35 @@ fn rules_for<'a>(rules: &'a [UserScriptRule], url: &str) -> impl Iterator<Item =
     rules.iter().filter(move |rule| rule.enabled && pattern_matches(&rule.pattern, url))
 }
 
+/// What stops a script outside the site that its rule was compared with. The page can go somewhere else
+/// between that moment and the one in which the engine runs the script, and frames are other pages.
+fn elsewhere(url: &str) -> Option<String> {
+    let origin = Url::parse(url).ok()?.origin();
+    origin.is_tuple().then(|| {
+        format!("window!==window.top||window.location.origin!=={}", js_string(&origin.ascii_serialization()))
+    })
+}
+
 /// Scripts that give the page at `url` its styles, each rule a sheet of its own: a bracket that is
 /// missing in one leaves the others alone. Run once more they change nothing.
 pub fn styles(rules: &[UserScriptRule], url: &str) -> Vec<String> {
+    let Some(elsewhere) = elsewhere(url) else { return Vec::new() };
     rules_for(rules, url)
         .filter(|rule| !rule.css.trim().is_empty())
         .enumerate()
-        .map(|(i, rule)| style(&format!("user-{i}"), &rule.css, false))
+        .map(|(i, rule)| format!("if(!({elsewhere})){}", style(&format!("user-{i}"), &rule.css, false)))
         .collect()
 }
 
 /// The scripts of the person for `url`. Each one runs by itself: the engine reads a whole script before
 /// it starts, so a mistake in one would stop everything that comes in the same text.
 pub fn scripts(rules: &[UserScriptRule], url: &str) -> Vec<String> {
+    let Some(elsewhere) = elsewhere(url) else { return Vec::new() };
     rules_for(rules, url)
         .filter(|rule| !rule.js.trim().is_empty())
         .map(|rule| {
             format!(
-                "(function(){{\"use strict\";function r(){{try{{\n{}\n}}catch(e){{console.error({},e);}}}}\
+                "(function(){{\"use strict\";if({elsewhere})return;function r(){{try{{\n{}\n}}catch(e){{console.error({},e);}}}}\
                  if(document.readyState===\"loading\")document.addEventListener(\"DOMContentLoaded\",r,{{once:true}});\
                  else r();}})();",
                 rule.js,
@@ -441,6 +452,11 @@ mod tests {
         assert!(!scripts[1].contains("if ( {"));
         assert!(scripts[1].contains("// note\n}catch(e)"), "a comment at the end must not eat what follows");
         assert!(scripts[1].contains("console.error(\"[Rule]\",e)"));
+
+        for script in sheets.iter().chain(&scripts) {
+            let guard = "window!==window.top||window.location.origin!==\"https://www.example.com\"";
+            assert!(script.find(guard).is_some_and(|at| at < 60), "nothing runs before the look at the address");
+        }
 
         // Security invariant: never expose any IPC bridge or token.
         for script in sheets.iter().chain(&scripts) {

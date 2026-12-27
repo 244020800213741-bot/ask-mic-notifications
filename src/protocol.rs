@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 
+use url::Url;
 use wry::http::{Request, Response, StatusCode, header};
 
 use crate::assets::Packed;
@@ -144,45 +145,42 @@ pub fn known_hosts() -> impl Iterator<Item = &'static str> {
 /// `<scheme>://app` can never load the website `https://<scheme>.app`.
 const UNKNOWN_HOST_ENDING: &str = ".invalid";
 
-/// The internal host behind `rest`, the part after `https://<scheme>.`. Anything that we did not
-/// make ourselves is a website: `<scheme>.netlify.app`, `<scheme>.com`, another port.
-fn host_of_web_form(rest: &str) -> Option<String> {
-    let host = rest.to_ascii_lowercase();
-    if known_hosts().any(|known| known == host) {
-        return Some(host);
-    }
-    let unknown = host.strip_suffix(UNKNOWN_HOST_ENDING)?;
-    (!unknown.is_empty() && !unknown.contains(['@', ':']) && !known_hosts().any(|known| known == unknown))
-        .then(|| unknown.to_string())
-}
+/// Stands for the page of an address of ours that nobody writes like that: with a user name, a port or
+/// a host that can't be. No page has this name.
+const NO_PAGE: &str = "unknown";
 
-/// Parse either URL form into `(host, path-with-query)`.
-/// Accepts `gunwale://host/path` and the WebView2 form `http(s)://gunwale.host/path`, the second
-/// one only for the hosts that [`load_url_for`] writes.
+/// An address of ours in either form, as `(host, path-with-query)`: `gunwale://host/path`, and
+/// `https://gunwale.host/path`, which WebView2 loads.
+///
+/// The parser is the one of the standard that the engines follow, so an address means the same here
+/// and there: with tabs in it, `\` for `/`, a port that is the usual one or `%73` for `s`. What points
+/// to one of our hosts in any other way than [`load_url_for`] writes it is ours too, so that no site
+/// can go there, but it is no page ([`NO_PAGE`]). A website whose name starts like ours is a website.
 fn split_internal(url: &str) -> Option<(String, String)> {
-    let lower = url.to_ascii_lowercase();
-    let scheme_prefix = format!("{PROTOCOL_SCHEME}://");
-    let is_web_form = !lower.starts_with(&scheme_prefix);
-    let rest_start = if !is_web_form {
-        scheme_prefix.len()
-    } else {
-        let mut found = None;
-        for web in ["https://", "http://"] {
-            let prefix = format!("{web}{PROTOCOL_SCHEME}.");
-            if lower.starts_with(&prefix) {
-                found = Some(prefix.len());
+    let Ok(parsed) = Url::parse(url) else {
+        // No engine loads it. It still has our scheme, and is no website.
+        let scheme = url.trim_start().split(':').next()?;
+        return scheme.eq_ignore_ascii_case(PROTOCOL_SCHEME).then(|| (NO_PAGE.into(), "/".into()));
+    };
+    let plain = parsed.username().is_empty() && parsed.password().is_none() && parsed.port().is_none();
+    let host = parsed.host_str().unwrap_or_default();
+    let host = match parsed.scheme() {
+        PROTOCOL_SCHEME if plain && !host.is_empty() => host.to_ascii_lowercase(),
+        PROTOCOL_SCHEME => NO_PAGE.to_string(),
+        web @ ("https" | "http") => {
+            let host = host.strip_prefix(PROTOCOL_SCHEME)?.strip_prefix('.')?;
+            let known = |host: &str| known_hosts().any(|known| known == host);
+            if known(host.trim_end_matches('.')) {
+                if plain && web == "https" && known(host) { host } else { NO_PAGE }.to_string()
+            } else {
+                let unknown = host.strip_suffix(UNKNOWN_HOST_ENDING)?;
+                (plain && !unknown.is_empty() && !known(unknown)).then(|| unknown.to_string())?
             }
         }
-        found?
+        _ => return None,
     };
-    let rest = &url[rest_start..];
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let host = if is_web_form { host_of_web_form(&rest[..end])? } else { rest[..end].to_ascii_lowercase() };
-    if host.is_empty() {
-        return None;
-    }
-    let path = &rest[end..];
-    let path = if path.is_empty() || path.starts_with(['?', '#']) { format!("/{path}") } else { path.to_string() };
+    let path = &parsed[url::Position::BeforePath..];
+    let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
     Some((host, path))
 }
 
@@ -230,7 +228,7 @@ pub fn page_of(url: &str) -> Option<InternalPage> {
     split_internal(url).and_then(|(host, _)| InternalPage::from_host(&host))
 }
 
-/// True for any URL in the internal scheme, known page or not.
+/// True for any address of ours, a known page or not: a website may never load it.
 pub fn is_internal(url: &str) -> bool {
     split_internal(url).is_some()
 }
@@ -537,7 +535,7 @@ mod tests {
         assert_eq!(page_of(&s("://settings")), Some(InternalPage::Settings));
         assert_eq!(page_of(&s("://NewTab/")), Some(InternalPage::NewTab));
         assert_eq!(page_of(&format!("https://{PROTOCOL_SCHEME}.about/")), Some(InternalPage::About));
-        assert_eq!(page_of(&format!("http://{PROTOCOL_SCHEME}.chrome/index.html")), Some(InternalPage::Chrome));
+        assert_eq!(page_of(&format!("https://{PROTOCOL_SCHEME}.chrome/index.html")), Some(InternalPage::Chrome));
         assert_eq!(page_of(&s("://history")), Some(InternalPage::History));
         assert_eq!(page_of(&s("://stats")), Some(InternalPage::Stats));
         assert_eq!(page_of(&s("://overlay/")), Some(InternalPage::Overlay));
@@ -558,7 +556,6 @@ mod tests {
             ".com/?q=1",
             ".site/privacy",
             ".settings.example.com/",
-            ".settings:8443/",
             ".settings@evil.com/",
             ".settings.invalid/",
             ".invalid/",
@@ -573,6 +570,45 @@ mod tests {
                 assert_eq!(to_display_url(&url), url);
                 assert_eq!(to_load_url(&url), url);
             }
+        }
+    }
+
+    /// Each of them would load a page of ours in an engine that has our scheme, or looks like it.
+    #[test]
+    fn other_ways_to_write_our_addresses_are_ours_and_no_page() {
+        let name = PROTOCOL_SCHEME;
+        let (half, rest) = name.split_at(3);
+        for url in [
+            format!("https://evil.com@{name}.settings/"),
+            format!("https://evil.com:secret@{name}.settings/"),
+            format!("https://{name}.settings:8443/"),
+            format!("https://{name}.settings./"),
+            format!("http://{name}.settings/"),
+            format!("http://{name}.settings:443/"),
+            format!("{name}://settings:443/"),
+            format!("{name}://evil.com@settings/"),
+            format!("{name}://settings\\@evil.com/"),
+            format!("{name}://set tings/"),
+            format!("{name}://%73ettings/"),
+            format!("{name}:settings"),
+            format!("{name}://"),
+        ] {
+            assert!(is_internal(&url), "a website could load {url}");
+            assert_eq!(page_of(&url), None, "{url}");
+            assert!(!loads_in_internal_view(&to_load_url(&url)) || page_of(&to_load_url(&url)).is_none(), "{url}");
+        }
+        // The engines read these as the plain address, and so do we.
+        for url in [
+            format!("https://{name}.settings:443/"),
+            format!("https://{name}.%73ettings/"),
+            format!("https:\\\\{name}.settings\\"),
+            format!("https://{name}.sett\tings/"),
+            format!(" \t https://{name}.settings/"),
+            format!("HTTPS://{}.SETTINGS/", name.to_ascii_uppercase()),
+            format!("{half}\t{rest}://settings"),
+        ] {
+            assert!(is_internal(&url), "a website could load {url:?}");
+            assert_eq!(page_of(&url), Some(InternalPage::Settings), "{url:?}");
         }
     }
 

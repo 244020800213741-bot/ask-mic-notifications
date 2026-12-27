@@ -62,8 +62,14 @@ pub enum Capability {
 }
 
 impl Capability {
+    /// What a view may ask. A tab has the rights of a page of ours only when Rust made its view for one
+    /// (`ours`): a view for websites is a website, whatever address it reports.
+    pub fn of_view(source: Source, url: &str, ours: bool) -> Capability {
+        if matches!(source, Source::Tab(_)) && !ours { Capability::Web } else { Self::of(source, url) }
+    }
+
     /// Classify a sender. `url` is the URL the engine reports for the message.
-    pub fn of(source: Source, url: &str) -> Capability {
+    fn of(source: Source, url: &str) -> Capability {
         match source {
             // The top bar view only ever loads the chrome page (its navigation
             // handler blocks everything else), but verify anyway.
@@ -1458,6 +1464,30 @@ mod tests {
             let url = format!("https://{PROTOCOL_SCHEME}.{site}/");
             assert_eq!(Capability::of(Source::Tab(1), &url), Capability::Web, "{url}");
         }
+    }
+
+    #[test]
+    fn a_view_for_websites_never_gets_the_rights_of_a_page() {
+        for page in InternalPage::ALL {
+            for url in [page.load_url(), page.display_url()] {
+                assert_eq!(Capability::of_view(Source::Tab(1), &url, false), Capability::Web, "{url}");
+            }
+        }
+        let name = PROTOCOL_SCHEME;
+        for url in [
+            format!("https://evil.com@{name}.settings/"),
+            format!("https://{name}.settings:443/"),
+            format!("https://{name}.%73ettings/"),
+            format!("https:\\\\{name}.settings\\"),
+            format!("https://{name}.set\ttings/"),
+        ] {
+            assert_eq!(Capability::of_view(Source::Tab(1), &url, false), Capability::Web, "{url:?}");
+            assert!(protocol::is_internal(&url), "and no website goes there: {url:?}");
+        }
+        assert_eq!(Capability::of_view(Source::Tab(1), &internal("settings"), true), Capability::Settings);
+        assert_eq!(Capability::of_view(Source::Tab(1), "https://example.com/", true), Capability::Web);
+        // The bar and the panels have no kind of view: their address decides, as before.
+        assert_eq!(Capability::of_view(Source::Chrome, &internal("chrome"), false), Capability::Chrome);
     }
 
     #[test]

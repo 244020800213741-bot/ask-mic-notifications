@@ -474,13 +474,15 @@
 
   // Internal URLs, in display form (scheme://host) or in the form WebView2
   // loads them (https://scheme.host). A website can start with the same name.
+  // The same rule as `split_internal` in protocol.rs.
   function isInternal(url) {
     if (typeof url !== "string" || !META.scheme) return false;
-    var lower = url.toLowerCase();
-    if (lower.indexOf(META.scheme + "://") === 0) return true;
-    var web = /^https?:\/\/([^\/?#]*)/.exec(lower);
-    return !!web && web[1].indexOf(META.scheme + ".") === 0 &&
-      (META.hosts || []).indexOf(web[1].slice(META.scheme.length + 1)) !== -1;
+    var at;
+    try { at = new URL(url); } catch (_) { return url.trim().toLowerCase().indexOf(META.scheme + ":") === 0; }
+    if (at.protocol === META.scheme + ":") return true;
+    var host = at.hostname.replace(/\.+$/, "");
+    return /^https?:$/.test(at.protocol) && host.indexOf(META.scheme + ".") === 0 &&
+      (META.hosts || []).indexOf(host.slice(META.scheme.length + 1)) !== -1;
   }
 
   // A link of the top bar or of the New Tab page, clicked as in any page: the middle button and Ctrl
