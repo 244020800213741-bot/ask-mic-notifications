@@ -21,8 +21,8 @@ Gunwale is an open-source desktop browser written in Rust (`tao` + `wry`, editio
 - **Time Machine (`gunwale://timemachine`, `src/timemachine/`):** keeps copies of the pages you visit, only on this computer, so that you can see what changed (text line by line, appearance side by side or under a divider, links and images), read a page offline without its scripts, recover its texts, images and links, and bring back the tabs of another day. It reads a page once, after it settled, and never writes to it: no observers, no hooks. What is typed in forms, sign-in and payment pages, and private windows are never saved. Each part is kept once (SHA-256), compressed, under a limit that you choose (100 MB to 2 GB, 250 MB at first). Three modes: smart, only watched sites, only when you ask.
 - **Local statistics (`gunwale://stats`):** 100% local SQLite dashboard (schema v5) (`Today`, `7d`, `30d`, `All`) with zero chart libraries, zero telemetry, live Rust RAM readout, blocked/visited domain breakdowns, daily activity, time-of-day distribution, and download stats. Private Browsing is never recorded.
 - **Native styled context menus:** rendered in the shared `overlay` view (zero extra WebViews) across tabs, tab groups, web pages, New Tab, and toolbar icons — right-click optional toolbar icons (Downloads, Private Window, Statistics, etc.) to hide or restore them directly from the bar or Settings.
-- **Public AdBlock lists (`src/adblock.rs`):** Peter Lowe's Ad and Tracking Server List, EasyList, EasyPrivacy, uBlock Origin Filters, EasyList Cookie, and Fanboy's Annoyances in 3 selectable sizes (**Compact**, **Balanced**, **Full**). Lazy-loaded binary snapshots keep idle RAM at zero, read in the background and paired with a strict same-site first-party guard, domain-only cosmetic CSS, weekly `ETag`/`304` updates, custom rules, and per-site exceptions. On Linux and macOS, where WebKit takes at most 150,000 rules per list, larger sets are split into several native lists, so none is ignored; on Windows the built-in engine checks each request and has no such limit.
-- **Clean New Tab & deep customization:** three complete New Tab pages to start from (Zen, Classic, Dashboard), a blank page or a site of yours, with patterns, a blurred photo, clock and notes, a **live New Tab preview** inside `Settings → New Tab page`, 18 curated pure-CSS themes (one for light and one for dark, following the system) plus **Custom Theme Studio** (live WCAG contrast check & JSON import/export), an accent colour for any theme, 3 densities, a **Vertical Sidebar** (`Ctrl+B`) that can stay as icons and open over the page under the pointer, **Tab Groups** with drag-and-drop, **Split View** (`Ctrl+Alt+S`), **Tab Search** (`Ctrl+Shift+A`), **tab cards** with a picture and the memory of the page, **Energy Saver**, opt-in **Page Preloading** (off by default), and live `en` / `pt-BR` / `fr` / `ru` switching (**1,697 keys**, exact parity tested).
+- **Public AdBlock lists (`src/filter_lists.rs`, `src/adblock.rs`):** Peter Lowe's Ad and Tracking Server List, EasyList, EasyPrivacy, uBlock Origin Filters, EasyList Cookie, and Fanboy's Annoyances in 3 selectable sizes (**Compact**, **Balanced**, **Full**). Lazy-loaded binary snapshots keep idle RAM at zero, read in the background and paired with a strict same-site first-party guard, cosmetic CSS, weekly `ETag`/`304` updates for each list by itself, custom rules, and per-site exceptions. A list that didn't come is named in Settings and in the shield, with the reason, and asked for again minutes later. Ads inside YouTube videos are taken out too (`src/video_ads.rs`). On Linux and macOS, where WebKit takes at most 150,000 rules per list, larger sets are split into several native lists, so none is ignored; on Windows the built-in engine checks each request and has no such limit.
+- **Clean New Tab & deep customization:** three complete New Tab pages to start from (Zen, Classic, Dashboard), a blank page or a site of yours, with patterns, a blurred photo, clock and notes, a **live New Tab preview** inside `Settings → New Tab page`, 18 curated pure-CSS themes (one for light and one for dark, following the system) plus **Custom Theme Studio** (live WCAG contrast check & JSON import/export), an accent colour for any theme, 3 densities, a **Vertical Sidebar** (`Ctrl+B`) that can stay as icons and open over the page under the pointer, **Tab Groups** with drag-and-drop, **Split View** (`Ctrl+Alt+S`), **Tab Search** (`Ctrl+Shift+A`), **tab cards** with a picture and the memory of the page, **Energy Saver**, opt-in **Page Preloading** (off by default), and live `en` / `pt-BR` / `fr` / `ru` switching (**1,723 keys**, exact parity tested).
 - **Shortcuts, search engines & one file for all of it (`src/keys.rs`, `src/customization.rs`):** 46 commands with keys you can change and a check for conflicts, search engines of your own with a keyword in the address bar (`yt rust`, `gh gunwale`), and export/import of the whole customization as one JSON file without passwords, history or privacy choices.
 - **Links behind the page & their address in a corner:** middle click, `Ctrl`+click and *Open link in new tab* load in the background on the three systems (`Shift` brings the tab to the front), and the address of the link under the pointer shows in a corner, with the host never cut.
 - **Encrypted local vault & smart login popup (`src/vault.rs`, `src/autofill.rs`):** lazy AES-256-GCM vault (key sealed with DPAPI on Windows, kept in the system keyring on Linux, or in a `0600` file on macOS and where there is no keyring) for passwords, payment methods (never stores CVV), addresses, and documents, paired with a top-right save/update and 1-click autofill popup reusing the shared `overlay` view. Strict origin matching never downgrades HTTPS to HTTP; disabled in Private Browsing; CSV import/export and dedicated `gunwale://passwords`.
@@ -36,6 +36,7 @@ Gunwale is an open-source desktop browser written in Rust (`tao` + `wry`, editio
 - [Benchmarks (Windows)](#benchmarks-windows)
 - [Benchmarks (Linux)](#benchmarks-linux)
 - [More features](#more-features)
+- [Common questions](#common-questions)
 - [Build from source](#build-from-source)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [Where your data lives](#where-your-data-lives)
@@ -72,7 +73,22 @@ Pre-built binaries for `v1.0.0-beta.8` (**Gunwale 1.0-b8 — Keel**, Open Sea ch
 | macOS (Intel) | Disk Image (`.dmg`) / App Bundle (`.zip`) | `Gunwale-v1.0.0-beta.8-macos-x86_64.dmg` / `.zip` |
 | All | SHA-256 Checksums | `SHA256SUMS.txt` |
 
-On Linux, MP4 video (H.264/AAC) needs a GStreamer codec package. The `.deb` installs it; with the AppImage or the tarball, install it yourself: `gstreamer1.0-libav` (Debian, Ubuntu) or `gstreamer1-plugin-libav` (Fedora). Without it, an MP4 address is downloaded instead of played.
+### What Linux needs
+
+Gunwale shows websites with the web engine of your system, **WebKitGTK 4.1**, and uses **OpenSSL 3**. The `.deb` installs both. The AppImage and the tarball take them from your system, so install them once:
+
+| System | Command |
+|---|---|
+| Arch, CachyOS, Manjaro | `sudo pacman -S --needed webkit2gtk-4.1 openssl-3` |
+| Debian 12+, Ubuntu 22.04+ | `sudo apt install libwebkit2gtk-4.1-0 libssl3` |
+| Fedora | `sudo dnf install webkit2gtk4.1 openssl3-libs` |
+| openSUSE | `sudo zypper install libwebkit2gtk-4_1-0 libopenssl3` |
+
+If something is missing, the AppImage says what, with the command for your system, in the terminal or in a window. An automatic test runs that command and starts the program on eight systems: Arch, CachyOS, Fedora, openSUSE Tumbleweed, Debian 12 and 13, Ubuntu 22.04 and 24.04. On Arch and CachyOS it opens a page too.
+
+- **The AppImage says that it can't mount itself:** install `fuse3`, or start it with `--appimage-extract-and-run`.
+- **MP4 video (H.264/AAC)** needs a codec package: `gst-libav` (Arch), `gstreamer1.0-libav` (Debian, Ubuntu; the `.deb` installs it) or `gstreamer1-plugin-libav` (Fedora). Without it, an MP4 address is downloaded instead of played.
+- **An empty window or a flickering page** comes from some graphics drivers: start Gunwale with `WEBKIT_DISABLE_DMABUF_RENDERER=1` in front of its name.
 
 ### Check your download
 
@@ -178,6 +194,28 @@ Same laptop (i7-11800H, Windows 11 build 26300), WebView2 `159.0.4402.78`, relea
 The gain is in the start and in memory that goes back to Windows once a window has been minimized for 30 s. That memory can come back when the window does: the private bytes, which also count what Windows may write to its page file, don't go down. Real websites take a little more, because the ad blocker now applies the hiding rules for classes and names that `1.0-b7.1` left out; with the blocker off both versions take the same. At rest both use about 0.6% of one processor core, with the graphics card at 0% and none of its own memory. The pictures of the New Tab page are opt-in: a gradient or a pattern costs 2 to 3 MB, a photo about 29 MB.
 
 **Disk at rest** (2026-12-27, samples of 30 s, the Time Machine on): the whole process tree reads and writes less than 0.01 MB/s each with the New Tab page, and 0.02 at most with five real websites open (two runs); minimized, less than 0.004. Loading those five sites took 1.0 to 1.2 MB/s read and 1.3 to 1.5 written. A site can still save files of its own: the first visit to YouTube in a profile stores 47 MB for offline use, in Edge too.
+
+### Four real websites, in four browsers
+
+Same laptop, with 16 GB of memory and about 2 GB of it free (2026-12-27). Four tabs: a search on YouTube, BBC News, a long article on Wikipedia and a project on GitHub, opened 8 s apart and read 60 s after the last one. Clean profiles that had been opened once, a window of 1280 × 820, each browser in turns, medians of 3 rounds. Each has the settings it comes with, but for one: *Sleep sooner when memory runs low* was off in Gunwale, so that all four tabs stayed awake.
+
+| What is counted | `1.0-b8` | `1.0-b7.1` | Chrome 159 | Edge 159 |
+|---|---:|---:|---:|---:|
+| **RAM that only this browser holds** (private working set) | **`302 MB`** | `288 MB` | `955 MB` | `1,661 MB` |
+| The same, and what Windows may have moved to the disk (private bytes) | `706 MB` | `692 MB` | `1,254 MB` | `2,017 MB` |
+| The RAM of each process added up, so that shared parts count many times | `807 MB` | `790 MB` | `2,317 MB` | `3,300 MB` |
+| Processes | `12` | `12` | `30` | `33` |
+| RAM with only a New Tab | `103 MB` | `101 MB` | `169 MB` | `401 MB` |
+
+All three sums are true, and the Task Manager of Windows shows the first one. That is how one program can say 300 MB and another 700 or 800 for the same four tabs: compare only numbers of the same kind. The `97 MB` of the first table are a New Tab and nothing else: websites need more, in every browser.
+
+Gunwale comes with its ad blocker on, and the other two come without one. The difference isn't from there: with the blocker off it held `297 MB`, and `302 MB` again with it on (3 more rounds in turns).
+
+**A longer session** (one run, all settings as they come): about 60 more pages in those four tabs took 22 minutes, and the browser held between `411` and `705 MB`. The highest number came while a YouTube video went on playing in another tab: in a check of its own that was `488 MB`, and `303 MB` 45 s after the video was paused. Left alone it went down to `340 MB` in 5 minutes, because three tabs went to sleep by themselves, and stayed at `318 MB` from minute 14 on. With every tab closed it kept `225 MB` and not the `97` of the start: more than half of that is the graphics process of the engine.
+
+**Several tabs of one site:** four tabs of YouTube held `395 MB`, and four of GitHub `276 MB`. With *Share memory between tabs of the same site* on it was `599` and `316 MB`, because a tab in the same process as the one you see can't rest. The private bytes go the other way, from `1,113` to `874 MB` and from `676` to `525`. So that option stays off until you turn it on.
+
+**To use less,** open `Settings → Performance & memory`: a shorter time in *Sleep after*, or a limit in *Most tabs awake at once*. A tab that plays a video or music always stays awake.
 
 ### `1.0-b5` against `1.0-b4`
 
@@ -297,9 +335,34 @@ The memory comes from the graphics driver, which now loads only for pages that d
 - **Voice and video calls (WebRTC):** the default settings let them connect on Windows and macOS (tried with a real connection on Windows only), and sites don't learn the address of the computer in the local network. An option in `Settings → Privacy & security` also hides the public IP address: calls then go only through the relay of the service, and don't connect where it has none. *Strict* and private windows start with it on. On Linux, where the web engine still treats WebRTC as experimental, calls are blocked until the switch there is turned off.
 - **Isolated Private Browsing (`src/private_mode.rs`):** ephemeral profile per private window (`Ctrl+Shift+N` or `--private`), zero writes to `storage.sqlite3`, `session.json`, or `config/`, hardened privacy defaults, automatic cleanup on close, and defensive orphan cleanup on startup.
 - **Multi-profile Migration v3 (`src/migration.rs`):** auto-detects profiles from Chrome, Edge, Brave, Opera/GX, Vivaldi, Chromium, Arc (Windows), Firefox, LibreWolf, Waterfox, and Zen; scans preview counts; reads temporary read-only copies; preserves nested bookmark folders (`bookmark_folders`), history range (`days30`/`days90`/`all`), Top Sites, and search engines (`Web Data`) with one-click Undo (`import_batch_id`), plus Netscape HTML and JSON backup/restore.
-- **Site Scripts & Styles (`src/userscripts.rs`):** per-domain Custom CSS and isolated JS rules with zero access to browser IPC or tokens and zero RAM cost when empty.
+- **Site Scripts & Styles (`src/userscripts.rs`):** per-domain Custom CSS and isolated JS rules with zero access to browser IPC or tokens and zero RAM cost when empty. It is not Tampermonkey: the `==UserScript==` header (`@match`, `@require`, `@grant`) and the `GM_*` functions are not read, so a script from a script site works only if it doesn't need them.
 - **Automatic and one-click updates (`src/updater.rs`, `src/update_install.rs`):** checks GitHub Releases at each start (at most once a day with automatic updates off) using `ETag`/`304`, on the Harbor (Stable) or Open Sea (Beta) channel. **Update and restart** downloads the file for your system, checks its SHA-256, swaps it with a way back and restores tabs, groups and drafts. It works with the Windows installer and portable versions, the Linux AppImage, `.deb` and single binary, and the macOS app. No daemon, no scheduled task.
 - **Internal pages:** `gunwale://newtab`, `gunwale://welcome`, `gunwale://settings` (14 sections), `gunwale://passwords`, `gunwale://stats`, `gunwale://bookmarks`, `gunwale://history`, `gunwale://downloads`, `gunwale://timemachine`, `gunwale://about`, `gunwale://error`, and `gunwale://https-warning`.
+
+## Common questions
+
+**Google or YouTube says "This browser or app may not be secure".**
+Up to `1.0-b7.1` that came in every private window and with the *Strict* privacy profile: they hide details of the computer, and Google refuses a browser that does. `1.0-b8` leaves Google's sign-in page out of that protection. With an older version, sign in from a normal window with the *Standard* profile. Google still decides by itself: its policy [doesn't allow its sign-in](https://developers.googleblog.com/en/upcoming-security-changes-to-googles-oauth-20-authorization-endpoint-in-embedded-webviews/) in programs with an embedded web engine, and in 2021 the team of WebView2, the engine that Gunwale uses on Windows, [wrote that it isn't supported there](https://github.com/MicrosoftEdge/WebView2Feedback/issues/1647). If an account is refused in a normal window too, use another browser for that account. Gunwale doesn't pretend to be another browser to get around it.
+
+**Do Netflix and other protected films play?**
+
+| System | Protected films |
+|---|---|
+| Windows | Yes since `1.0-b8`, with Widevine. Older versions stop with `D7701-1003`. Tried with a public protected film, not with an account of each service. |
+| Linux | No. The WebKitGTK of the distributions comes without Widevine, and a program can't add it. |
+| macOS | The engine has Apple's FairPlay and no Widevine: a service plays only if it supports Safari's way. Not tried yet. |
+
+**An ad shows in a YouTube video.**
+The ad blocker takes them out since `1.0-b8` (tried on Windows), whatever the size of its lists, while *Ads* is on in `Settings → Privacy & security`. YouTube changes how it sends them now and then. New lists don't help with that, a new version of Gunwale does: if you have the newest one and the ads stay, [tell us](https://github.com/Hansolox80/gunwale/issues) the address of the video.
+
+**Can I install extensions, such as an ad blocker?**
+No. On the websites of the Chrome Web Store and of Edge Add-ons, the button that installs one does nothing here. The ad blocker is built in, and `Settings → Site scripts & styles` runs small scripts and styles of your own.
+
+**A download asks *Keep* or *Discard*.**
+That happens only with *Warn about dangerous sites and downloads* on: Microsoft SmartScreen doesn't know the file. Keep it if you trust where it comes from.
+
+**Another program says that Gunwale uses 700 MB with a few tabs. The page here says less.**
+Both can be right: they count different things. See [four real websites](#four-real-websites-in-four-browsers).
 
 ## Build from source
 
@@ -398,7 +461,9 @@ src/
   keys.rs              Keyboard shortcuts: commands, usual keys and the person's changes
   autocomplete.rs      Which address completes what is typed in the address bar
   downloader.rs        Multi-part HTTP Range engine (work-stealing, redirects, same-origin cookies)
-  adblock.rs           Public list tiers (compact/balanced/full), snapshots, cosmetic CSS, ad-redirect extractor
+  adblock.rs           Request matcher, list tiers (compact/balanced/full), snapshots, cosmetic CSS, ad-redirect extractor
+  filter_lists.rs      Where the public lists come from: each one checked, kept and asked for again by itself
+  video_ads.rs         Takes the ads out of YouTube videos
   privacy.rs           Privacy profiles, tracking-parameter stripper, HTTPS-Only, conditional JS shields
   private_mode.rs      Ephemeral Private Browsing profiles & startup orphan cleanup
   timemachine/         Time Machine: reads a page once, writes it again without scripts, keeps and compares it
@@ -423,7 +488,7 @@ src/
   favicons.rs, downloads.rs, zoom.rs, page_scripts.rs, wallpaper.rs, pictures.rs
   platform/            Windows (WebView2/DWM), Linux (WebKitGTK), macOS (WKWebView)
 ui/
-  locales/             en, pt-BR, fr & ru (1,697 keys, exact parity tested)
+  locales/             en, pt-BR, fr & ru (1,723 keys, exact parity tested)
   shared/              tokens.css, motion.css, common.js, newtab.js
   chrome/              Frameless top bar, vertical sidebar, Tab Groups, Split View, clean NTP
   overlay/             Shared overlay: popovers, 368px Downloads popover, native context menus, login popups

@@ -32,6 +32,11 @@
 - **Less memory while minimized**, and more ways to keep fewer tabs awake in `Settings → Performance & memory`.
 
 ### Fixes
+- **Netflix, YouTube and Google on Windows:** protected films play instead of stopping with `D7701-1003`, the ads in YouTube videos are blocked, and a protection of ours no longer makes Google refuse the sign-in in private windows or with *Strict* privacy.
+- **A stronger ad blocker:** the uBlock list came only in part, and a list that failed was asked for again a week later without a word. Lists that are missing are named now, with the reason. On Windows, the ads in frames were never stopped.
+- **Sites can't open tabs and windows by themselves** on Windows and macOS. On Windows the shield says when one tried, and can open it.
+- **Downloads on Windows:** programs no longer stay at `0 B`, a lost connection is tried again, and a download that can't end says why. With the SmartScreen option on, a file that Microsoft doesn't know asks *Keep* or *Discard*.
+- **The AppImage says what is missing** on Arch, CachyOS, Fedora and other systems, with the command that installs it, instead of not opening.
 - **Text you typed stays:** a tab that went to sleep by itself could lose what was written in its fields.
 - **Calls work with the default settings:** on Windows, voice and video calls could not connect on services without a relay of their own. Who prefers to hide the public IP address, even if some calls stop working, has a switch in `Settings → Privacy & security`.
 - **Private windows:** resetting settings or clearing data there no longer touches, or pretends to touch, what belongs to the normal profile.
@@ -63,7 +68,7 @@ Thank you to [@itsvoltre](https://github.com/itsvoltre), who proposed and first 
 | `gunwale-v1.0.0-beta.8-windows-x64.exe` | Standalone release executable. |
 
 ### Linux (x86_64)
-> **Requirement:** WebKitGTK 4.1 (`libwebkit2gtk-4.1-0`, `libgtk-3-0`, `libsoup-3.0-0`). For MP4 video, also install `gstreamer1.0-libav`.
+> **Requirement:** WebKitGTK 4.1 and OpenSSL 3. The `.deb` installs them; for the other files, [one command for your system](https://github.com/Hansolox80/gunwale#what-linux-needs) does.
 
 | File | Description |
 |------|-------------|
@@ -118,6 +123,8 @@ Get-FileHash -Algorithm SHA256 .\gunwale-v1.0.0-beta.8-windows-x64-setup.exe
 - Installers and binaries have no commercial signature, so Windows SmartScreen, macOS Gatekeeper or an antivirus may show a warning.
 - macOS builds pass compilation, lint and automated tests, but have not yet been tested by hand on physical macOS hardware. That includes updates there.
 - On macOS, WebKit has no way to send the Global Privacy Control and Do Not Track headers, and the vault key is kept in a protected file.
+- On Linux, films with copy protection (Netflix, Disney+, Prime Video) don't play: the web engine of the distributions has no Widevine.
+- Google can refuse the sign-in of an account in browsers built on WebView2, whatever they do: see [Common questions](https://github.com/Hansolox80/gunwale#common-questions).
 - On Linux, downloads use one connection and cannot be paused unless you retry them or use *Ask where to save*.
 - Pasting a long text copied from a web page can take a few seconds in rich editors such as Gemini, and a whole article can hold the tab for much longer: the editor works through the formatting that comes with the text. On Windows it took no longer than in Microsoft Edge in our tests; on Linux it takes longer than on Windows. Plain text is much faster, for example after passing it through Notepad.
 - On Windows keyboards with `AltGr`, such as US-International, `Ctrl+Alt+S` types a letter. Use `Alt+Shift+S` for Split View there.
@@ -131,31 +138,28 @@ Get-FileHash -Algorithm SHA256 .\gunwale-v1.0.0-beta.8-windows-x64-setup.exe
 **Gunwale 1.0-b8** fica do seu jeito, dos atalhos de teclado à Nova Aba. No Windows, instala e desinstala sem pedir permissão de administrador. Também corrige mais de cem defeitos.
 
 - **Máquina do Tempo:** guarda cópias das páginas que você visita, só no seu computador, para comparar o que mudou, ler offline e recuperar textos, imagens e sessões de abas.
-- **Personalização:** 18 temas, cor de destaque, densidade, barra lateral que abre com o ponteiro, atalhos que você muda e tudo em um arquivo para levar.
+- **Netflix, YouTube e Google no Windows:** filmes protegidos tocam, os anúncios dos vídeos do YouTube são bloqueados e uma proteção nossa não faz mais o Google recusar o login em janela privada.
+- **Downloads e chamadas no Windows:** um arquivo não fica mais parado em 0 B, e chamadas de voz e vídeo conectam com as configurações padrão.
+- **Personalização:** 18 temas, densidade, barra lateral que abre com o ponteiro, atalhos que você muda, buscadores com palavra-chave e tudo em um arquivo para levar.
 - **Links em segundo plano:** o botão do meio e `Ctrl`+clique abrem a aba atrás da página, e o endereço do link aparece no canto.
-- **Buscadores com palavra-chave:** digite `yt rust` para buscar no YouTube, ou adicione os seus.
-- **O que você digitou fica:** uma aba que dormia sozinha podia perder o texto escrito nos campos da página.
-- **Chamadas de voz e vídeo no Windows:** agora conectam com as configurações de fábrica, também em serviços sem retransmissor próprio. Quem prefere ocultar o IP público tem uma opção em Privacidade e segurança.
 -->
 
 <!-- fr
 **Gunwale 1.0-b8** s’adapte à vos goûts, des raccourcis clavier à la page Nouvel onglet. Sous Windows, il s’installe et se désinstalle sans droits d’administrateur. Cette version corrige aussi plus de cent défauts.
 
 - **Machine à remonter le temps :** garde des copies des pages visitées, seulement sur votre ordinateur, pour voir ce qui a changé, les lire hors ligne et retrouver textes, images et sessions.
-- **Personnalisation :** 18 thèmes, couleur d’accent, densité, barre latérale qui s’ouvre sous le pointeur, raccourcis modifiables et un fichier pour tout emporter.
+- **Netflix, YouTube et Google sous Windows :** les films protégés sont lus, les publicités des vidéos YouTube sont bloquées et une de nos protections ne fait plus refuser la connexion à Google en fenêtre privée.
+- **Téléchargements et appels sous Windows :** un fichier ne reste plus bloqué à 0 octet, et les appels vocaux et vidéo aboutissent avec les réglages par défaut.
+- **Personnalisation :** 18 thèmes, densité, barre latérale qui s’ouvre sous le pointeur, raccourcis modifiables, mots-clés de recherche et un fichier pour tout emporter.
 - **Liens en arrière-plan :** le bouton du milieu et `Ctrl`+clic ouvrent l’onglet derrière la page, et l’adresse du lien s’affiche dans un coin.
-- **Moteurs de recherche avec mot-clé :** tapez `yt rust` pour chercher sur YouTube, ou ajoutez les vôtres.
-- **Le texte saisi reste :** un onglet qui se mettait en veille tout seul pouvait perdre ce qui était écrit dans ses champs.
-- **Appels vocaux et vidéo sous Windows :** ils aboutissent avec les réglages d’origine, même si le service n’a pas de relais. Une option permet de masquer l’adresse IP publique.
 -->
 
 <!-- ru
 **Gunwale 1.0-b8** настраивается на ваш вкус: от сочетаний клавиш до новой вкладки. В Windows он устанавливается и удаляется без прав администратора. Исправлено больше ста ошибок.
 
 - **Машина времени:** хранит копии посещённых страниц только на вашем компьютере: можно увидеть, что изменилось, читать без интернета и вернуть тексты, картинки и вкладки.
-- **Настройка внешнего вида:** 18 тем, цвет акцента, плотность, боковая панель под указателем, свои сочетания клавиш и один файл со всеми настройками.
+- **Netflix, YouTube и Google в Windows:** защищённые фильмы воспроизводятся, реклама в видео YouTube блокируется, а наша защита больше не мешает входить в Google в приватном окне.
+- **Загрузки и звонки в Windows:** файл больше не застревает на 0 Б, а голосовые и видеозвонки соединяются со стандартными настройками.
+- **Настройка внешнего вида:** 18 тем, плотность, боковая панель под указателем, свои сочетания клавиш, поиск по ключевому слову и один файл со всеми настройками.
 - **Ссылки в фоне:** средняя кнопка и `Ctrl`+щелчок открывают вкладку за страницей, а адрес ссылки виден в углу.
-- **Поиск по ключевому слову:** введите `yt rust`, чтобы искать на YouTube, или добавьте свои системы.
-- **Введённый текст остаётся:** вкладка, которая засыпала сама, могла потерять написанное в полях страницы.
-- **Голосовые и видеозвонки в Windows:** теперь соединяются со стандартными настройками, даже если у сервиса нет ретранслятора. В настройках можно скрыть публичный IP-адрес.
 -->
