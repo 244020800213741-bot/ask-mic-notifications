@@ -699,17 +699,25 @@ fn snapshot(view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
 
 /// A change of the ad blocker reaches the pages that an open view loads after it, also at once.
 fn later_script(page: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
+    // Says which page answers too: without that a failure on macOS had two possible causes.
+    const ASK: &str = "[document.later, location.pathname.slice(1), document.readyState].join(' ')";
+    let mut arrives = |name: &str, place: &str| {
+        let (tell, told) = std::sync::mpsc::channel();
+        let mut answer = String::new();
+        wait_for(Duration::from_secs(10), || {
+            let tell = tell.clone();
+            let _ = page.evaluate_script_with_callback(ASK, move |a| tell.send(a).unwrap_or_default());
+            answer = told.try_iter().last().unwrap_or(std::mem::take(&mut answer));
+            answer.ends_with(&format!("{place} complete\""))
+        });
+        check(name, &answer, &format!("\"loading {place} complete\""));
+    };
     platform::run_at_start(page, "document.later = document.readyState + (document.body ? ' late' : '');");
-    page.load_url(&app_page()).expect("the engine loads it");
-    let (tell, told) = std::sync::mpsc::channel();
-    let mut answer = String::new();
-    wait_for(Duration::from_secs(10), || {
-        let tell = tell.clone();
-        let _ = page.evaluate_script_with_callback("document.later || ''", move |a| tell.send(a).unwrap_or_default());
-        answer = told.try_iter().last().unwrap_or(std::mem::take(&mut answer));
-        answer.len() > 2
-    });
-    check("a script that comes later runs at the start of the next page", &answer, "\"loading\"");
+    let address = app_page();
+    page.load_url(&address).expect("the engine loads it");
+    arrives("a script that comes later runs at the start of the next page", "one");
+    page.load_url(&address.replace("/one", "/two")).expect("the engine loads it");
+    arrives("and of the one after it", "two");
 }
 
 /// Which key systems the engine has for films that sites protect. Windows has to give keys for

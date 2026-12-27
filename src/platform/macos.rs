@@ -406,7 +406,7 @@ pub fn run_at_start(view: &WebView, script: &str) {
             WKUserScriptInjectionTime::AtDocumentStart,
             false,
         );
-        view.webview().configuration().userContentController().addUserScript(&script);
+        view.manager().addUserScript(&script);
     }
 }
 
