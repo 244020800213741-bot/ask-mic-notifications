@@ -60,7 +60,8 @@
       var page = inside(view);
       if (!page) return;
       page.addEventListener("click", function (e) {
-        var link = e.target.closest && e.target.closest("a");
+        // The function of our page: a form in the saved one can have a field named `closest`.
+        var link = e.target !== page && Element.prototype.closest.call(e.target, "a");
         if (!link) return;
         e.preventDefault();
         if (link.dataset.to) onOpen(link.dataset.to);

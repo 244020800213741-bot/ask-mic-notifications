@@ -148,7 +148,7 @@
         inside(n.shadowRoot, inSvg, pre);
         body.push(0);
       }
-      inside(n, inSvg && name !== "foreignObject", pre || name === "pre");
+      inside(n, inSvg && name !== "foreignObject" && name !== "desc" && name !== "title", pre || name === "pre");
     }
     body.push(0);
   }

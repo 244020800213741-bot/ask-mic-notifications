@@ -511,6 +511,8 @@ const DRAWN: &[&str] = &[
     "feMerge", "feMergeNode", "feOffset", "filter", "foreignObject", "g", "line", "linearGradient", "marker", "mask", "path",
     "pattern", "polygon", "polyline", "radialGradient", "rect", "stop", "svg", "symbol", "text", "textPath", "title", "tspan", "use",
 ];
+/// Inside these the parser of a page is out of the drawing: other elements, with other attributes.
+const HOLDS_HTML: &[&str] = &["foreignObject", "desc", "title"];
 /// Elements without content and without an end.
 const EMPTY: &[&str] = &["area", "br", "col", "hr", "img", "input", "wbr"];
 
@@ -584,7 +586,7 @@ impl Writer<'_> {
                     open.push((name, end.to_string()));
                 }
                 Token::Start(name, at) => {
-                    let in_svg = open.iter().rev().map(|(n, _)| *n).take_while(|n| *n != "foreignObject").any(|n| n == "svg");
+                    let in_svg = open.iter().rev().map(|(n, _)| *n).take_while(|n| !HOLDS_HTML.contains(n)).any(|n| n == "svg");
                     let drawn = in_svg || name == "svg";
                     let known = if drawn { DRAWN.contains(&name.as_str()) } else { NAMES.contains(&name.as_str()) || is_own_name(name) };
                     // The parser of a page would take these apart: a link in a link ends the first one.
@@ -670,10 +672,14 @@ impl Writer<'_> {
         for name in names {
             let Value::Text(value) = &at[name] else { continue };
             let styled;
-            let value = if name == "style" {
+            // Only places in the same drawing. The script says so too, but a page can make its names up.
+            if drawn && name.eq_ignore_ascii_case("href") && !value.starts_with('#') {
+                continue;
+            }
+            let value = if name.eq_ignore_ascii_case("style") {
                 styled = css::clean(value, &self.capture.base, self.capture.dark, &|url| self.kept.address(url));
                 &styled
-            } else if drawn && value.contains("url(") {
+            } else if drawn && value.contains('(') {
                 styled = css::clean(value, "", self.capture.dark, &|_| None);
                 &styled
             } else {
@@ -699,7 +705,7 @@ fn is_harmless(name: &str, drawn: bool) -> bool {
         return false;
     }
     if drawn {
-        // Only places in the same drawing: see `capture.js`.
+        // `href` only for places in the same drawing: see `attributes`.
         return simple(name) && !matches!(lower.as_str(), "src" | "xmlns") || lower == "viewbox";
     }
     const REFUSED: &[&str] = &[
@@ -780,6 +786,18 @@ mod tests {
     }
 
     #[test]
+    fn a_drawing_brings_no_address_either() {
+        let body = json!([
+            ["svg", { "STYLE": "fill:URL(https://t.example/a)", "fill": "URL(https://t.example/b)", "mask": "u\\72l(https://t.example/c)" }],
+            ["use", { "href": "https://t.example/d.svg#x", "HREF": "//t.example/e.svg#x" }], 0, ["use", { "href": "#a" }], 0,
+            ["desc", {}], ["img", { "srcset": "https://t.example/f 2x", "data": "https://t.example/g" }], 0, 0,
+            ["title", {}], ["foreignObject", {}], ["p", { "background": "https://t.example/h" }], "in", 0, 0, 0, 0
+        ]);
+        let html = html(body);
+        assert!(!html.contains("t.example") && html.contains("href=\"#a\"") && html.contains("in</p>"), "{html}");
+    }
+
+    #[test]
     fn what_a_parser_would_take_apart_stays_together() {
         assert_eq!(html(json!([["p", {}], "a", ["div", {}], "b", 0, 0])), "<div>a<div>b</div></div>");
         assert_eq!(html(json!([["p", {}], "a", ["b", {}], "b", 0, 0])), "<p>a<b>b</b></p>");
@@ -802,7 +820,7 @@ mod tests {
         let picture = format!("/blob/{}", hex(&hash_of(&svg)));
         assert!(page.html.contains(&format!("src=\"{picture}\"")), "{}", page.html);
         assert_eq!(page.files.len(), 3);
-        assert_eq!(page.files[1].bytes, b"p{color:red}");
+        assert_eq!(page.files[1].bytes, b"p{color:red}/**/");
         assert_eq!(String::from_utf8_lossy(&page.files[2].bytes), format!("a{{background:url(\"{picture}\")}}"));
         assert!(page.html.contains("media=\"(min-width:0)\""), "{}", page.html);
         assert!(page.html.contains("<title>T &lt;b&gt;</title>"), "{}", page.html);
