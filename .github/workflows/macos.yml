@@ -1,0 +1,58 @@
+name: CI (macOS)
+
+# The steps of ci.yml for macOS, on their own: GitHub has few of these machines, and a job can
+# wait for one for minutes. A new push doesn't stop the run before it, and on main every commit has
+# an answer of its own. Elsewhere, of the runs that wait for their turn only the newest stays.
+# After 15 minutes without a machine GitHub gives up ("The job was not acquired by Runner"):
+# that says nothing about the code. Start the run again with `gh run rerun <id> --failed`.
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # `check` is part of the key of the cache.
+  check:
+    name: Build & Test (macos-latest)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cargo check (all targets)
+        run: cargo check --all-targets
+
+      - name: Cargo clippy (all targets)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Cargo test
+        run: cargo test
+
+      # Opens a window with the engine of the system. Its result is for reading: it depends on
+      # the desktop and the engine version of the runner, so it does not decide the build.
+      - name: Engine checks (scroll bars, theme, clipboard, page menu)
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        run: MB_ENGINE_TESTS=1 cargo test --test engine

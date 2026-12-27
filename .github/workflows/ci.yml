@@ -2,11 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
   pull_request:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # On main every commit has an answer of its own; elsewhere a push stops the run before it.
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha }}
   cancel-in-progress: true
 
 permissions:
@@ -22,7 +23,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS is in macos.yml: a machine for it can take long to come.
+        os: [ubuntu-latest, windows-latest]
 
     steps: &steps
       - name: Checkout repository
