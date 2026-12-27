@@ -41,7 +41,8 @@ use wry::{WebView, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
 
 use super::update::as_launched;
 use super::{
-    AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, LinkClick, NativeFilterFn, MemoryDone, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal,
+    AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, FilesDone, LinkClick, MemoryDone, NativeFilterFn, PageText,
+    PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal,
     TitlebarMetrics, WebContextMenuInfo, WindowEventSignal, WindowThemeColors, linux_chooser, linux_egl,
 };
 use crate::adblock::NativeFilter;
@@ -52,6 +53,7 @@ use crate::energy::PowerStatus;
 use crate::keys::{self, Combo, Key};
 use crate::loads::{LoadEnd, LoadTracker};
 use crate::memory::{PageMemory, Pressure};
+use crate::timemachine::files::PageFiles;
 
 /// WebKitGTK popups are created natively (see [`Engine::attach_tab`]).
 pub const NATIVE_POPUPS: bool = true;
@@ -73,6 +75,8 @@ pub const DRAWS_WHEN_MINIMIZED: bool = false;
 pub const CAN_RAISE: bool = false;
 /// Whether a view shows an empty area until its page, hidden and maybe suspended, draws again.
 pub const SHOWS_BEFORE_DRAWING: bool = false;
+/// Whether [`page_files`] gives everything the page has, whatever it is asked for.
+pub const FILES_AT_ONCE: bool = true;
 pub const NEW_VIEW_MIXES_KEYS: bool = false;
 /// Ads and trackers are blocked natively (WebKit content filters).
 pub const CONTENT_BLOCKING: bool = true;
@@ -584,6 +588,34 @@ pub fn take_picture(view: &WebView, sharp: bool, done: PictureDone) {
             let pixels = pixels.map(|page| if sharp { page } else { crate::pictures::small(page) });
             done(pixels.as_ref().and_then(png_of));
         });
+    });
+}
+
+/// Run a script that only reads, in a world of its own.
+pub fn read_page(view: &WebView, script: &'static str, done: PageText) {
+    use javascriptcore::ValueExt;
+    view.webview().evaluate_javascript(script, Some(super::OWN_WORLD), None, gio::Cancellable::NONE, move |answer| {
+        let answer = answer.map_err(|e| tracing::warn!("the page can't be read: {e}")).ok();
+        done(answer.filter(|value| value.is_string()).map(|value| ValueExt::to_str(&value).to_string()));
+    });
+}
+
+/// The files of the page as WebKit has them in its memory. It only gives all of them at once.
+pub fn page_files(view: &WebView, _urls: Vec<String>, done: FilesDone) {
+    view.webview().save(webkit2gtk::SaveMode::Mhtml, gio::Cancellable::NONE, move |archive| {
+        let mut bytes = Vec::new();
+        match archive {
+            // It is in memory already, so this doesn't wait.
+            Ok(stream) => {
+                while let Ok(part) = stream.read_bytes(1 << 20, gio::Cancellable::NONE)
+                    && !part.is_empty()
+                {
+                    bytes.extend_from_slice(&part);
+                }
+            }
+            Err(e) => tracing::warn!("no files of the page: {e}"),
+        }
+        done(PageFiles::Mhtml(bytes));
     });
 }
 

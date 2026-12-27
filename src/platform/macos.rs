@@ -35,17 +35,20 @@ use objc2_app_kit::{
     NSUserInterfaceItemIdentification, NSView, NSWindow,
 };
 use objc2_core_foundation::{CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes};
-use objc2_foundation::{NSArray, NSDate, NSDictionary, NSError, NSNumber, NSPoint, NSSet, NSString, NSURL, NSUserDefaults};
+use objc2_foundation::{
+    NSArray, NSData, NSDate, NSDictionary, NSError, NSNumber, NSPoint, NSPropertyListMutabilityOptions,
+    NSPropertyListSerialization, NSSet, NSString, NSURL, NSUserDefaults,
+};
 use objc2_quartz_core::{CAGradientLayer, CATransaction};
 use objc2_web_kit::{
-    WKContentRuleList, WKContentRuleListStore, WKSnapshotConfiguration, WKUserContentController, WKWebView, WKWebsiteDataStore,
+    WKContentRuleList, WKContentRuleListStore, WKContentWorld, WKSnapshotConfiguration, WKUserContentController, WKWebView, WKWebsiteDataStore,
 };
 use tao::platform::macos::{WindowBuilderExtMacOS, WindowExtMacOS};
 use tao::window::{Window, WindowBuilder};
 use wry::{WebView, WebViewBuilder, WebViewExtMacOS, WryWebView};
 
 use super::{
-    ClearKinds, Cut, DownloadHooks, EngineOptions, NativeFilterFn, MemoryDone, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal,
+    ClearKinds, Cut, DownloadHooks, EngineOptions, FilesDone, MemoryDone, NativeFilterFn, PageText, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal,
     TitlebarMetrics, WindowEventSignal, WindowThemeColors,
 };
 use crate::adblock::NativeFilter;
@@ -54,6 +57,7 @@ use crate::drawer;
 use crate::energy::PowerStatus;
 use crate::keys::{self, Combo, Key};
 use crate::memory::{PageMemory, Pressure};
+use crate::timemachine::files::PageFiles;
 
 pub const NATIVE_POPUPS: bool = false;
 pub const NATIVE_DOWNLOADS: bool = false;
@@ -72,6 +76,8 @@ pub const DRAWS_WHEN_MINIMIZED: bool = false;
 pub const CAN_RAISE: bool = false;
 /// Whether a view shows an empty area until its page, hidden and maybe suspended, draws again.
 pub const SHOWS_BEFORE_DRAWING: bool = false;
+/// Whether [`page_files`] gives everything the page has, whatever it is asked for.
+pub const FILES_AT_ONCE: bool = true;
 pub const NEW_VIEW_MIXES_KEYS: bool = false;
 /// WKWebView cannot open `view-source:` addresses.
 pub const VIEW_SOURCE: bool = false;
@@ -456,6 +462,62 @@ pub fn take_picture(view: &WebView, sharp: bool, done: PictureDone) {
     });
     // SAFETY: a live view, on the main thread; the engine copies the block.
     unsafe { view.webview().takeSnapshotWithConfiguration_completionHandler(small.as_deref(), &block) };
+}
+
+/// Run a script that only reads, in a world of its own.
+pub fn read_page(view: &WebView, script: &'static str, done: PageText) {
+    let done = Cell::new(Some(done));
+    let block = RcBlock::new(move |answer: *mut AnyObject, _error: *mut NSError| {
+        let Some(done) = done.take() else { return };
+        // SAFETY: the engine passes a live object, or null and an error.
+        let answer = unsafe { answer.as_ref() }.and_then(|a| a.downcast_ref::<NSString>());
+        done(answer.map(NSString::to_string));
+    });
+    // SAFETY: a live view, on the main thread; the engine copies the block.
+    unsafe {
+        let world = WKContentWorld::worldWithName(&NSString::from_str(super::OWN_WORLD), MainThreadMarker::new_unchecked());
+        view.webview().evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+            &NSString::from_str(script),
+            None,
+            &world,
+            Some(&block),
+        );
+    }
+}
+
+/// The files of the page as WebKit has them in its memory. It only gives all of them at once.
+pub fn page_files(view: &WebView, _urls: Vec<String>, done: FilesDone) {
+    let done = Cell::new(Some(done));
+    let block = RcBlock::new(move |archive: *mut NSData, _error: *mut NSError| {
+        let Some(done) = done.take() else { return };
+        // SAFETY: the engine passes a live object, or null and an error.
+        let archive = unsafe { archive.as_ref() };
+        done(PageFiles::Files(archive.map(files_of_archive).unwrap_or_default()));
+    });
+    // SAFETY: a live view, on the main thread; the engine copies the block.
+    unsafe { view.webview().createWebArchiveDataWithCompletionHandler(&block) };
+}
+
+/// The files in a web archive, which is a property list.
+fn files_of_archive(archive: &NSData) -> Vec<(String, Vec<u8>)> {
+    // SAFETY: no format is asked for.
+    let list = unsafe {
+        NSPropertyListSerialization::propertyListWithData_options_format_error(archive, NSPropertyListMutabilityOptions::Immutable, std::ptr::null_mut())
+    };
+    let Ok(list) = list else { return Vec::new() };
+    let value = |list: &AnyObject, key: &str| {
+        list.downcast_ref::<NSDictionary>().and_then(|d| d.objectForKey(&NSString::from_str(key)))
+    };
+    let Some(files) = value(&list, "WebSubresources") else { return Vec::new() };
+    let Some(files) = files.downcast_ref::<NSArray>() else { return Vec::new() };
+    files
+        .iter()
+        .filter_map(|file| {
+            let url = value(&file, "WebResourceURL")?.downcast_ref::<NSString>()?.to_string();
+            let bytes = value(&file, "WebResourceData")?.downcast_ref::<NSData>()?.to_vec();
+            Some((url, bytes))
+        })
+        .collect()
 }
 
 /// The tab closed or went to sleep.
@@ -852,7 +914,7 @@ fn footprint_mb(process: libc::pid_t) -> Option<f32> {
         }
         used.ri_phys_footprint
     };
-    (used > 0).then(|| (used as f64 / 1_048_576.0) as f32)
+    (used > 0).then_some((used as f64 / 1_048_576.0) as f32)
 }
 
 // ---------------------------------------------------------------------------

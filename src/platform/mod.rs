@@ -224,6 +224,15 @@ impl DrawerEdge {
 /// may call it.
 pub type PictureDone = Box<dyn FnOnce(Option<Vec<u8>>) + Send>;
 
+/// Gets the answer of a script that read a page, or nothing. Never called when the page is gone.
+pub type PageText = Box<dyn FnOnce(Option<String>)>;
+
+/// Gets the files of a page that the engine still has. Never called when the page is gone.
+pub type FilesDone = Box<dyn FnOnce(crate::timemachine::files::PageFiles)>;
+
+/// The script world of the Time Machine: a page can neither see nor change what runs in it.
+const OWN_WORLD: &str = "time-machine";
+
 /// Gets what the process of a page takes, or nothing when the system can't tell. Another thread may
 /// call it.
 pub type MemoryDone = Box<dyn FnOnce(Option<crate::memory::PageMemory>) + Send>;

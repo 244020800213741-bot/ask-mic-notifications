@@ -26,7 +26,8 @@ use tao::platform::windows::WindowExtWindows;
 use tao::window::{Window, WindowBuilder};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler, CapturePreviewCompletedHandler,
+    AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
+    CapturePreviewCompletedHandler,
     ClearBrowsingDataCompletedHandler, ContentLoadingEventHandler, ContextMenuRequestedEventHandler,
     DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler, GetCookiesCompletedHandler,
     GetNonDefaultPermissionSettingsCompletedHandler, GetProcessExtendedInfosCompletedHandler, HistoryChangedEventHandler,
@@ -93,14 +94,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WNDPROC, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
     WINDOWPLACEMENT, WS_THICKFRAME, WindowFromPoint, XBUTTON1, XBUTTON2,
 };
+use serde_json::json;
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use wry::{MemoryUsageLevel, ScrollBarStyle, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
 use super::{
-    AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, EngineSwitches, LinkClick, NativeFilterFn, MemoryDone, PictureDone, PrivacyRequestPolicy, TabHooks,
-    TabSignal,
-    TitlebarMetrics, WebContextMenuInfo, WindowEventSignal, WindowThemeColors,
+    AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, EngineSwitches, FilesDone, LinkClick, MemoryDone, NativeFilterFn,
+    OWN_WORLD, PageText, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal, TitlebarMetrics, WebContextMenuInfo, WindowEventSignal, WindowThemeColors,
 };
 use crate::adblock::ResourceType;
 use crate::config::Paths;
@@ -108,6 +109,7 @@ use crate::energy::PowerStatus;
 use crate::keys::{self, Combo, Key};
 use crate::loads::{LoadEnd, LoadTracker};
 use crate::memory::{PageMemory, Pressure};
+use crate::timemachine::files::PageFiles;
 
 /// Popups use wry's handler (WebView2 opens real popups with `window.opener`).
 pub const NATIVE_POPUPS: bool = false;
@@ -129,6 +131,8 @@ pub const DRAWS_WHEN_MINIMIZED: bool = true;
 pub const CAN_RAISE: bool = true;
 /// Whether a view shows an empty area until its page, hidden and maybe suspended, draws again.
 pub const SHOWS_BEFORE_DRAWING: bool = true;
+/// Whether [`page_files`] gives everything the page has, whatever it is asked for.
+pub const FILES_AT_ONCE: bool = false;
 /// Letters that a program types all at once can arrive swapped while a web view is created.
 pub const NEW_VIEW_MIXES_KEYS: bool = true;
 pub const VIEW_SOURCE: bool = true;
@@ -1324,6 +1328,89 @@ pub fn take_picture(view: &WebView, sharp: bool, done: PictureDone) {
     if let Err(e) = unsafe { view.webview().CapturePreview(format, &stream, &handler) } {
         tracing::warn!("no picture of the page: {e}");
     }
+}
+
+/// Ask the engine through the protocol of the developer tools. No tools open for that, and the page
+/// can't tell. `done` gets the answer as JSON.
+fn devtools(engine: &ICoreWebView2, method: &str, parameters: &serde_json::Value, done: impl FnOnce(Option<String>) + 'static) {
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, answer| {
+        done(result.is_ok().then_some(answer));
+        Ok(())
+    }));
+    // SAFETY: the live COM object of the view, on the UI thread. The engine drops the handler, and
+    // `done` with it, when the call fails.
+    if let Err(e) = unsafe { engine.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(parameters.to_string()), &handler) } {
+        tracing::warn!("{method}: {e}");
+    }
+}
+
+/// A value in the answer of [`devtools`].
+fn value_in<'a>(answer: &'a serde_json::Value, path: &str) -> &'a serde_json::Value {
+    answer.pointer(path).unwrap_or(&serde_json::Value::Null)
+}
+
+/// The frame that is the page itself.
+fn main_frame(engine: &ICoreWebView2, done: impl FnOnce(Option<String>) + 'static) {
+    devtools(engine, "Page.getFrameTree", &json!({}), move |answer| {
+        let answer = answer.and_then(|a| serde_json::from_str::<serde_json::Value>(&a).ok()).unwrap_or_default();
+        done(value_in(&answer, "/frameTree/frame/id").as_str().map(str::to_string));
+    });
+}
+
+/// Run a script that only reads, in a world of its own.
+pub fn read_page(view: &WebView, script: &'static str, done: PageText) {
+    let engine: ICoreWebView2 = view.webview();
+    let asked = engine.clone();
+    main_frame(&engine, move |frame| {
+        let Some(frame) = frame else { return done(None) };
+        let world = json!({ "frameId": frame, "worldName": OWN_WORLD });
+        let run = asked.clone();
+        devtools(&asked, "Page.createIsolatedWorld", &world, move |answer| {
+            let answer = answer.and_then(|a| serde_json::from_str::<serde_json::Value>(&a).ok()).unwrap_or_default();
+            let Some(context) = value_in(&answer, "/executionContextId").as_i64() else { return done(None) };
+            let ask = json!({ "expression": script, "contextId": context, "returnByValue": true });
+            devtools(&run, "Runtime.evaluate", &ask, done);
+        });
+    });
+}
+
+/// More than this is not taken from one page (bytes, as the engine writes them).
+const MOST_OF_A_PAGE: usize = 24 * 1024 * 1024;
+
+/// Files that the engine has in its memory or cache, one after the other so that no answer is large.
+pub fn page_files(view: &WebView, urls: Vec<String>, done: FilesDone) {
+    struct Round {
+        engine: ICoreWebView2,
+        frame: String,
+        left: std::vec::IntoIter<String>,
+        found: Vec<(String, String)>,
+        bytes: usize,
+        done: FilesDone,
+    }
+    fn next(mut round: Round) {
+        let Some(url) = round.left.next().filter(|_| round.bytes < MOST_OF_A_PAGE) else {
+            devtools(&round.engine, "Page.disable", &json!({}), |_| {});
+            return (round.done)(PageFiles::Answers(round.found));
+        };
+        let engine = round.engine.clone();
+        let ask = json!({ "frameId": round.frame, "url": url });
+        devtools(&engine, "Page.getResourceContent", &ask, move |answer| {
+            if let Some(answer) = answer {
+                round.bytes += answer.len();
+                round.found.push((url, answer));
+            }
+            next(round);
+        });
+    }
+    let engine: ICoreWebView2 = view.webview();
+    let asked = engine.clone();
+    main_frame(&engine, move |frame| {
+        let Some(frame) = frame else { return done(PageFiles::none()) };
+        let engine = asked.clone();
+        devtools(&asked, "Page.enable", &json!({}), move |_| {
+            next(Round { engine, frame, left: urls.into_iter(), found: Vec::new(), bytes: 0, done });
+        });
+    });
 }
 
 fn read_stream(stream: &IStream) -> Option<Vec<u8>> {
