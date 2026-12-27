@@ -489,6 +489,22 @@ fn a_tooltip_that_is_showing_gets_its_new_text() {
     "#);
 }
 
+/// Asked for in issue #14: only Remove in the popover or in a menu removes a bookmark.
+#[test]
+fn the_star_of_a_saved_page_edits_the_bookmark_and_never_removes_it() {
+    run(r#"
+        var star = document.getElementById("star");
+        function bar(saved) { show(1, "https://a.example/", { bookmarkable: true, bookmarked: saved }); }
+        bar(false); var add = star.title;
+        bar(true); same([star.title !== add, star.title], [true, MB.t("chrome.editBookmark")], "the label says what it does");
+        sent.length = 0;
+        fire(star, "click"); fire(star, "click");
+        mb.openPanel("bookmark"); mb.openPanel("bookmark"); // Ctrl+D
+        same(messages("openPanel").map(function (m) { return m.panel; }), ["bookmark", "bookmark", "bookmark", "bookmark"], "the popover");
+        same(sent.length, 4, "and nothing else");
+    "#);
+}
+
 #[test]
 fn a_panel_is_prepared_when_the_pointer_rests_on_its_button() {
     run(r#"

@@ -526,7 +526,8 @@ impl Browser {
         let mut is_new = false;
         if kind == PanelKind::Bookmark {
             self.overlay.bar_bookmark = None;
-            // The star adds the bookmark right away; the popover edits it.
+            // The star and Ctrl+D add the bookmark right away; the popover edits it. On a saved page they
+            // never remove it, on purpose (#14): that takes Remove, in the popover or in a menu.
             let Some((url, title)) =
                 self.tabs.active().filter(|t| is_web(&t.url)).map(|t| (t.url.clone(), t.title.clone()))
             else {
@@ -1056,6 +1057,16 @@ mod tests {
         let second = t0 + TYPING_BREAK / 2;
         state.typed_at = Some(second);
         assert_eq!(state.first_list_at(), Some(second + TYPING_BREAK), "another letter came");
+    }
+
+    /// The star and Ctrl+D both arrive in `open_panel`, which needs a window to run: its text is
+    /// checked instead. Asked for in issue #14.
+    #[test]
+    fn opening_the_bookmark_panel_never_removes_a_bookmark() {
+        let code = include_str!("overlay.rs");
+        let open_panel = code.split("fn open_panel(").nth(1).and_then(|c| c.split("fn panel_content(").next()).unwrap();
+        assert!(open_panel.contains("self.add_bookmark("), "this is the code of the star");
+        assert!(!open_panel.contains("remove_bookmark") && !open_panel.contains("RemoveBookmark"));
     }
 
     #[test]
