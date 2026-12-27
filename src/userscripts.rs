@@ -14,6 +14,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::protocol;
+
 /// File name under the browser's config directory.
 pub const USERSCRIPTS_FILE: &str = "userscripts.json";
 
@@ -136,8 +138,12 @@ fn truncate_utf8_bytes(s: &mut String, max_bytes: usize) {
 /// Match a rule pattern (single or comma-separated) against `url`.
 ///
 /// Only `http://` and `https://` URLs can ever match; internal pages,
-/// `about:`, `file:`, `javascript:`, and `data:` always return `false`.
+/// `about:`, `file:`, `javascript:`, and `data:` always return `false`. On Windows our own pages load
+/// from an `https://` address: they never match either.
 pub fn pattern_matches(pattern: &str, url: &str) -> bool {
+    if protocol::is_internal(url) {
+        return false;
+    }
     let Ok(parsed) = Url::parse(url) else {
         return false;
     };
@@ -351,6 +357,22 @@ mod tests {
             css: css.into(),
             js: js.into(),
         }
+    }
+
+    #[test]
+    fn our_own_pages_never_match_in_any_form() {
+        use crate::branding::PROTOCOL_SCHEME as SCHEME;
+
+        for page in ["passwords", "settings", "chrome", "no-such-page.invalid"] {
+            for url in [format!("https://{SCHEME}.{page}/"), format!("http://{SCHEME}.{page}/x"), format!("{SCHEME}://{page}")] {
+                for pattern in ["*", "*/*", &url, &format!("{SCHEME}.*"), &format!("*.{page}")] {
+                    assert!(!pattern_matches(pattern, &url), "{pattern} matched {url}");
+                }
+                let rule = UserScriptRule { pattern: "*".into(), js: "1".into(), ..UserScriptRule::default() };
+                assert_eq!(build_injection_script(&[rule], &url), None, "{url}");
+            }
+        }
+        assert!(pattern_matches("*", &format!("https://{SCHEME}.netlify.app/")), "a website with a name like ours");
     }
 
     #[test]

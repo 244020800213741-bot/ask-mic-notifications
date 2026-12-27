@@ -25,7 +25,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -145,7 +145,19 @@ pub struct TabPrivacyOptions {
     pub site_databases: bool,
 }
 
+/// One view among all that this program made: a tab gets another one when it wakes or changes kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewId(u64);
+
+impl ViewId {
+    fn next() -> Self {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        Self(LAST.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 struct TabView {
+    id: ViewId,
     view: WebView,
     token: String,
     kind: ViewKind,
@@ -559,6 +571,11 @@ impl Views {
         self.tabs.contains_key(&id)
     }
 
+    /// Whether the tab still shows this view.
+    pub fn is_current(&self, id: TabId, view: ViewId) -> bool {
+        self.tabs.get(&id).is_some_and(|t| t.id == view)
+    }
+
     pub fn view(&self, id: TabId) -> Option<&WebView> {
         self.tabs.get(&id).map(|t| &t.view)
     }
@@ -626,6 +643,7 @@ impl Views {
         inject_login_detector: bool,
     ) -> Result<(), ViewError> {
         let kind = ViewKind::for_url(display_url);
+        let view_id = ViewId::next();
         let token = new_token();
         let shortcuts = shortcut_script(&token, self.used_until);
         let options = EngineOptions {
@@ -678,11 +696,13 @@ impl Views {
                 });
             })
             .with_document_title_changed_handler(move |title| {
-                let _ = title_proxy.send_event(UserEvent::TitleChanged { window: window_id, tab: id, title });
+                let changed = UserEvent::TitleChanged { window: window_id, tab: id, view: view_id, title };
+                let _ = title_proxy.send_event(changed);
             })
             .with_on_page_load_handler(move |event, url| {
                 let finished = matches!(event, PageLoadEvent::Finished);
-                let _ = load_proxy.send_event(UserEvent::PageLoad { window: window_id, tab: id, finished, url });
+                let load = UserEvent::PageLoad { window: window_id, tab: id, view: view_id, finished, url };
+                let _ = load_proxy.send_event(load);
             });
 
         builder = match kind {
@@ -757,7 +777,7 @@ impl Views {
         }
         self.tabs.insert(
             id,
-            TabView { view, token, kind, loads, shown: Cell::new(visible), bounds: Cell::new(bounds) },
+            TabView { id: view_id, view, token, kind, loads, shown: Cell::new(visible), bounds: Cell::new(bounds) },
         );
         if let Some(o) = &mut self.overlay {
             o.covered = true;

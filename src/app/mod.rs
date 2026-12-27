@@ -75,7 +75,7 @@ use crate::update_install;
 use crate::updater::{self, UpdateOutcome};
 use crate::userscripts::UserScriptStore;
 use crate::vault::{PasswordEntry, Vault};
-use crate::webview::{Layout, SidebarSide, TabPrivacyOptions, ViewError, ViewKind, Views};
+use crate::webview::{Layout, SidebarSide, TabPrivacyOptions, ViewError, ViewId, ViewKind, Views};
 use crate::zoom;
 
 use overlay::{FindState, OverlayState};
@@ -263,11 +263,13 @@ pub enum UserEvent {
     TitleChanged {
         window: WindowId,
         tab: TabId,
+        view: ViewId,
         title: String,
     },
     PageLoad {
         window: WindowId,
         tab: TabId,
+        view: ViewId,
         finished: bool,
         url: String,
     },
@@ -2254,6 +2256,9 @@ impl Browser {
     pub fn handle_user_event(&mut self, event: UserEvent) {
         match event {
             UserEvent::Ipc { source, url, body, .. } => self.on_ipc(source, &url, &body),
+            // A view that is gone can still have something in the queue: it is not about the page of now.
+            UserEvent::TitleChanged { tab, view, .. } | UserEvent::PageLoad { tab, view, .. }
+                if !self.views.is_current(tab, view) => {}
             UserEvent::TitleChanged { tab, title, .. } => self.on_title(tab, &title),
             UserEvent::PageLoad { tab, finished, url, .. } => self.on_page_load(tab, finished, &url),
             UserEvent::NewWindowRequested { opener, url, .. } => self.on_new_window(opener, &url),
@@ -2445,6 +2450,7 @@ impl Browser {
                 }
                 // Inject matching lightweight Userscripts / Custom CSS (zero cost when empty).
                 if !self.userscripts.is_empty()
+                    && self.views.kind(tab) == Some(ViewKind::Web)
                     && let Some(js) = crate::userscripts::build_injection_script(&self.userscripts.rules, &url)
                 {
                     self.views.eval_tab(tab, &js);
