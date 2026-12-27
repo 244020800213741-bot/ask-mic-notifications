@@ -258,6 +258,19 @@ Address-bar suggestions, find in page, the bookmark editor, the blocker shield a
 - New UI must work with zero network access.
 - A page that needs a new privileged action must go through the capability table in `src/ipc.rs` (see `CLAUDE.md`).
 
+### Signed updates (planned, not in the code yet)
+
+Today an update is as safe as the account that publishes it: `SHA256SUMS.txt` comes from the same release as the file, so it finds a broken download and not a false release. What is there already: HTTPS only, the files and the page of this repository only, a newer version only, and a program that has to be ours before the helper replaces it.
+
+The next step is a signature that no server can make:
+
+- **Key.** One Ed25519 pair, made by the maintainer on a computer of theirs. The secret half never goes to GitHub, a workflow or a cloud machine. The program holds two public keys in `branding.rs`: the one in use and a spare, whose secret half is kept offline somewhere else, so that a lost key doesn't end the updates.
+- **What is signed.** `SHA256SUMS.txt`, with the version and the channel in its first line. Without them an old release with a known hole could be offered again under a new name.
+- **When.** After `release.yml` has built the files the release stays a draft. The maintainer downloads the sums, compares them with the attestations of the build, signs them and uploads `SHA256SUMS.txt.sig`. Only then is it published.
+- **Check.** `update_install.rs` reads the signature before it downloads the program, and the helper reads it again before the swap. No signature, a wrong one or another version means no update, with a text of its own in the card. There is no switch to turn it off.
+- **Start.** The first version that knows the key still arrives without a check. From that one on, a release without a signature reaches nobody, so the first signed release has to be tried from it before the next one goes out.
+- **Cost.** Only the check goes into the program. Its size has to be measured before a crate is chosen (none in `Cargo.lock` does Ed25519 today). Idle memory doesn't change: the code runs during an update only.
+
 ## 9. Checklist for a design change
 
 1. Uses tokens only (no raw colors, radii, sizes, durations).

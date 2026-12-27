@@ -449,9 +449,12 @@ struct GithubRelease {
     prerelease: bool,
 }
 
-fn is_valid_github_release_url(url: &str) -> bool {
-    url.starts_with("https://github.com/")
-        && Url::parse(url).is_ok_and(|u| u.scheme() == "https" && u.host_str() == Some("github.com"))
+/// A page of a release of this repository, and of no other on the same site. Compared after the address was
+/// read (`..` and a port are gone or seen by then); GitHub doesn't tell capital letters apart.
+fn is_release_page(url: &str) -> bool {
+    let ours = format!("{}/releases/", crate::branding::REPOSITORY_URL);
+    let Ok(url) = Url::parse(url) else { return false };
+    url.as_str().get(..ours.len()).is_some_and(|start| start.eq_ignore_ascii_case(&ours))
 }
 
 fn release_to_info(release: &GithubRelease, parsed_ver: &SemVer) -> UpdateInfo {
@@ -478,8 +481,8 @@ pub fn parse_github_release(json: &str, current_version: &str, etag: Option<Stri
         return UpdateOutcome::Error(format!("invalid release version: {:?}", release.tag_name));
     };
     let release_url = release.html_url.trim();
-    if !is_valid_github_release_url(release_url) {
-        return UpdateOutcome::Error("release URL must be on https://github.com/".to_string());
+    if !is_release_page(release_url) {
+        return UpdateOutcome::Error("the release isn't one of this repository".to_string());
     }
     let info = release_to_info(&release, &parsed_ver);
     if !is_newer(current_version, &info.version) {
@@ -513,7 +516,7 @@ pub fn parse_github_releases_list(
         if channel == UpdateChannel::Stable && (release.prerelease || ver.pre.is_some()) {
             continue;
         }
-        if !is_valid_github_release_url(release.html_url.trim()) {
+        if !is_release_page(release.html_url.trim()) {
             continue;
         }
         if best.as_ref().is_none_or(|(best_ver, _)| ver > *best_ver) {
@@ -533,6 +536,8 @@ pub fn parse_github_releases_list(
 
 type AgentConfig = ureq::config::ConfigBuilder<ureq::typestate::AgentScope>;
 
+/// Everything about an update comes over HTTPS, redirects too. Who can publish a release can still publish a
+/// program: a signature made offline is planned, see "Signed updates" in design.md.
 fn agent_config(current_version: &str) -> AgentConfig {
     let user_agent = format!("{}/{current_version} (+{})", crate::branding::APP_NAME, crate::branding::REPOSITORY_URL);
     ureq::Agent::config_builder()
@@ -542,6 +547,7 @@ fn agent_config(current_version: &str) -> AgentConfig {
                 .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                 .build(),
         )
+        .https_only(test_server().is_none() && !cfg!(test))
         .max_redirects(4)
         .http_status_as_error(false)
         .user_agent(user_agent)
@@ -555,10 +561,9 @@ fn build_agent(current_version: &str) -> ureq::Agent {
         .into()
 }
 
-/// For the files of a release: they take minutes on a slow line, and only come over HTTPS.
+/// For the files of a release: they take minutes on a slow line.
 pub(crate) fn download_agent() -> ureq::Agent {
     agent_config(crate::branding::APP_VERSION)
-        .https_only(test_server().is_none() && !cfg!(test))
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
         .timeout_recv_body(Some(Duration::from_secs(30 * 60)))
@@ -969,7 +974,22 @@ mod tests {
         // Older candidate -> UpToDate.
         assert_eq!(parse_github_release(&newer_json, "0.5.0", None), UpdateOutcome::UpToDate { etag: None });
 
-        // Spoofed/non-GitHub release URL must be rejected.
+        // Only a page of a release of this repository, over HTTPS.
+        let ours = crate::branding::REPOSITORY_URL;
+        assert!(is_release_page(&format!("{ours}/releases/tag/1.0.0")));
+        assert!(is_release_page(&format!("{}/releases/tag/1.0.0", ours.to_lowercase())), "GitHub takes both");
+        for other in [
+            "https://github.com/somebody/else/releases/tag/1.0.0",
+            &format!("{ours}-fork/releases/tag/1.0.0"),
+            &format!("{ours}/releases/../../../somebody/else"),
+            &format!("{ours}/issues/1"),
+            &ours.replace("github.com", "github.com:8443"),
+            &format!("{}/releases/tag/1.0.0", ours.replace("https://", "https://github.com@evil.example/")),
+            &format!("{}/releases/tag/1.0.0", ours.replace("https:", "http:")),
+            "",
+        ] {
+            assert!(!is_release_page(other), "{other}");
+        }
         let bad_url = r#"{"tag_name":"v9.9.9","html_url":"https://github.com.evil.example/dl","body":"hi"}"#;
         assert!(matches!(parse_github_release(bad_url, "0.1.0", None), UpdateOutcome::Error(_)));
 
