@@ -1717,6 +1717,18 @@ impl Engine {
             glib::Propagation::Stop
         });
 
+        // A video in full screen: WebKit takes the window there and back, but not our bars.
+        let signal = Rc::clone(&hooks.signal);
+        wv.connect_enter_fullscreen(move |_| {
+            signal(TabSignal::FullScreen(true));
+            false
+        });
+        let signal = Rc::clone(&hooks.signal);
+        wv.connect_leave_fullscreen(move |_| {
+            signal(TabSignal::FullScreen(false));
+            false
+        });
+
         // window.close() from the page (wry destroys the widget itself).
         let signal = Rc::clone(&hooks.signal);
         wv.connect_close(move |_| signal(TabSignal::CloseRequested));

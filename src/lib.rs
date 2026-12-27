@@ -18,6 +18,7 @@ pub mod drawer;
 pub mod energy;
 pub mod favicons;
 pub mod filter_lists;
+pub mod fullscreen;
 pub mod i18n;
 pub mod import_preview;
 pub mod ipc;

@@ -311,6 +311,13 @@ fn main() {
                     popup(&engine, &view, &mut check);
                     #[cfg(target_os = "linux")]
                     links(&mut check);
+                    #[cfg(not(target_os = "macos"))]
+                    video_in_full_screen(
+                        |hooks| page_of_a_tab(&engine, &host, &window, &mut context, options, hooks),
+                        &mut check,
+                    );
+                    #[cfg(windows)]
+                    full_screen(target, &mut check);
                     #[cfg(windows)]
                     two_windows(target, &mut check);
                     #[cfg(windows)]
@@ -502,6 +509,57 @@ fn wait_for(longest: Duration, mut done: impl FnMut() -> bool) {
     let limit = Instant::now() + longest;
     while !done() && Instant::now() < limit {
         NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
+    }
+}
+
+/// A page only says that an element of it wants the whole monitor: the browser has to give it the window.
+/// Nobody listened until 1.0-b8, and videos stayed under the tabs. (WebKit does it all itself on macOS.)
+#[cfg(not(target_os = "macos"))]
+fn video_in_full_screen(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
+    let told = Rc::new(RefCell::new(Vec::new()));
+    let heard = Rc::clone(&told);
+    let signal = Rc::new(move |signal| {
+        if let TabSignal::FullScreen(on) = signal {
+            heard.borrow_mut().push(on);
+        }
+    });
+    let page = page_with(TabHooks { signal, ..failure_hooks(Told::default(), |_| {}) });
+    // Chromium refuses a page without the keyboard.
+    page.focus().unwrap_or_default();
+    page.evaluate_script("document.querySelector('img').requestFullscreen()").expect("the page runs scripts");
+    wait_for(Duration::from_secs(5), || !told.borrow().is_empty());
+    check("a page that wants the whole monitor is told", &format!("{:?}", told.borrow()), "[true]");
+    // Not before the page knows that it has it.
+    wait_for(Duration::from_millis(500), || false);
+    page.evaluate_script(gunwale::page_scripts::LEAVE_FULL_SCREEN).expect("the page runs scripts");
+    wait_for(Duration::from_secs(5), || told.borrow().len() > 1);
+    check("and its end too", &format!("{:?}", told.borrow()), "[true, false]");
+}
+
+/// The window without a title bar of its own fills the monitor, and comes back to where it was, also when
+/// it is maximized. Its inside had the size of the maximized window: the page ended above the taskbar.
+#[cfg(windows)]
+fn full_screen(
+    target: &tao::event_loop::EventLoopWindowTarget<Option<String>>,
+    check: &mut dyn FnMut(&str, &str, &str) -> i32,
+) {
+    let window = WindowBuilder::new().with_inner_size(LogicalSize::new(600.0, 400.0));
+    let window = platform::configure_window_builder(window).build(target).expect("a window");
+    platform::install_window_hooks(&window, Rc::new(|_| {}));
+    let place = || format!("{:?} {:?}", window.inner_position().unwrap_or_default(), window.inner_size());
+    let monitor = window.current_monitor().expect("a monitor");
+    let whole = format!("{:?} {:?}", monitor.position(), monitor.size());
+    let metrics = |fullscreen| platform::TitlebarMetrics { fullscreen, ..Default::default() };
+    for (maximized, state) in [(false, "a window"), (true, "a maximized window")] {
+        window.set_maximized(maximized);
+        let mut before = String::new();
+        // Windows moves the window to its place in steps.
+        wait_for(Duration::from_millis(500), || std::mem::replace(&mut before, place()) == "never");
+        // At once: the pages get their size from it.
+        platform::set_full_screen(&window, metrics(true));
+        check(&format!("{state} fills the monitor"), &place(), &whole);
+        platform::set_full_screen(&window, metrics(false));
+        check(&format!("{state} comes back to its place"), &place(), &before);
     }
 }
 

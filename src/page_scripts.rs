@@ -382,6 +382,10 @@ pub fn parse_sleep_probe(json: &str) -> Option<SleepProbe> {
     Some(SleepProbe { scroll: (x.max(0.0), y.max(0.0)), playing_media, unsaved })
 }
 
+/// No element fills the page any more. An older WebKit has its own name for it.
+pub const LEAVE_FULL_SCREEN: &str = "(function(d){if(d.fullscreenElement)d.exitFullscreen().catch(function(){});\
+else if(d.webkitFullscreenElement)d.webkitExitFullscreen()})(document)";
+
 /// How far down the page is.
 pub const SCROLL_TOP: &str = "window.scrollY||0";
 
