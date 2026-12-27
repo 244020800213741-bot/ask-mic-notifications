@@ -131,6 +131,26 @@ pub fn last_input() -> Option<std::time::Instant> {
     LAST_INPUT.lock().ok().and_then(|at| *at)
 }
 
+/// This thread gives way to the others: pages and the window come first.
+pub fn give_way() {
+    // SAFETY: only the priority of the calling thread changes.
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use ::windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    // SAFETY: as above. On Linux 0 is the calling thread, and not its process.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+    }
+    // SAFETY: as above.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
 /// How long ago the person last used the keyboard or the mouse. Windows says it for the whole
 /// computer, the others for our own windows.
 pub fn since_input() -> std::time::Duration {

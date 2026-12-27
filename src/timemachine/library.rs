@@ -77,6 +77,7 @@ impl Shared {
     }
 
     fn serve(&self, rx: &Receiver<Work>) {
+        crate::platform::give_way();
         let mut library = Library::new(&self.path);
         loop {
             match rx.recv_timeout(IDLE) {
