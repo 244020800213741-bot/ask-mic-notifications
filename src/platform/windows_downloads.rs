@@ -598,11 +598,11 @@ pub fn end_downloads(view: &WebView) {
         if !named {
             of(id, |r| r.phase = Phase::Whole { told: false });
         }
-        // Nobody tries again later: wait here for another program, for a second at most.
+        // Nobody tries again later: wait here for another program, for a second at most. The list has to
+        // hear of it: the next start takes away what belongs to a download that never ended.
         if let Err(e) = crate::config::patiently(|| try_name(id, true)).or_else(|_| try_name(id, false)) {
-            tracing::warn!("the file of download {id} keeps the name {}: {e}", part.display());
+            fail(id, &format!("could not save file: {e}"));
         }
-        RUNNING.with_borrow_mut(|all| all.remove(&id));
     }
 }
 

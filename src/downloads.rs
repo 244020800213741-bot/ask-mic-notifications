@@ -7,6 +7,7 @@
 //! the top bar popover and the Downloads page render. Finished downloads are
 //! also stored in SQLite (`storage.rs`) for the Downloads page history.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Write};
@@ -15,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
-use crate::downloader::SpeedTracker;
+use crate::downloader::{SpeedTracker, part_path_for};
 use crate::storage::DownloadState;
 
 /// Session downloads kept in memory for the popover.
@@ -217,6 +218,12 @@ pub fn is_taken(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
 }
 
+/// Whether a new download can't have this name: something has it, or a file still waits for it. That is
+/// one of another copy of the browser, or a whole one that another program held for too long.
+pub fn is_spoken_for(path: &Path) -> bool {
+    is_taken(path) || is_taken(&part_path_for(path))
+}
+
 /// Create a file that nobody has yet. Never writes through a link that is already there.
 /// `secret` keeps other people of this computer out of it.
 pub fn create_new(path: &Path, secret: bool) -> io::Result<File> {
@@ -345,13 +352,26 @@ pub struct DownloadItem {
 #[derive(Debug, Default)]
 pub struct Downloads {
     items: Vec<DownloadItem>,
-    reserved: HashSet<PathBuf>,
     /// How fast the downloads of the web engine go: it doesn't say.
     speeds: HashMap<u64, SpeedTracker>,
 }
 
 /// The windows share the engine's downloads: no two have the same id.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// The names of running downloads, by their [`name_key`]. The windows live on one thread and save to
+    /// the same folders, so one of them never takes the file of another.
+    static RESERVED_NAMES: RefCell<HashSet<PathBuf>> = RefCell::default();
+}
+
+fn is_running(d: &DownloadItem) -> bool {
+    matches!(d.state, DownloadState::InProgress | DownloadState::Paused)
+}
+
+fn release(path: &Path) {
+    RESERVED_NAMES.with_borrow_mut(|names| names.remove(&name_key(path)));
+}
 
 impl Downloads {
     pub fn new() -> Self {
@@ -361,14 +381,14 @@ impl Downloads {
     /// Register a new download and choose where it is saved.
     pub fn start(&mut self, url: &str, dir: &Path, suggested: &str, taken: impl Fn(&Path) -> bool) -> (u64, PathBuf) {
         let name = if suggested.trim().is_empty() { file_name_from_url(url) } else { sanitize_file_name(suggested) };
-        let path = unique_path(dir, &name, taken, &self.reserved);
+        let path = RESERVED_NAMES.with_borrow(|names| unique_path(dir, &name, taken, names));
         let id = self.start_at(url, path.clone(), None, false);
         (id, path)
     }
 
     /// Register a new download at an explicit destination path (e.g. chosen via Save As).
     pub fn start_at(&mut self, url: &str, path: PathBuf, total: Option<u64>, accelerated: bool) -> u64 {
-        self.reserved.insert(name_key(&path));
+        RESERVED_NAMES.with_borrow_mut(|names| names.insert(name_key(&path)));
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let file_name = path
             .file_name()
@@ -396,14 +416,31 @@ impl Downloads {
                 error: None,
             },
         );
-        self.items.truncate(MAX_SESSION_ITEMS);
+        // The list forgets the oldest. One that still runs has its file on the disk, which keeps the name.
+        self.items.drain(self.items.len().min(MAX_SESSION_ITEMS)..).filter(is_running).for_each(|d| release(&d.path));
         id
     }
 
     /// Reserve a unique path in `dir` without overwriting existing or active downloads.
     pub fn reserve_unique_path(&self, dir: &Path, suggested: &str, url: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
         let name = if suggested.trim().is_empty() { file_name_from_url(url) } else { sanitize_file_name(suggested) };
-        unique_path(dir, &name, taken, &self.reserved)
+        RESERVED_NAMES.with_borrow(|names| unique_path(dir, &name, taken, names))
+    }
+
+    /// The path that a person chose, or the next free one while another download writes to it.
+    pub fn beside_running(&self, path: PathBuf) -> PathBuf {
+        RESERVED_NAMES.with_borrow(|names| {
+            if !names.contains(&name_key(&path)) {
+                return path;
+            }
+            let (dir, name) = (path.parent().unwrap_or(Path::new("")), path.file_name().unwrap_or_default());
+            unique_path(dir, &name.to_string_lossy(), is_spoken_for, names)
+        })
+    }
+
+    /// The window closes, and what still runs in it ends: other windows may have the names.
+    pub fn release_names(&self) {
+        self.items.iter().filter(|d| is_running(d)).for_each(|d| release(&d.path));
     }
 
     pub fn get(&self, id: u64) -> Option<&DownloadItem> {
@@ -519,9 +556,8 @@ impl Downloads {
     /// Mark an active/paused download as cancelled and release its reserved path.
     pub fn cancel(&mut self, id: u64) -> Option<&DownloadItem> {
         // The button can be pressed just as the file is finished.
-        let running = |d: &DownloadItem| matches!(d.state, DownloadState::InProgress | DownloadState::Paused);
-        let item = self.items.iter_mut().find(|d| d.id == id && running(d))?;
-        self.reserved.remove(&name_key(&item.path));
+        let item = self.items.iter_mut().find(|d| d.id == id && is_running(d))?;
+        release(&item.path);
         self.speeds.remove(&id);
         item.state = DownloadState::Cancelled;
         item.asks = false;
@@ -535,7 +571,10 @@ impl Downloads {
     /// Mark a download as done. Returns the finished item.
     pub fn finish(&mut self, id: u64, success: bool, final_path: Option<PathBuf>) -> Option<&DownloadItem> {
         let item = self.items.iter_mut().find(|d| d.id == id)?;
-        self.reserved.remove(&name_key(&item.path));
+        // The engine tells the end of a cancelled one too, and another may have its name by then.
+        if is_running(item) {
+            release(&item.path);
+        }
         self.speeds.remove(&id);
         item.asks = false;
         item.speed_bps = 0;
@@ -992,6 +1031,33 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), 4);
+    }
+
+    #[test]
+    fn two_windows_never_write_to_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = |name: &str| dir.path().join(name);
+        let (mut a, mut b) = (Downloads::new(), Downloads::new());
+        let start = |d: &mut Downloads| d.start("https://a.test/setup.exe", dir.path(), "setup.exe", is_spoken_for);
+        let (first, path) = start(&mut a);
+        assert_eq!(path, named("setup.exe"));
+        assert_eq!(start(&mut b).1, named("setup (1).exe"), "nothing is on the disk yet");
+        assert_eq!(b.reserve_unique_path(dir.path(), "setup.exe", "", is_spoken_for), named("setup (2).exe"));
+        assert_eq!(b.beside_running(named("setup.exe")), named("setup (2).exe"), "chosen in the dialog");
+        assert_eq!(b.beside_running(named("other.exe")), named("other.exe"));
+        a.cancel(first);
+        let (again, path) = start(&mut b);
+        assert_eq!(path, named("setup.exe"), "it is free again");
+        a.finish(first, false, None);
+        assert_eq!(a.beside_running(named("setup.exe")), named("setup (2).exe"), "the end of the old one comes late");
+        b.finish(again, false, None);
+        assert_eq!(a.beside_running(named("setup.exe")), named("setup.exe"));
+        b.release_names();
+        assert_eq!(start(&mut a).1, named("setup.exe"), "that window closed");
+        a.release_names();
+        // A whole file that could not get its name is never replaced by the next one.
+        std::fs::write(named("setup.exe.gwpart"), "whole").unwrap();
+        assert_eq!(start(&mut a).1, named("setup (1).exe"));
     }
 
     #[test]

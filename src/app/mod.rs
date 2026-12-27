@@ -941,7 +941,7 @@ impl Browser {
                         }
                         return None;
                     }
-                    let (id, path) = m_start.borrow_mut().start(url, &dir, suggested, downloads::is_taken);
+                    let (id, path) = m_start.borrow_mut().start(url, &dir, suggested, downloads::is_spoken_for);
                     if let Some(window) = w_start.get() {
                         let _ = p_start.send_event(UserEvent::Download { window, notice: DownloadNotice::Started(id) });
                     }
@@ -5749,6 +5749,7 @@ impl Browser {
         self.active_downloads.clear();
         self.offered.clear();
         self.end_engine_downloads();
+        self.downloads.borrow().release_names();
         self.cards.clear();
         let now = Instant::now();
         self.record_energy_elapsed(now);

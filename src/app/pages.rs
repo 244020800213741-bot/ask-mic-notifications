@@ -616,7 +616,8 @@ impl Browser {
             self.on_download(DownloadNotice::NoFolder { request: req });
             return;
         }
-        let dest = self.downloads.borrow().reserve_unique_path(&dir, &req.suggested_name, &req.url, downloads::is_taken);
+        let (name, url) = (&req.suggested_name, &req.url);
+        let dest = self.downloads.borrow().reserve_unique_path(&dir, name, url, downloads::is_spoken_for);
         self.start_download(req, dest);
     }
 
@@ -649,6 +650,7 @@ impl Browser {
 
     /// Save a file, by the web engine or by our own downloader ([`downloads::engine_writes`]).
     fn start_download(&mut self, req: PendingDownload, dest: PathBuf) {
+        let dest = self.downloads.borrow().beside_running(dest);
         // A name that the browser chose is free: only the dialog offers one that isn't, and asks. A
         // file that appears later was never part of that question.
         let replaces = downloads::is_taken(&dest);
@@ -991,7 +993,7 @@ impl Browser {
         let ids: Vec<u64> = self.downloads.borrow().items().iter().filter(running).map(|d| d.id).collect();
         self.views.end_downloads();
         for id in ids {
-            if self.downloads.borrow().get(id).is_some_and(|d| d.state == DownloadState::Completed) {
+            if self.downloads.borrow().get(id).is_some_and(|d| !running(&d)) {
                 self.store_end(id);
             }
         }
