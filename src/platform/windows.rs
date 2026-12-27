@@ -1681,13 +1681,20 @@ pub fn refocus(window: &Window) -> bool {
     })
 }
 
+/// With its whole path: a program that is asked for by its name is looked for next to ours first.
+fn explorer() -> std::process::Command {
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    std::process::Command::new(Path::new(&windows).join("explorer.exe"))
+}
+
+/// Also for the addresses of the settings of Windows (`ms-settings:`).
 pub fn open_path(path: &Path) -> bool {
-    std::process::Command::new("explorer").arg(path).spawn().is_ok()
+    explorer().arg(path).spawn().is_ok()
 }
 
 pub fn reveal_path(path: &Path) -> bool {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn().is_ok()
+    explorer().raw_arg(format!("/select,\"{}\"", path.display())).spawn().is_ok()
 }
 
 /// DPAPI already seals the key file for this user (see `vault.rs`).

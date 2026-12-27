@@ -398,7 +398,7 @@ pub fn open_default_apps_settings() -> bool {
     } else {
         "x-apple.systempreferences:com.apple.preference.general"
     };
-    std::process::Command::new("open").arg(pane).spawn().is_ok()
+    std::process::Command::new("/usr/bin/open").arg(pane).spawn().is_ok()
 }
 
 /// No-op on macOS (wry's WKWebView backend does not expose a canvas colour setter).
@@ -701,7 +701,7 @@ pub fn raise(_view: &WebView) {}
 pub fn place_under(_view: &WebView, _above: &WebView) {}
 
 pub fn open_path(path: &Path) -> bool {
-    std::process::Command::new("open").arg(path).spawn().is_ok()
+    std::process::Command::new("/usr/bin/open").arg(path).spawn().is_ok()
 }
 
 /// Pointer position inside the window, in physical pixels.
@@ -730,7 +730,7 @@ pub fn refocus(window: &Window) -> bool {
 }
 
 pub fn reveal_path(path: &Path) -> bool {
-    std::process::Command::new("open").arg("-R").arg(path).spawn().is_ok()
+    std::process::Command::new("/usr/bin/open").arg("-R").arg(path).spawn().is_ok()
 }
 
 /// The Keychain is not wired yet: the vault key stays in its private file.

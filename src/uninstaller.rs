@@ -119,11 +119,11 @@ fn start(command: &mut Command) -> Result<(), UninstallError> {
 
 /// The files of a Debian package belong to the system, which asks for the password.
 fn remove_package(program: &Path) -> Result<(), UninstallError> {
-    let owner = Command::new("dpkg-query").arg("-S").arg(program).stdin(Stdio::null()).output().map_err(failed)?;
+    let owner = Command::new("/usr/bin/dpkg-query").arg("-S").arg(program).stdin(Stdio::null()).output().map_err(failed)?;
     let Some(package) = package_in(&String::from_utf8_lossy(&owner.stdout)) else {
         return Err(UninstallError::NotAllowed);
     };
-    let status = Command::new("pkexec")
+    let status = Command::new("/usr/bin/pkexec")
         .args(["apt-get", "remove", "-y", "-o", "DPkg::Lock::Timeout=60", &package])
         .stdin(Stdio::null())
         .status()

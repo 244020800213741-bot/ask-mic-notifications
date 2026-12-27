@@ -369,7 +369,7 @@ fn replaceable(target: &Path) -> bool {
 }
 
 fn owned_by_dpkg(exe: &Path) -> bool {
-    let owner = Command::new("dpkg-query").arg("-S").arg(exe).stdin(Stdio::null()).output();
+    let owner = Command::new("/usr/bin/dpkg-query").arg("-S").arg(exe).stdin(Stdio::null()).output();
     let ours = concat!(env!("CARGO_PKG_NAME"), ":");
     owner.is_ok_and(|out| out.status.success() && out.stdout.starts_with(ours.as_bytes()))
 }
@@ -421,7 +421,7 @@ fn run<R: Fn(Step) + Send + 'static>(
             let mut command = None;
             if failure.error == InstallError::Denied {
                 // The file is checked: it stays so the command can install it.
-                command = read_plan(&dir).ok().and_then(|p| p.payload).map(|p| format!("sudo apt install '{}'", p.display()));
+                command = read_plan(&dir).ok().and_then(|p| p.payload).map(|p| install_command(&p));
             } else {
                 let _ = fs::remove_dir_all(&dir);
             }
@@ -672,8 +672,13 @@ fn does_not_start(step: &'static str) -> impl Fn(io::Error) -> Failure {
     }
 }
 
+/// What the person can type in a terminal.
+fn install_command(package: &Path) -> String {
+    format!("sudo apt install '{}'", package.display().to_string().replace('\'', r"'\''"))
+}
+
 fn install_deb(package: &Path) -> Result<(), Failure> {
-    let status = Command::new("pkexec")
+    let status = Command::new("/usr/bin/pkexec")
         // Unlike `dpkg -i`, this also brings what the new version may need, and waits its turn.
         .args(["apt-get", "install", "-y", "-o", "DPkg::Lock::Timeout=60"])
         .arg(package)
@@ -1127,8 +1132,16 @@ fn open_browser(plan: &Plan) -> io::Result<Child> {
 
 /// Open the new version and watch its first seconds.
 fn trial(plan: &Plan) -> Result<(), Failure> {
-    let mut child = open_browser(plan).map_err(does_not_start("open"))?;
     let deadline = Instant::now() + TRIAL;
+    // Linux refuses a program that somebody still has open for writing, for the moment that this takes.
+    let mut tries = 20;
+    let mut child = loop {
+        match open_browser(plan) {
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && tries > 0 => tries -= 1,
+            opened => break opened.map_err(does_not_start("open"))?,
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     let mut ended = None;
     while ended.is_none() && Instant::now() < deadline {
         match child.try_wait() {
@@ -1202,6 +1215,12 @@ mod tests {
     use std::io::BufReader;
     use std::net::TcpListener;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_command_for_the_terminal_holds_any_name() {
+        assert_eq!(install_command(Path::new("/tmp/a b.deb")), "sudo apt install '/tmp/a b.deb'");
+        assert_eq!(install_command(Path::new("/tmp/a'; b.deb")), r"sudo apt install '/tmp/a'\''; b.deb'");
+    }
 
     const NAMES: [&str; 11] = [
         "Gunwale-v1.0.0-beta.4-linux-x86_64.AppImage",

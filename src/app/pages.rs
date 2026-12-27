@@ -2,7 +2,7 @@
 //! answers from the storage thread, downloads, migration, userscripts, updater,
 //! and granular double-confirmed data clearing.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -2395,20 +2395,7 @@ impl Browser {
     }
 
     pub(super) fn open_network_settings(&self) -> bool {
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            std::process::Command::new("explorer.exe")
-                .arg("ms-settings:network-proxy")
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .is_ok()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            false
-        }
+        cfg!(target_os = "windows") && platform::open_path(Path::new("ms-settings:network-proxy"))
     }
 }
 

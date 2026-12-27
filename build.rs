@@ -68,7 +68,10 @@ mod web_process_libraries {
         let mut words = compiler.split_whitespace();
         let status = Command::new(words.next().unwrap_or("cc"))
             .args(words)
-            .args(["-shared", "-fPIC", "-Os", "-s", "-Wall", source, "-o"])
+            .args(["-shared", "-fPIC", "-Os", "-s", "-Wall"])
+            // They run in the processes that read websites.
+            .args(["-fstack-protector-strong", "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=2", "-Wl,-z,relro,-z,now"])
+            .args([source, "-o"])
             .arg(out(library))
             .args(flags.split_whitespace())
             .status()

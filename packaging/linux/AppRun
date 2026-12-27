@@ -5,7 +5,7 @@
 set -eu
 HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 PROGRAM="${HERE}/usr/bin/gunwale"
-export PATH="${HERE}/usr/bin:${PATH}"
+export PATH="${HERE}/usr/bin${PATH:+:${PATH}}"
 export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 
 # "libwebkit2gtk-4.1.so.0 => not found", or "version `GLIBC_2.39' not found (required by ...)". A

@@ -46,6 +46,10 @@ fn escape_desktop_exec_arg(exe_path: &str) -> String {
         if matches!(ch, '"' | '`' | '$' | '\\') {
             out.push('\\');
         }
+        if ch == '%' {
+            // Alone it stands for the files that are opened.
+            out.push('%');
+        }
         out.push(ch);
     }
     out.push('"');
@@ -518,6 +522,7 @@ mod tests {
         let tricky = format_linux_autostart_desktop("/opt/my \"app\"/$HOME\n/gunwale");
         assert!(tricky.contains(r#"Exec="/opt/my \"app\"/\$HOME/gunwale""#));
         assert!(!tricky.contains("Exec=\"/opt/my \"app\"/$HOME\n/gunwale\""));
+        assert_eq!(escape_desktop_exec_arg("/opt/100%u/a"), r#""/opt/100%%u/a""#);
     }
 
     #[test]
