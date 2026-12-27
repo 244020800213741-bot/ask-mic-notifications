@@ -13,6 +13,7 @@ use gunwale::app::{Browser, UserEvent, window_of};
 use gunwale::config::{self, Config, Paths, Session};
 use gunwale::favicons::{self, Fetcher, SharedFavicons};
 use gunwale::launch::{self, Launch, LaunchRequest};
+use gunwale::navigation;
 use gunwale::owner_only;
 use gunwale::private_mode::{self, Ending};
 use gunwale::storage::{self, StorageHandle, StorageThread};
@@ -334,8 +335,9 @@ fn main() {
         tracing::warn!("still running as administrator: {e}");
     }
     if !unknown.is_empty() {
-        // An address with its keys can be among them.
-        let named: Vec<_> = unknown.iter().map(|arg| arg.split(['?', '#']).next().unwrap_or_default()).collect();
+        // An address with its keys, or with a password, can be among them.
+        let name = |arg: &String| if arg.contains(':') { navigation::redact_url_for_log(arg) } else { arg.clone() };
+        let named: Vec<_> = unknown.iter().map(name).collect();
         tracing::warn!("ignored arguments: {}", named.join(" "));
     }
 

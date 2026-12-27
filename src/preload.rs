@@ -324,8 +324,8 @@ var hostCount=0;
 var timer=0;
 var activeLink=null;
 function isLocal(h){{
-h=(h||'').toLowerCase();
-return !h||h==='localhost'||h==='127.0.0.1'||h==='::1'||h==='[::1]'||h.endsWith('.local')||h.endsWith('.localhost');
+h=(h||'').toLowerCase().replace(/\.$/,'');
+return h.indexOf('.')<0||/^[\d.]+$/.test(h)||h.endsWith('.local')||h.endsWith('.localhost');
 }}
 function trigger(a){{
 if(!document.head||!a||!a.href||a.hasAttribute('download'))return;

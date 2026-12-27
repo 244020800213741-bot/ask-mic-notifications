@@ -860,7 +860,7 @@ impl Views {
             block_third_party_cookies: privacy_opts.block_third_party_cookies,
             block_webgl: privacy_opts.block_webgl,
             webrtc_ip_protection: privacy_opts.webrtc_ip_protection,
-            site_databases: privacy_opts.site_databases,
+            site_databases: privacy_opts.site_databases && kind == ViewKind::Web,
         };
         let bounds = content_rect(&self.window, layout);
         let load_url = protocol::to_load_url(display_url);

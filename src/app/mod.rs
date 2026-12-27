@@ -5729,7 +5729,7 @@ impl Browser {
         if let Some((clear_at, _)) = &self.pending_clipboard_clear {
             if now >= *clear_at {
                 if let Some((_, secret)) = self.pending_clipboard_clear.take() {
-                    platform::clear_copied_text(&self.views.window, &secret);
+                    platform::clear_copied_text(&self.views.window, &secret, false);
                 }
             } else {
                 push_deadline(*clear_at);
@@ -5881,7 +5881,7 @@ impl Browser {
         self.shut_down = true;
         // Nobody would do it later.
         if let Some((_, secret)) = self.pending_clipboard_clear.take() {
-            platform::clear_copied_text(&self.views.window, &secret);
+            platform::clear_copied_text(&self.views.window, &secret, comes_back);
         }
         self.end_downloads();
         self.cards.clear();

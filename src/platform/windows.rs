@@ -1149,7 +1149,7 @@ fn fill_clipboard(window: &Window, text: &str, marks: &[u32]) -> bool {
 }
 
 /// Empty the clipboard if it still holds `text`.
-pub fn clear_copied_text(window: &Window, text: &str) {
+pub fn clear_copied_text(window: &Window, text: &str, _ending: bool) {
     if !open_clipboard(window) {
         return;
     }

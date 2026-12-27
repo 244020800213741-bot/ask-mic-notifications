@@ -31,8 +31,8 @@ use objc2::{ClassType, MainThreadMarker, MainThreadOnly, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBitmapImageFileType,
     NSBitmapImageRep, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSImage, NSMenu,
-    NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSSavePanel,
-    NSUserInterfaceItemIdentification, NSView, NSWindow,
+    NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardContentsOptions, NSPasteboardTypeString,
+    NSSavePanel, NSUserInterfaceItemIdentification, NSView, NSWindow,
 };
 use objc2_core_foundation::{CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes};
 use objc2_foundation::{
@@ -574,15 +574,24 @@ pub fn copy_text(_window: &Window, text: &str) -> bool {
     write_text(text)
 }
 
-/// As [`copy_text`], with the mark that password managers use (nspasteboard.org): the clipboard
-/// history of the system and of other programs leaves it out.
+/// As [`copy_text`], with the marks that password managers use (nspasteboard.org): the clipboard
+/// history of the system and of other programs leaves it out. It stays on this computer: the system
+/// gives the rest of the clipboard to the other devices of the person.
 pub fn copy_secret(_window: &Window, text: &str) -> bool {
-    let mark = NSString::from_str("org.nspasteboard.ConcealedType");
-    write_text(text) && NSPasteboard::generalPasteboard().setString_forType(&NSString::new(), &mark)
+    write_secret(&NSPasteboard::generalPasteboard(), text)
+}
+
+const MARKS_OF_A_SECRET: [&str; 2] = ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"];
+
+fn write_secret(pasteboard: &NSPasteboard, text: &str) -> bool {
+    pasteboard.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+    // SAFETY: a constant of AppKit.
+    let written = pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+    written && MARKS_OF_A_SECRET.iter().all(|mark| pasteboard.setString_forType(&NSString::new(), &NSString::from_str(mark)))
 }
 
 /// Empty the clipboard if it still holds `text`.
-pub fn clear_copied_text(_window: &Window, text: &str) {
+pub fn clear_copied_text(_window: &Window, text: &str, _ending: bool) {
     let pasteboard = NSPasteboard::generalPasteboard();
     // SAFETY: a constant of AppKit.
     let current = pasteboard.stringForType(unsafe { NSPasteboardTypeString });
@@ -1389,6 +1398,18 @@ pub fn memory_pressure() -> Pressure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copied_password_is_marked() {
+        let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+        assert!(write_secret(&pasteboard, "secret"));
+        // SAFETY: a constant of AppKit.
+        let text = pasteboard.stringForType(unsafe { NSPasteboardTypeString });
+        assert_eq!(text.map(|text| text.to_string()).as_deref(), Some("secret"));
+        for mark in MARKS_OF_A_SECRET {
+            assert!(pasteboard.stringForType(&NSString::from_str(mark)).is_some(), "{mark}");
+        }
+    }
 
     #[test]
     fn only_the_chosen_kinds_are_cleared() {

@@ -419,16 +419,16 @@ fn pasted() -> String {
 fn clipboard(window: &Window, view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
     assert!(platform::copy_text(window, "https://a.example/?a=1&b=2"));
     check("copied text reaches other programs", &pasted(), "https://a.example/?a=1&b=2");
-    platform::clear_copied_text(window, "a password");
+    platform::clear_copied_text(window, "a password", false);
     check("something copied later stays", &pasted(), "https://a.example/?a=1&b=2");
     assert!(platform::copy_secret(window, "a password"));
     check("a password can be pasted", &pasted(), "a password");
     check("and asks not to be kept", secret_marks(), "marked");
-    platform::clear_copied_text(window, "a password");
+    platform::clear_copied_text(window, "a password", false);
     check("until it is cleared", &pasted(), "");
     assert!(platform::copy_text(window, "text"));
     check("other text has no mark", secret_marks(), "");
-    platform::clear_copied_text(window, "text");
+    platform::clear_copied_text(window, "text", false);
     page_menu(window, view, check);
 }
 

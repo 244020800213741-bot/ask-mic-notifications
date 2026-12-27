@@ -1,7 +1,9 @@
 //! The clipboard. WebKitGTK copies images only from its own menu, which the browser replaces,
 //! and tells an app nothing but the address of the image: get it again the way the page did.
 
-use std::time::Duration;
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gtk::{gdk, gdk_pixbuf, gio, glib};
 use image::RgbaImage;
@@ -27,6 +29,9 @@ const DRAW_IMAGE: &str = r#"
     canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
     return canvas.toDataURL("image/png");
 "#;
+
+/// The program that has the clipboard answers at once, unless it hangs.
+const ANSWERS_WITHIN: Duration = Duration::from_millis(300);
 
 fn clipboard() -> gtk::Clipboard {
     gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD)
@@ -55,14 +60,27 @@ pub fn copy_secret(_window: &tao::window::Window, text: &str) -> bool {
     })
 }
 
-/// Empty the clipboard if it still holds `text`.
-pub fn clear_copied_text(_window: &tao::window::Window, text: &str) {
+/// Empty the clipboard if it still holds `text`. Another program can have it by now, as clipboard managers
+/// do, and its answer needs the GTK loop. `ending`: no loop comes any more, so wait for it here.
+pub fn clear_copied_text(_window: &tao::window::Window, text: &str, ending: bool) {
     let text = text.to_string();
+    let answered = Rc::new(Cell::new(false));
+    let answer = Rc::clone(&answered);
     clipboard().request_text(move |clipboard, current| {
         if current == Some(text.as_str()) {
             clipboard.set_text("");
+            if let Some(display) = clipboard.display() {
+                display.sync();
+            }
         }
+        answer.set(true);
     });
+    let (events, limit) = (glib::MainContext::default(), Instant::now() + ANSWERS_WITHIN);
+    while ending && !answered.get() && Instant::now() < limit {
+        if !events.iteration(false) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 }
 
 /// Copy the image at `url`, shown by the page at `page`. The clipboard changes when it is ready.
