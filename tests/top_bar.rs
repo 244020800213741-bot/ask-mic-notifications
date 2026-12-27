@@ -209,12 +209,20 @@ fn calls_work_and_sites_do_not_learn_the_local_address() {
     run(&scenario(&script(trusted), ""));
 }
 
-/// The view was made for another site, so the script itself looks where it is.
+/// The view was made for another site, so the script itself looks where it is. A frame of that page in
+/// another site learns nothing.
 #[test]
 fn the_sign_in_page_of_google_sees_the_device_as_it_is() {
     use gunwale::privacy::{PrivacySettings, SIGN_IN_OF_GOOGLE, build_protection_script};
     let script = build_protection_script(&PrivacySettings::strict(), Some("www.youtube.com"), 1);
-    for (site, cores) in [("www.youtube.com", 4), (SIGN_IN_OF_GOOGLE, 16)] {
+    let page = |site: &str| format!(r#"{{ location: {{ origin: "https://{site}" }} }}"#);
+    let of_another_site = r#"{ get location() { return { get origin() { throw new Error("another site"); } }; } }"#;
+    for (site, top, cores) in [
+        ("www.youtube.com", page("www.youtube.com"), 4),
+        (SIGN_IN_OF_GOOGLE, page(SIGN_IN_OF_GOOGLE), 16),
+        (SIGN_IN_OF_GOOGLE, of_another_site.to_owned(), 4),
+        ("ads.example", of_another_site.to_owned(), 4),
+    ] {
         run(&format!(
             r#"
             Navigator = function () {{}};
@@ -224,6 +232,7 @@ fn the_sign_in_page_of_google_sees_the_device_as_it_is() {
             }};
             navigator = new Navigator();
             origin = "https://{site}";
+            top = {top};
             {script}
             same([navigator.hardwareConcurrency, navigator.plugins.length], [{cores}, 1], "{site}");
         "#

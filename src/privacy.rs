@@ -555,8 +555,9 @@ pub fn referrer_for_navigation(from_url: &str, to_url: &str, strict: bool) -> Op
 
 /// The page where people sign in to Google and YouTube. It refuses the sign-in ("This browser or app
 /// may not be secure") when details of the device look made up, and there the person says who they are
-/// anyway. So the details stay as they are, and the script of each page looks where it is: a view keeps
-/// its script when it goes from one site to another.
+/// anyway. So the details stay as they are, but only while that page is the one of the tab or window:
+/// many sites have a frame of it, which learns nothing more than before. The script of each page looks
+/// where it is, because a view keeps its script when it goes from one site to another.
 pub const SIGN_IN_OF_GOOGLE: &str = "accounts.google.com";
 
 /// Build the minimal JavaScript protection payload for `settings` and `host`.
@@ -599,10 +600,12 @@ pub fn build_protection_script(settings: &PrivacySettings, host: Option<&str>, s
     if resist_fp {
         let seed_lo = (session_seed & 0xffff_ffff) as u32;
         let seed_hi = (session_seed >> 32) as u32;
-        // An empty frame has the origin of its page, but no address of its own.
+        // An empty frame has the origin of its page, but no address of its own. A frame can't read where
+        // the page around it is when that is another site.
         body.push_str(&format!(
-            "var org=(typeof origin===\"string\"&&origin)||(typeof location!==\"undefined\"&&location.origin)||\"\";\
-if(org!==\"https://{SIGN_IN_OF_GOOGLE}\"){{\
+            "var org=(typeof origin===\"string\"&&origin)||(typeof location!==\"undefined\"&&location.origin)||\"\",page=\"\";\
+try{{page=top.location.origin;}}catch(e){{}}\
+if(page!==\"https://{SIGN_IN_OF_GOOGLE}\"){{\
 var seedA={seed_lo}>>>0,seedB={seed_hi}>>>0;\
 var h1=(seedA^0x9e3779b9)>>>0,h2=(seedB^0x85ebca6b)>>>0;\
 for(var i=0;i<org.length;i++){{var ch=org.charCodeAt(i);h1=Math.imul(h1^ch,0x5bd1e995)>>>0;h2=Math.imul(h2^ch,0x27d4eb2d)>>>0;}}\
