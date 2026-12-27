@@ -550,9 +550,8 @@ pub struct Browser {
     ask_before_download: Rc<std::cell::Cell<bool>>,
     /// Active pause/resume/cancel handles for Rust-managed accelerated downloads.
     active_downloads: HashMap<u64, DownloadControl>,
-    /// The ones of `active_downloads` whose file the web engine still holds, with its offer, and
-    /// until when our own downloader may answer.
-    offered: HashMap<u64, (u64, Instant)>,
+    /// The ones of `active_downloads` whose file the web engine still holds.
+    offered: HashMap<u64, pages::Offered>,
     /// Bounded in-memory retry metadata for session downloads (never persisted in Private Mode).
     download_requests: HashMap<u64, PendingDownload>,
     /// Tabs that recently triggered an HTTP(S) download handoff (suppresses spurious abort errors).

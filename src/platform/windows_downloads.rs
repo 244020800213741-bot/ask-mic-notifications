@@ -39,8 +39,11 @@ const ASK_AFTER: Duration = Duration::from_secs(4);
 /// The engine tries a lost connection again at once, five times. We try after these times more, for
 /// a network that is back only then.
 const TRY_AGAIN_AFTER: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
-/// How often a whole file that another program holds is tried again: ten seconds.
+/// How often a whole file waits for the one that it replaces, when another program has that open: ten
+/// seconds. After them it gets the next free name.
 const NAME_TRIES: u8 = 20;
+/// How often a whole file that another program holds is tried again: two minutes.
+const ALL_TRIES: u8 = 240;
 
 /// A download that the engine announced, and that nobody took yet.
 struct Offer {
@@ -140,16 +143,26 @@ pub(super) fn hold(
     Ok(token)
 }
 
+/// What the engine announces.
+#[derive(PartialEq)]
+pub(super) enum Arrival {
+    New,
+    /// The server refused the file, so the engine has nothing to offer.
+    Dead,
+    /// One of the running downloads goes on, or nobody wants it any more.
+    Known,
+}
+
 /// After a lost connection the engine goes on by itself, some times. It announces that as another
 /// download with another place, but it is still ours and keeps the file that it has.
-pub(super) fn goes_on(
+pub(super) fn arrival(
     args: &ICoreWebView2DownloadStartingEventArgs,
     op: &ICoreWebView2DownloadOperation,
     view: &ICoreWebView2,
-) -> bool {
+) -> Arrival {
     let new = ask_engine(op);
     if new.reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE {
-        return false;
+        return Arrival::New;
     }
     let (view, uri) = (identity(view), address(op));
     let before = RUNNING.with_borrow(|all| {
@@ -159,6 +172,10 @@ pub(super) fn goes_on(
         .iter()
         .filter(|(_, old)| address(old) == uri)
         .min_by_key(|(_, old)| ask_engine(old).received.abs_diff(new.received));
+    let held = || OFFERS.with_borrow(|all| all.values().any(|offer| offer.view == view && address(&offer.op) == uri));
+    if same.is_none() && new.received == 0 && !held() {
+        return Arrival::Dead;
+    }
     let part = same.and_then(|&(id, _)| {
         of(id, |r| {
             r.before.push(std::mem::replace(&mut r.op, op.clone()));
@@ -180,7 +197,7 @@ pub(super) fn goes_on(
         tracing::warn!("a download could not go on: {e}");
         fail(id, &reason(new.reason));
     }
-    true
+    Arrival::Known
 }
 
 fn address(op: &ICoreWebView2DownloadOperation) -> String {
@@ -355,32 +372,39 @@ fn follow(id: u64) {
 /// The file is whole: give it its name. Another program may hold it for a moment, a virus scanner
 /// for one: then the next look tries again.
 fn name(id: u64) {
-    let Some((part, dest, replaces, tries)) = of(id, |r| {
+    let Some(tries) = of(id, |r| {
         r.tries = r.tries.saturating_add(1);
-        (r.part.clone(), r.dest.clone(), r.replaces, r.tries)
+        r.tries
     }) else {
         return;
     };
-    match save_once(&part, &dest, replaces) {
-        Ok(path) => {
-            let Some(r) = RUNNING.with_borrow_mut(|all| all.remove(&id)) else { return };
-            if r.phase != (Phase::Whole { told: true }) {
-                // The engine would wait for ever. The file has another name by now, so it stays.
-                // SAFETY: a live COM object, on the thread that made it.
-                let _ = unsafe { r.op.Cancel() };
-            }
-            (r.hooks.finish)(id, true, Some(path));
-        }
-        Err(e) if downloader::is_in_use(&e) && tries < NAME_TRIES => {}
-        Err(e) => fail(id, &format!("could not save file: {e}")),
+    match try_name(id, tries < NAME_TRIES) {
+        Err(e) if !downloader::is_in_use(&e) || tries >= ALL_TRIES => fail(id, &format!("could not save file: {e}")),
+        _ => {}
     }
 }
 
-/// A download is over without a file.
+/// `replace`: whether it may still get the name of a file that is there already.
+fn try_name(id: u64, replace: bool) -> std::io::Result<()> {
+    let Some((part, dest, replaces)) = of(id, |r| (r.part.clone(), r.dest.clone(), r.replaces)) else { return Ok(()) };
+    let path = save_once(&part, &dest, replaces && replace)?;
+    let Some(r) = RUNNING.with_borrow_mut(|all| all.remove(&id)) else { return Ok(()) };
+    if r.phase != (Phase::Whole { told: true }) {
+        // The engine would wait for ever. The file has another name by now, so it stays.
+        // SAFETY: a live COM object, on the thread that made it.
+        let _ = unsafe { r.op.Cancel() };
+    }
+    (r.hooks.finish)(id, true, Some(path));
+    Ok(())
+}
+
+/// A download is over without a file. One that came whole stays where it is: only its name is missing.
 fn fail(id: u64, error: &str) {
     let Some(r) = RUNNING.with_borrow_mut(|all| all.remove(&id)) else { return };
     tracing::warn!("download {id} failed: {error}");
-    discard(&r);
+    if !matches!(r.phase, Phase::Whole { .. }) {
+        discard(&r);
+    }
     (r.hooks.failed)(id, error.to_string());
     (r.hooks.finish)(id, false, None);
 }
@@ -399,24 +423,32 @@ pub(super) fn cancel(id: u64) {
     }
 }
 
-/// Pause a download of the engine, or let it go on. `false`: there is none with this id.
+/// Pause a download of the engine, or let it go on. `false`: it does what it did before.
 pub fn pause_download(id: u64, paused: bool) -> bool {
-    let Some(op) = of(id, |r| {
-        r.paused = paused;
-        if !paused && matches!(r.phase, Phase::Again(_)) {
+    let Some((op, waits)) = of(id, |r| {
+        let waits = matches!(r.phase, Phase::Again(_));
+        if waits && !paused {
             r.phase = Phase::Runs;
         }
-        r.op.clone()
+        (r.op.clone(), waits)
     }) else {
         return false;
     };
+    // Between two tries nothing runs that could stop: `look` holds the next one back.
     // SAFETY: a live COM object, on the thread that made it.
-    let done = unsafe { if paused { op.Pause() } else { op.Resume() } };
+    let done = if paused && waits { Ok(()) } else { unsafe { if paused { op.Pause() } else { op.Resume() } } };
     if let Err(e) = &done {
         tracing::warn!("a download could not be paused or go on: {e}");
     }
-    of(id, |r| r.seen.1 = Instant::now());
-    done.is_ok()
+    // One that can't go on any more is over, and `look` says so: a button that does nothing helps nobody.
+    let done = done.is_ok() || !paused;
+    of(id, |r| {
+        r.seen.1 = Instant::now();
+        if done {
+            r.paused = paused;
+        }
+    });
+    done
 }
 
 /// The person keeps the file that SmartScreen said nothing about.
@@ -433,9 +465,11 @@ pub fn keep_download(id: u64) {
     }
 }
 
-/// Look at the running downloads. Returns when to look again.
+/// Look at the running downloads. Returns when to look again: one that waits for the person is told
+/// by the engine or by the person when it goes on.
 pub fn check_downloads(now: Instant) -> Option<Instant> {
-    let ids: Vec<u64> = RUNNING.with_borrow(|all| all.keys().copied().collect());
+    let moves = |r: &Running| matches!(r.phase, Phase::Whole { .. }) || !(r.paused || r.phase == Phase::Asks);
+    let ids: Vec<u64> = RUNNING.with_borrow(|all| all.iter().filter(|(_, r)| moves(r)).map(|(&id, _)| id).collect());
     if ids.is_empty() {
         NEXT_LOOK.set(None);
         return None;
@@ -471,7 +505,16 @@ fn look(id: u64, now: Instant) {
     }
     let said = ask_engine(&op);
     if said.state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
-        // Paused, or an end whose event is still on its way.
+        // The event of an end may still be on its way. One that never comes leaves a download that
+        // stands still and doesn't say why.
+        if of(id, |r| now.duration_since(r.seen.1) >= QUIET) == Some(true) {
+            match said.reason {
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED => {
+                    fail(id, &reason(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED));
+                }
+                _ => follow(id),
+            }
+        }
         return;
     }
     let Some((part, quiet, before)) = of(id, |r| {
@@ -545,15 +588,21 @@ pub fn end_downloads(view: &WebView) {
     offers.iter().for_each(refuse);
     let ids: Vec<u64> = RUNNING.with_borrow(|all| all.iter().filter(|(_, r)| r.view == view).map(|(&id, _)| id).collect());
     for id in ids {
+        let Some((op, part, checked, phase)) = of(id, |r| (r.op.clone(), r.part.clone(), r.checked, r.phase)) else { continue };
+        let named = matches!(phase, Phase::Whole { .. });
         // One that is whole needs no second look any more.
-        if let Some((op, part, checked)) = of(id, |r| (r.op.clone(), r.part.clone(), r.checked))
-            && !checked
-            && is_whole(&part, &ask_engine(&op), Duration::ZERO)
-        {
-            of(id, |r| r.phase = Phase::Whole { told: false });
-            name(id);
+        if !named && (checked || !is_whole(&part, &ask_engine(&op), Duration::ZERO)) {
+            cancel(id);
+            continue;
         }
-        cancel(id);
+        if !named {
+            of(id, |r| r.phase = Phase::Whole { told: false });
+        }
+        // Nobody tries again later: wait here for another program, for a second at most.
+        if let Err(e) = crate::config::patiently(|| try_name(id, true)).or_else(|_| try_name(id, false)) {
+            tracing::warn!("the file of download {id} keeps the name {}: {e}", part.display());
+        }
+        RUNNING.with_borrow_mut(|all| all.remove(&id));
     }
 }
 

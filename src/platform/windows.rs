@@ -104,6 +104,7 @@ use wry::{MemoryUsageLevel, ScrollBarStyle, WebView, WebViewBuilder, WebViewBuil
 use super::{
     AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, EngineSwitches, Enough, FilesDone, Gesture, LinkClick, MemoryDone, NativeFilterFn,
     OWN_WORLD, PageText, PendingDownload, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal, TitlebarMetrics, WebContextMenuInfo, WindowEventSignal, WindowThemeColors,
+    windows_downloads::Arrival,
 };
 use crate::adblock::ResourceType;
 use crate::config::Paths;
@@ -2967,7 +2968,8 @@ fn attach(
                     let Some(args) = args else { return Ok(()) };
                     let Ok(op) = args.DownloadOperation() else { return Ok(()) };
                     let _ = args.SetHandled(true);
-                    if super::windows_downloads::goes_on(&args, &op, &wv_dl) {
+                    let arrival = super::windows_downloads::arrival(&args, &op, &wv_dl);
+                    if arrival == Arrival::Known {
                         return Ok(());
                     }
                     if let Ok(w9) = wv_dl.cast::<ICoreWebView2_9>() {
@@ -3028,11 +3030,12 @@ fn attach(
                     let mut raw_type = PWSTR::null();
                     let content_type = op.MimeType(&mut raw_type).map(|()| take_pwstr(raw_type)).unwrap_or_default();
 
-                    let offer = super::windows_downloads::hold(&args, &op, &wv_dl, &downloads, checked)
-                        .inspect_err(|e| tracing::warn!("a download could not wait: {e}"))
-                        .ok();
+                    let held = (arrival == Arrival::New)
+                        .then(|| super::windows_downloads::hold(&args, &op, &wv_dl, &downloads, checked));
+                    let offer = held
+                        .and_then(|held| held.inspect_err(|e| tracing::warn!("a download could not wait: {e}")).ok());
                     if offer.is_none() {
-                        // Ours asks for the file again.
+                        // Ours asks for the file again, and says why when there is none.
                         args.SetCancel(true)?;
                     }
                     let mut request = PendingDownload {

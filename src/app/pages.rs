@@ -109,6 +109,15 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 /// How often to look whether the engine is faster.
 const OFFER_CHECK: Duration = Duration::from_millis(200);
 
+/// What the web engine holds while our own downloader asks for the same file.
+pub(super) struct Offered {
+    offer: u64,
+    /// Until when our own downloader may answer.
+    until: Instant,
+    /// The person chose a file that is already there.
+    replaces: bool,
+}
+
 impl Browser {
     // ------------------------------------------------------------------
     // Page state, replies, and live locale broadcast
@@ -640,6 +649,9 @@ impl Browser {
 
     /// Save a file, by the web engine or by our own downloader ([`downloads::engine_writes`]).
     fn start_download(&mut self, req: PendingDownload, dest: PathBuf) {
+        // A name that the browser chose is free: only the dialog offers one that isn't, and asks. A
+        // file that appears later was never part of that question.
+        let replaces = downloads::is_taken(&dest);
         let prefs = &self.config.downloads;
         // The engine reads on while the person looks for a folder.
         let engine = req.offer.is_some_and(|offer| {
@@ -664,8 +676,8 @@ impl Browser {
             });
         }
         match req.offer {
-            Some(offer) if engine => self.let_engine_write(id, offer),
-            _ => self.fetch(id, req, dest),
+            Some(offer) if engine => self.let_engine_write(id, offer, replaces),
+            _ => self.fetch(id, req, dest, replaces),
         }
         self.notify_download_started();
         self.downloads_dirty = true;
@@ -673,16 +685,15 @@ impl Browser {
     }
 
     /// Our own downloader asks for the file. What the engine offered stays open until there is an answer.
-    fn fetch(&mut self, id: u64, req: PendingDownload, dest_path: PathBuf) {
+    fn fetch(&mut self, id: u64, req: PendingDownload, dest_path: PathBuf, replaces: bool) {
         let offered = req.offer.and(req.total_bytes);
         if let Some(offer) = req.offer {
-            self.offered.insert(id, (offer, Instant::now() + ANSWER_LIMIT));
+            self.offered.insert(id, Offered { offer, until: Instant::now() + ANSWER_LIMIT, replaces });
         }
         let dl_req = DownloadRequest {
             id,
             url: req.url,
-            // A name that the browser chose is free: only the dialog offers one that isn't, and asks.
-            replaces: downloads::is_taken(&dest_path),
+            replaces,
             dest_path,
             user_agent: req.user_agent,
             referer: req.referer,
@@ -712,13 +723,13 @@ impl Browser {
     }
 
     /// The web engine writes the file that it offered.
-    fn let_engine_write(&mut self, id: u64, offer: u64) {
+    fn let_engine_write(&mut self, id: u64, offer: u64, replaces: bool) {
         let Some((dest, paused)) =
             self.downloads.borrow().get(id).map(|d| (d.path.clone(), d.state == DownloadState::Paused))
         else {
             return platform::drop_offer(offer);
         };
-        if !platform::take_offer(offer, id, &dest, downloads::is_taken(&dest)) {
+        if !platform::take_offer(offer, id, &dest, replaces) {
             let error = Some(format!("{}the engine has it no more", downloader::NOT_GIVEN));
             self.end_download(id, false, false, None, None, error);
         } else if paused {
@@ -728,14 +739,14 @@ impl Browser {
 
     /// Our own downloader got no such file, or no answer in time: the engine still has it.
     fn give_back(&mut self, id: u64) {
-        let Some((offer, _)) = self.offered.remove(&id) else { return };
+        let Some(Offered { offer, replaces, .. }) = self.offered.remove(&id) else { return };
         if self.active_downloads.get(&id).is_some_and(|ctrl| !ctrl.withdraw()) {
             // It began in this very moment.
             return platform::drop_offer(offer);
         }
         self.active_downloads.remove(&id);
         tracing::debug!("download {id}: the site gives the file only to the engine");
-        self.let_engine_write(id, offer);
+        self.let_engine_write(id, offer, replaces);
     }
 
     /// Follow what the web engine writes, and wait no longer than needed for our own downloader.
@@ -743,8 +754,8 @@ impl Browser {
     pub(super) fn tick_downloads(&mut self, now: Instant) -> Option<Instant> {
         let model = self.downloads.borrow();
         let total = |id: u64| model.get(id).and_then(|d| d.total);
-        let given_back = |(&id, &(offer, until)): (&u64, &(u64, Instant))| {
-            (now >= until || downloads::is_ahead(platform::offered_bytes(offer), total(id))).then_some(id)
+        let given_back = |(&id, held): (&u64, &Offered)| {
+            (now >= held.until || downloads::is_ahead(platform::offered_bytes(held.offer), total(id))).then_some(id)
         };
         let back: Vec<u64> = self.offered.iter().filter_map(given_back).collect();
         drop(model);
@@ -840,8 +851,8 @@ impl Browser {
                 return;
             }
             DownloadNotice::AccelAccepted { id } => {
-                if let Some((offer, _)) = self.offered.remove(&id) {
-                    platform::drop_offer(offer);
+                if let Some(held) = self.offered.remove(&id) {
+                    platform::drop_offer(held.offer);
                 }
                 return;
             }
@@ -957,8 +968,8 @@ impl Browser {
 
     pub(super) fn cancel_download(&mut self, id: &str) {
         let Some(DownloadRef::Session(n)) = parse_download_id(id) else { return };
-        if let Some((offer, _)) = self.offered.remove(&n) {
-            platform::drop_offer(offer);
+        if let Some(held) = self.offered.remove(&n) {
+            platform::drop_offer(held.offer);
         }
         if let Some(ctrl) = self.active_downloads.remove(&n) {
             ctrl.cancel();

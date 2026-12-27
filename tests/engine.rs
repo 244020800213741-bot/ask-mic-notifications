@@ -829,6 +829,12 @@ fn programs(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&
             let mut asked = [0; 4096];
             let read = stream.read(&mut asked).unwrap_or_default();
             let name = String::from_utf8_lossy(&asked[..read]).split(' ').nth(1).unwrap_or_default().to_string();
+            if name == "/page" {
+                let page = "<a download href='/kept'>again</a>";
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}", page.len());
+                let _ = write!(stream, "{head}\r\nConnection: close\r\n\r\n{page}");
+                continue;
+            }
             let (status, size) = if given.insert(name) { ("200 OK", whole.len()) } else { ("410 Gone", 0) };
             let kind = "application/octet-stream\r\nContent-Disposition: attachment; filename=\"setup (1).exe\"";
             let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n");
@@ -873,6 +879,18 @@ fn programs(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&
     wait_for(Duration::from_millis(700), || false);
     let files = std::fs::read_dir(folder.path()).map_or(0, |files| files.count());
     check("what nobody wants is not written", &files.to_string(), "1");
+
+    view.load_url(&format!("{address}/page")).expect("the engine loads it");
+    let click = "document.links.length && document.links[0].click()";
+    wait_for(Duration::from_secs(10), || {
+        if offers.borrow().is_empty() {
+            view.evaluate_script(click).expect("the page runs scripts");
+            wait_for(Duration::from_millis(300), || false);
+        }
+        !offers.borrow().is_empty()
+    });
+    let refused = offers.borrow_mut().pop().map(|request| (request.url, request.offer));
+    check("a link to a file that is gone doesn't stay silent", &format!("{refused:?}"), &format!("{:?}", Some((format!("{address}/kept"), None::<u64>))));
 }
 
 /// The sidebar opens over a page: the part under it is neither seen nor gets the pointer, and the page

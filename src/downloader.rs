@@ -588,6 +588,8 @@ pub fn mark_from_internet(path: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 fn mark_once(path: &Path) -> io::Result<()> {
+    // An antivirus may have taken the file away, and to write the stream would make a new, empty one.
+    fs::metadata(path)?;
     let mut stream = path.as_os_str().to_owned();
     stream.push(":Zone.Identifier");
     fs::write(&stream, MARK_OF_THE_WEB)
@@ -814,10 +816,18 @@ fn run_download(
     let saved = transfer(&request, &agent, opened, &control, &on_event, &mut total).and_then(|()| {
         let part = control.part().take().ok_or("cancelled")?;
         dest = free_name(&dest, request.replaces);
-        finalize_part_file(&part, &dest).map_err(|e| {
-            let _ = fs::remove_file(&part);
-            format!("could not save file: {e}")
-        })
+        let named = finalize_part_file(&part, &dest).or_else(|e| {
+            // Another program may have the file open that it should replace. All of it came, so it stays,
+            // under the next free name.
+            let other = free_name(&dest, false);
+            if other == dest {
+                return Err(e);
+            }
+            dest = other;
+            finalize_part_file(&part, &dest)
+        });
+        // Without any name it stays where it is.
+        named.map_err(|e| format!("could not save file: {e}"))
     });
     control.drop_part();
     // Whatever the transfer says: once cancelled, its file is gone and nothing works.
@@ -1604,6 +1614,37 @@ mod tests {
             assert!(fs::read(&path).unwrap() == *payload);
             assert!(replaces || fs::read_to_string(&theirs).unwrap() == expected);
         }
+    }
+
+    /// The person replaces a file that another program still has open.
+    #[cfg(windows)]
+    #[test]
+    fn a_whole_file_is_never_thrown_away() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let payload = Arc::new(deterministic_payload(50_000));
+        let server = start_test_server(Arc::clone(&payload), false, None);
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = dir.path().join("report.pdf");
+        fs::write(&theirs, "theirs").unwrap();
+        let only_to_read = File::options().read(true).share_mode(1).open(&theirs).unwrap();
+        let url = format!("http://{}/file", server.addr);
+        let mut request = DownloadRequest::new(1, url, theirs.clone(), false, DownloadAccelConnections::Auto);
+        request.replaces = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _control = spawn(request, move |event| drop(tx.send(event)));
+        let path = loop {
+            if let DownloaderEvent::Finished { final_path, .. } = rx.recv_timeout(Duration::from_secs(20)).unwrap() {
+                break final_path.expect("it has another name");
+            }
+        };
+        assert_eq!(path, dir.path().join("report (1).pdf"));
+        assert!(fs::read(&path).unwrap() == *payload);
+        drop(only_to_read);
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "theirs");
+
+        let taken_away = dir.path().join("setup.exe.gwpart");
+        assert!(save_once(&taken_away, &dir.path().join("setup.exe"), false).is_err());
+        assert!(!taken_away.exists() && !dir.path().join("setup.exe").exists(), "no empty file in its place");
     }
 
     fn handle_test_conn(mut stream: TcpStream, payload: &[u8], support_range: bool, rate_bps: Option<u64>, log: &Mutex<Vec<String>>) {
