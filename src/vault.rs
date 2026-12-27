@@ -1159,12 +1159,17 @@ fn parse_rfc4180_records(input: &str) -> Vec<Vec<String>> {
 }
 
 /// Whether a spreadsheet would run the cell as a formula instead of showing it. A phone number
-/// (`+55 11 98765-4321`) or a name (`@someone`) does nothing there and must stay as it is.
+/// (`+55 11 98765-4321`) or a name (`@someone`) does nothing there and must stay as it is. `+A1` and
+/// `+1-1` stay too: they only show another cell or a number. Some programs skip the spaces in front.
 fn is_formula(cell: &str) -> bool {
-    match cell.as_bytes().first() {
-        Some(b'=' | b'\t' | b'\r') => true,
-        Some(b'+' | b'-' | b'@') => {
-            !cell[1..].chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+    if cell.starts_with(['\t', '\r', '\n']) {
+        return true;
+    }
+    let mut letters = cell.trim_start().chars();
+    match letters.next() {
+        Some('=') => true,
+        Some('+' | '-' | '@') => {
+            !letters.all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
         }
         _ => false,
     }
@@ -1236,6 +1241,7 @@ fn configure_sqlite(conn: &Connection) -> rusqlite::Result<()> {
          PRAGMA cache_size = -256;
          PRAGMA temp_store = FILE;
          PRAGMA synchronous = NORMAL;
+         PRAGMA secure_delete = ON;
          CREATE TABLE IF NOT EXISTS vault_items (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              kind TEXT NOT NULL,
@@ -1301,9 +1307,11 @@ pub fn decrypt_blob(key: &[u8; MASTER_KEY_LEN], encoded: &str) -> Result<Vec<u8>
 }
 
 fn encrypt_json<T: Serialize>(key: &[u8; MASTER_KEY_LEN], value: &T) -> Result<String, String> {
-    let json =
+    let mut json =
         serde_json::to_vec(value).map_err(|e| format!("failed to serialize vault payload: {e}"))?;
-    encrypt_blob(key, &json)
+    let encrypted = encrypt_blob(key, &json);
+    zeroize_bytes(&mut json);
+    encrypted
 }
 
 fn decrypt_json<T: for<'de> Deserialize<'de>>(
@@ -1366,12 +1374,18 @@ pub fn key_is_readable(data_dir: &Path) -> bool {
     cfg!(not(windows)) && key_path.exists() && keyring_entry(&key_path).is_none()
 }
 
+/// The key in a key file. Outside Windows the file holds it as it is, so what was read is wiped.
+fn read_key_file(key_path: &Path) -> Result<[u8; MASTER_KEY_LEN], String> {
+    let mut protected = fs::read(key_path).map_err(|e| format!("failed to read vault key file: {e}"))?;
+    let key = unprotect_key_bytes(&protected);
+    zeroize_bytes(&mut protected);
+    key
+}
+
 /// Move a key that is still in its file to the system keyring. The file is
 /// replaced only after the keyring gave the same key back.
 fn move_key_to_keyring(key_path: &Path, keyring: &dyn Keyring, ask: bool) -> Result<(), String> {
-    let mut key = unprotect_key_bytes(
-        &fs::read(key_path).map_err(|e| format!("failed to read vault key file: {e}"))?,
-    )?;
+    let mut key = read_key_file(key_path)?;
     let stored = store_in_keyring(&key, keyring, ask);
     zeroize_bytes(&mut key);
     let id = stored?;
@@ -1401,9 +1415,7 @@ fn load_or_create_master_key(
         return key;
     }
     if key_path.exists() {
-        let protected =
-            fs::read(key_path).map_err(|e| format!("failed to read vault key file: {e}"))?;
-        return unprotect_key_bytes(&protected).map_err(|e| {
+        return read_key_file(key_path).map_err(|e| {
             tracing::warn!("the key of the vault can't be opened: {e}");
             OpenError::KeyMissing
         });
@@ -1415,7 +1427,12 @@ fn load_or_create_master_key(
     // the background: what the person saves meanwhile must not be lost.
     match keyring.map(|k| store_in_keyring(&key, k, false)) {
         Some(Ok(id)) => write_key_file(key_path, format!("{IN_KEYRING}{id}").as_bytes())?,
-        _ => write_key_file(key_path, &protect_key_bytes(&key)?)?,
+        _ => {
+            let mut protected = protect_key_bytes(&key)?;
+            let written = write_key_file(key_path, &protected);
+            zeroize_bytes(&mut protected);
+            written?;
+        }
     }
     Ok(key)
 }
@@ -1836,7 +1853,7 @@ mod tests {
         let vault = Vault::open_with_key(&dir.path().join("a.sqlite3"), test_key(0x31)).expect("open");
         let passwords = [
             "=CMD|'/C calc'!A0", "+1+cmd|' /C calc'!A0", "-2+3+cmd|x", "@SUM(1+1)*cmd|x", "\t=1", "\r=1", "@P,a\"ss!",
-            "'=CMD|x", "''", "'", "-abc", "+5511", "=", " =1", "plain",
+            "'=CMD|x", "''", "'", "-abc", "+5511", "=", " =1", "\n=1", " +cmd|x", " ' =1", "' =1", "+A1", "plain", " a",
         ];
         for (i, password) in passwords.iter().enumerate() {
             let entry = PasswordEntry {
@@ -1850,7 +1867,7 @@ mod tests {
         }
         let (csv, marked) = vault.export_passwords_csv().expect("export");
         assert!(csv.starts_with("name,url,username,password,note,password_apostrophe\n"));
-        assert_eq!(marked, 8);
+        assert_eq!(marked, 11);
         for row in parse_rfc4180_records(&csv).iter().skip(1) {
             for cell in row {
                 assert!(!is_formula(cell), "a spreadsheet would run {cell:?}");
