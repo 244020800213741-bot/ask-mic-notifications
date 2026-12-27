@@ -304,12 +304,26 @@ fn is_plain_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
 }
 
+/// The AppImage that `exe` runs from. A program that another AppImage started inherits the variables of
+/// that one, so `exe` has to be in the folder that they name.
+#[cfg(target_os = "linux")]
+pub fn own_appimage(exe: &Path) -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    appimage_of(exe, &var("APPDIR")?, var("APPIMAGE")?)
+}
+
+#[cfg(target_os = "linux")]
+fn appimage_of(exe: &Path, folder: &Path, image: PathBuf) -> Option<PathBuf> {
+    let inside = fs::canonicalize(folder).is_ok_and(|folder| folder.parent().is_some() && exe.starts_with(folder));
+    (inside && image.is_file()).then_some(image)
+}
+
 /// The program (or Mac application) that an update of this copy replaces: the second part of [`detect`].
 fn this_program() -> io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     #[cfg(target_os = "linux")]
     {
-        if let Some(image) = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file()) {
+        if let Some(image) = own_appimage(&exe) {
             return Ok(image);
         }
         // The package manager has replaced it by now.
@@ -324,7 +338,7 @@ fn this_program() -> io::Result<PathBuf> {
 pub fn detect() -> io::Result<(Install, PathBuf)> {
     let exe = std::env::current_exe()?;
     #[cfg(target_os = "linux")]
-    if let Some(image) = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file()) {
+    if let Some(image) = own_appimage(&exe) {
         let install = if replaceable(&image) { Install::AppImage } else { Install::Unknown };
         return Ok((install, image));
     }
@@ -355,21 +369,22 @@ fn replaceable(target: &Path) -> bool {
 }
 
 fn owned_by_dpkg(exe: &Path) -> bool {
-    Command::new("dpkg-query")
-        .arg("-S")
-        .arg(exe)
-        .stdin(Stdio::null())
-        .output()
-        .is_ok_and(|out| out.status.success())
+    let owner = Command::new("dpkg-query").arg("-S").arg(exe).stdin(Stdio::null()).output();
+    let ours = concat!(env!("CARGO_PKG_NAME"), ":");
+    owner.is_ok_and(|out| out.status.success() && out.stdout.starts_with(ours.as_bytes()))
 }
 
 // ----------------------------------------------------------------------
 // Download and check (while the browser is open)
 // ----------------------------------------------------------------------
 
-/// Whether this copy can update itself. When not, the page offers the release page instead.
+/// Whether this copy can update itself. When not, the page offers the release page instead. The helper
+/// reads only the profile that the system names ([`crate::config::Paths::of_the_updater`]).
 pub fn supported() -> bool {
-    detect().is_ok_and(|(install, _)| {
+    let known_profile = crate::config::Paths::resolve().is_some_and(|paths| {
+        crate::config::Paths::of_the_updater().is_some_and(|own| own.data_dir == paths.data_dir)
+    });
+    known_profile && detect().is_ok_and(|(install, _)| {
         file_ending(install, std::env::consts::OS, std::env::consts::ARCH).is_some()
     })
 }
@@ -701,13 +716,14 @@ impl Prepared {
     fn spawn_helper(&self) -> Result<Helper, Failure> {
         let plan = read_plan(&self.dir).map_err(at("plan"))?;
         let program = this_program().map_err(at("helper"))?;
-        check_plan(&plan, &self.dir, &program)?;
+        let helper = helper_path(&self.dir).map_err(at("helper"))?;
+        check_plan(&plan, &self.dir, &program, installed_as(&program, &helper))?;
         // Until the new version runs, a helper that is stopped halfway counts as a failure.
         let stopped = Failure { version: plan.version, ..Failure::new(InstallError::Failed, "stopped", "the updater did not finish") };
         write_json(&self.dir.join(FAILURE_FILE), &stopped)?;
         let _ = fs::remove_file(self.dir.join(STAGED_FILE));
 
-        let mut command = Command::new(helper_path(&self.dir).map_err(at("helper"))?);
+        let mut command = Command::new(helper);
         command
             .arg(APPLY_ARG)
             .arg(self.dir.join(PLAN_FILE))
@@ -747,7 +763,9 @@ pub fn take_staged(data_dir: &Path, prefs: &updater::UpdatePrefs, urls: &[String
     let dir = folder(data_dir);
     fs::remove_file(dir.join(STAGED_FILE)).ok()?;
     let mut plan = read_plan(&dir).ok()?;
-    if !updater::may_install_itself(prefs, env!("CARGO_PKG_VERSION"), &plan.version) {
+    // An update that asks the system for a password is never left for the next start.
+    let by_itself = updater::may_install_itself(prefs, env!("CARGO_PKG_VERSION"), &plan.version);
+    if !by_itself || plan.install.asks_the_person() {
         return None;
     }
     plan.urls = urls.to_vec();
@@ -785,15 +803,57 @@ fn folder_of_plan(plan: &Path, data_dir: &Path) -> io::Result<PathBuf> {
     own.then_some(dir).ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "not the plan of this profile"))
 }
 
+/// How `program`, the browser that started `helper`, was installed. `None` when it is another program:
+/// anybody can start the helper and name one, and it would be replaced and opened under our name.
+///
+/// On Windows the helper is the installed program itself. Elsewhere it is a copy, made before the update:
+/// the same bytes prove a loose program or a Mac application, and `dpkg` answers for the one that it has
+/// replaced by now. An AppImage keeps its program packed, so only its kind of file can be checked.
+fn installed_as(program: &Path, helper: &Path) -> Option<Install> {
+    let program = fs::canonicalize(program).ok()?;
+    if cfg!(windows) {
+        let (install, this) = detect().ok()?;
+        return (fs::canonicalize(this).ok()? == program).then_some(install);
+    }
+    let same = |file: &Path| sha256_of(file).is_ok_and(|sum| sha256_of(helper).is_ok_and(|own| own == sum));
+    if cfg!(target_os = "macos") {
+        let inside = program.join("Contents/MacOS").join(env!("CARGO_PKG_NAME"));
+        return same(&inside).then_some(Install::MacApp);
+    }
+    if program.starts_with("/usr") && owned_by_dpkg(&program) {
+        return Some(Install::Deb);
+    }
+    if same(&program) {
+        return Some(Install::Program);
+    }
+    is_appimage(&program).then_some(Install::AppImage)
+}
+
+/// An ELF program with the mark of an AppImage of the second kind.
+fn is_appimage(file: &Path) -> bool {
+    let mut head = [0; 11];
+    let read = File::open(file).and_then(|mut file| file.read_exact(&mut head));
+    read.is_ok() && head.starts_with(b"\x7fELF") && head.ends_with(b"AI\x02")
+}
+
 /// Whether the plan is about this copy of the browser and the file that it downloaded. It waited on the
 /// disk, perhaps for days, and says what to replace and with what.
-fn check_plan(plan: &Plan, dir: &Path, program: &Path) -> Result<(), Failure> {
+fn check_plan(plan: &Plan, dir: &Path, program: &Path, installed: Option<Install>) -> Result<(), Failure> {
     let refused = |why: &str| Err(Failure::new(InstallError::Mismatch, "plan", why));
     let same = |a: &Path, b: &Path| fs::canonicalize(a).is_ok_and(|a| fs::canonicalize(b).is_ok_and(|b| a == b));
     if !same(&plan.target, program) {
         return refused("it replaces another program");
     }
-    let Some(payload) = &plan.payload else { return Ok(()) };
+    if installed != Some(plan.install) {
+        return refused("the browser was not installed this way");
+    }
+    if !updater::is_newer(env!("CARGO_PKG_VERSION"), &plan.version) {
+        return refused("it is not a newer version");
+    }
+    // Without a file, the system has installed the new version already.
+    let Some(payload) = &plan.payload else {
+        return if plan.install == Install::Deb { Ok(()) } else { refused("it has no file") };
+    };
     let plain = fs::symlink_metadata(payload).is_ok_and(|file| file.is_file());
     if !plain || !payload.parent().is_some_and(|parent| same(parent, dir)) {
         return refused("its file is not in the folder of the updates");
@@ -821,17 +881,19 @@ pub fn run_helper(plan_path: &Path, program: &Path, data_dir: &Path) {
         Ok(plan) => plan,
         Err(e) => return log(dir, format_args!("the plan can't be read: {e}")),
     };
-    // On Windows the helper is the program itself, and needs nobody to say which one that is.
-    let this = if cfg!(windows) { this_program() } else { Ok(program.to_path_buf()) };
-    let checked = this.map_err(at("plan")).and_then(|this| {
-        check_plan(&plan, dir, program)?;
-        check_plan(&plan, dir, &this)
-    });
+    let installed = std::env::current_exe().ok().and_then(|helper| installed_as(program, &helper));
+    if installed.is_none() {
+        // Neither replaced nor opened, whatever the plan says about it.
+        return log(dir, format_args!("refused: {} is not the browser that this updater belongs to", program.display()));
+    }
+    let checked = check_plan(&plan, dir, program, installed);
     log(dir, format_args!("the browser ended, installing {} ({:?})", plan.version, plan.install));
     let failure_file = dir.join(FAILURE_FILE);
     if checked.is_err() {
-        // What opens again below is the browser, not what the plan names.
+        // What opens again below is the browser, and nothing that a refused plan names.
         plan.target = program.to_path_buf();
+        plan.install = installed.unwrap_or(plan.install);
+        plan.urls.clear();
     }
     match checked.and_then(|()| apply(&plan, dir)) {
         Ok(()) => {
@@ -1014,6 +1076,11 @@ fn roll_back_setup(setup: &Path, all_users: bool, target: &Path, old: &Path, dir
     }
 }
 
+/// A page or a file of the disk, as the start of the program passes them on. Never an option.
+fn is_address(text: &str) -> bool {
+    url::Url::parse(text).is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "file"))
+}
+
 fn open_browser(plan: &Plan) -> io::Result<Child> {
     let mut command = if plan.install == Install::MacApp {
         let mut open = Command::new("/usr/bin/open");
@@ -1025,7 +1092,7 @@ fn open_browser(plan: &Plan) -> io::Result<Child> {
     } else {
         Command::new(&plan.target)
     };
-    command.args(&plan.urls);
+    command.args(plan.urls.iter().filter(|url| is_address(url)));
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     system::detach(&mut command).spawn()
 }
@@ -1326,10 +1393,16 @@ mod tests {
         let refused = |change: &dyn Fn(&mut Plan)| {
             let mut plan = good.clone();
             change(&mut plan);
-            check_plan(&plan, &dir, &program).is_err()
+            check_plan(&plan, &dir, &program, Some(Install::Program)).is_err()
         };
         assert!(!refused(&|_| ()));
-        assert!(!refused(&|p| p.payload = None), "the system installed it already");
+        assert!(refused(&|p| p.payload = None), "only a package manager installs by itself");
+        assert!(refused(&|p| p.install = Install::WindowsSetup { all_users: true }), "this would ask for a password");
+        assert!(refused(&|p| p.version = env!("CARGO_PKG_VERSION").into()));
+        assert!(refused(&|p| p.version = "1.0.0-beta.1".into()), "an old version with known faults");
+        let deb = Plan { install: Install::Deb, payload: None, ..good.clone() };
+        assert!(check_plan(&deb, &dir, &program, Some(Install::Deb)).is_ok());
+        assert!(check_plan(&good, &dir, &program, None).is_err());
         assert!(refused(&|p| p.target = another.clone()));
         assert!(refused(&|p| p.target = tmp.path().join("missing")));
         assert!(refused(&|p| p.payload = Some(tmp.path().join(FILE))), "a file of another folder");
@@ -1341,6 +1414,48 @@ mod tests {
         {
             std::os::unix::fs::symlink(&another, dir.join("link")).unwrap();
             assert!(refused(&|p| p.payload = Some(dir.join("link"))));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_helper_knows_the_browser_that_it_was_copied_from() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [program, helper, image] = ["app", "helper", "app.AppImage"].map(|name| tmp.path().join(name));
+        fs::write(&program, "the browser").unwrap();
+        fs::copy(&program, &helper).unwrap();
+        fs::write(&image, b"\x7fELF\x02\x01\x01\x00AI\x02 and the rest").unwrap();
+        assert_eq!(installed_as(&program, &helper), Some(Install::Program));
+        assert_eq!(installed_as(&image, &helper), Some(Install::AppImage));
+        for other in ["/bin/sh", "/usr/bin/env", "/missing"] {
+            assert_eq!(installed_as(Path::new(other), &helper), None, "{other}");
+        }
+        fs::write(&program, "another program").unwrap();
+        assert_eq!(installed_as(&program, &helper), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_variables_of_another_appimage_say_nothing_about_this_program() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mount = fs::canonicalize(tmp.path()).unwrap().join("mount");
+        fs::create_dir(&mount).unwrap();
+        let image = tmp.path().join("other.AppImage");
+        fs::write(&image, "x").unwrap();
+        let of = |exe: &Path, folder: &Path| appimage_of(exe, folder, image.clone());
+        assert_eq!(of(&mount.join("usr/bin/app"), &mount), Some(image.clone()));
+        assert_eq!(of(Path::new("/home/a/app"), &mount), None);
+        assert_eq!(of(Path::new("/home/a/app"), Path::new("/")), None);
+        assert_eq!(of(Path::new("/home/a/app"), Path::new("")), None);
+    }
+
+    #[test]
+    fn only_addresses_reach_the_new_version() {
+        for good in ["https://a.test/?q=1", "http://a.test/", "file:///home/a/page.html"] {
+            assert!(is_address(good), "{good}");
+        }
+        for bad in ["--apply-update", "-V", "", "a.test", "javascript:alert(1)", "/bin/sh"] {
+            assert!(!is_address(bad), "{bad}");
         }
     }
 
@@ -1455,6 +1570,11 @@ mod tests {
             assert_eq!(take_staged(tmp.path(), &prefs, &[]), None);
             assert!(!dir.join(STAGED_FILE).exists());
         }
+
+        // Somebody else wrote it: this one would show the system's question for a password.
+        write_json(&dir.join(PLAN_FILE), &Plan { install: Install::WindowsSetup { all_users: true }, ..plan }).unwrap();
+        prepared.stage();
+        assert_eq!(take_staged(tmp.path(), &prefs, &[]), None);
     }
 
     #[test]

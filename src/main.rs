@@ -204,7 +204,7 @@ fn main() {
     if !branding::FROM_STORE
         && let Some((plan, program)) = update_install::helper_plan(std::env::args_os().skip(1))
     {
-        if let Some(paths) = Paths::resolve() {
+        if let Some(paths) = Paths::of_the_updater() {
             update_install::run_helper(&plan, &program, &paths.data_dir);
         }
         return;

@@ -181,11 +181,11 @@ fn opens(entry: &str, program: &str) -> bool {
 /// The file that starts this copy again. An AppImage runs from a folder that is gone when it ends.
 #[cfg(not(feature = "store"))]
 fn program() -> std::io::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
     #[cfg(target_os = "linux")]
-    if let Some(image) = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from).filter(|p| p.is_file()) {
+    if let Some(image) = crate::update_install::own_appimage(&exe) {
         return Ok(image);
     }
-    let exe = std::env::current_exe()?;
     // Windows: the same text whatever way the program was opened.
     Ok(if cfg!(windows) { std::fs::canonicalize(&exe).unwrap_or(exe) } else { exe })
 }

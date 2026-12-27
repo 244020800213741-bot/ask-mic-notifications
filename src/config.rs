@@ -1565,6 +1565,12 @@ impl Paths {
         }
     }
 
+    /// The profile whose updates the helper installs. Whoever starts the helper also sets its variables,
+    /// so only debug builds, which try updates in a profile of their own, look at [`Self::PROFILE_DIR_ENV`].
+    pub fn of_the_updater() -> Option<Self> {
+        if cfg!(debug_assertions) { Self::resolve() } else { Self::resolve_os() }
+    }
+
     /// All locations inside one root folder.
     pub fn under(root: &std::path::Path) -> Self {
         Self {
