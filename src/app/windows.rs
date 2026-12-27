@@ -86,6 +86,9 @@ pub enum News {
 impl Browser {
     /// What this window shows, in the list of all of them.
     pub(super) fn update_shown(&self) {
+        if self.app.is_some() {
+            return; // a site that was installed is opened by its shortcut
+        }
         let mut session = session_of(&self.tabs, self.restarting, self.maximized);
         session.workspace.clone_from(&self.workspace);
         self.windows.borrow_mut().show(self.number, session);
@@ -97,7 +100,7 @@ impl Browser {
 
     /// The list of open tabs that the next start reads.
     pub(super) fn write_session(&self) {
-        if !self.storage_policy.allows_session_write() {
+        if !self.is_normal() {
             return;
         }
         let session = if self.config.performance.restore_tabs || self.restarting {
@@ -111,8 +114,12 @@ impl Browser {
 
     /// This window closes for good while others stay: it doesn't come back with them.
     pub(super) fn leave_windows(&self) {
-        self.windows.borrow_mut().windows.remove(&self.number);
+        self.leave_list();
         self.write_session();
+    }
+
+    pub(super) fn leave_list(&self) {
+        self.windows.borrow_mut().windows.remove(&self.number);
     }
 
     /// The other normal windows follow.

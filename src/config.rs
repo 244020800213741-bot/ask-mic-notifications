@@ -766,6 +766,11 @@ impl Appearance {
         }
     }
 
+    /// The look of a window with one site: a single row, whatever the other windows have.
+    pub fn of_app(&self) -> Self {
+        Self { layout: LayoutMode::Compact, bookmarks_bar_mode: BookmarksBarMode::Never, ..self.clone() }
+    }
+
     /// What `Ctrl+B` does: show the tabs in a sidebar and go back to the layout
     /// before it. A sidebar chosen in the settings only collapses and expands.
     pub fn toggle_sidebar(&mut self) {
@@ -1636,6 +1641,16 @@ impl Paths {
 
     pub fn workspaces_file(&self) -> PathBuf {
         self.config_dir.join("workspaces.json")
+    }
+
+    /// The sites that have a window of their own.
+    pub fn apps_file(&self) -> PathBuf {
+        self.config_dir.join("apps.json")
+    }
+
+    /// The pictures of their shortcuts.
+    pub fn app_icons_dir(&self) -> PathBuf {
+        self.data_dir.join("app-icons")
     }
 
     pub fn notes_file(&self) -> PathBuf {

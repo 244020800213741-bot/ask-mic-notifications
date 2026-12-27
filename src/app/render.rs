@@ -127,6 +127,9 @@ struct ChromeState<'a> {
     custom_window_controls: bool,
     macos_traffic_lights_pad: u32,
     is_private: bool,
+    /// The window is for one site.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app: Option<serde_json::Value>,
     chrome_height: u32,
     sidebar_width: u32,
     double_click: TabDoubleClick,
@@ -228,6 +231,7 @@ impl Browser {
             Some(super::overlay::PanelKind::Shield) => Some("shield"),
             Some(super::overlay::PanelKind::TimeMachine) => Some("timeMachine"),
             Some(super::overlay::PanelKind::Workspaces) => Some("workspaces"),
+            Some(super::overlay::PanelKind::WebApps) => Some("webApps"),
             Some(super::overlay::PanelKind::TabSearch) => Some("tabSearch"),
             Some(super::overlay::PanelKind::Bookmark) => Some("bookmark"),
             Some(super::overlay::PanelKind::HoverCard) => Some("hoverCard"),
@@ -240,7 +244,7 @@ impl Browser {
             None => None,
         };
         let on_new_tab = is_new_tab(url);
-        let bar = if self.config.appearance.bookmarks_bar_visible(on_new_tab) && !is_private {
+        let bar = if self.config.appearance.bookmarks_bar_visible(on_new_tab) && self.is_normal() {
             self.bookmarks
                 .iter()
                 .take(BAR_ITEMS)
@@ -258,7 +262,7 @@ impl Browser {
         };
         let wallpaper_url = (on_new_tab && !is_private && self.config.new_tab.has_wallpaper)
             .then(|| protocol::wallpaper_url(self.wallpaper_version));
-        let update = if is_private {
+        let update = if !self.is_normal() {
             None
         } else {
             let notice = self.update_notice();
@@ -313,8 +317,9 @@ impl Browser {
             custom_window_controls: crate::platform::CUSTOM_WINDOW_CONTROLS,
             macos_traffic_lights_pad: crate::platform::MACOS_TRAFFIC_LIGHTS_PAD,
             is_private,
-            chrome_height: self.config.appearance.chrome_height_for(on_new_tab),
-            sidebar_width: self.config.appearance.sidebar_width_px(),
+            app: self.app_state(),
+            chrome_height: self.look().chrome_height_for(on_new_tab),
+            sidebar_width: self.look().sidebar_width_px(),
             double_click: self.config.tabs.double_click,
             wheel_switches: self.config.tabs.wheel_switches,
             appearance: self.appearance_payload(),

@@ -998,6 +998,7 @@
     if (!a.hoverCard || !a.hoverCard.enabled) {
       cancelTabHover(true);
     }
+    if (state.app) renderApp(state.app);
     var tabChanged = state.activeId !== addressTab;
     // The page changes at once, and so does the bar.
     if (tabChanged) root.dataset.switching = "";
@@ -1030,6 +1031,22 @@
     var shown = state.newTab ? state.activeId : null;
     if (shown !== null && shown !== newTabShown) reportNewTab(shown);
     newTabShown = shown;
+  }
+
+  // The window of an installed site says its name, and the address of a page that isn't of the site.
+  // A page could write anything into its title, so that isn't shown.
+  var appTitle = null;
+  function renderApp(app) {
+    if (!appTitle) {
+      document.documentElement.dataset.app = "";
+      appTitle = document.createElement("div");
+      appTitle.id = "app-title";
+      appTitle.append(document.createElement("span"), document.createElement("span"));
+      els.spacer.replaceChildren(appTitle);
+    }
+    setText(appTitle.firstChild, app.name);
+    setText(appTitle.lastChild, app.address || "");
+    appTitle.lastChild.classList.toggle("insecure", state.security === "insecure");
   }
 
   function leaveNewTab() {
@@ -1986,6 +2003,7 @@
     var key = btn ? TOOLBAR_CTX_MAP[btn.id] || null : null;
     e.preventDefault();
     e.stopPropagation();
+    if (state.app) return;
     MB.send({ cmd: "toolbarContextMenu", button: key, x: e.clientX, y: e.clientY });
   }
   els.toolRow.addEventListener("contextmenu", onToolbarContextMenu);

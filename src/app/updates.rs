@@ -503,6 +503,7 @@ impl Browser {
             && self.downloads.borrow().active_count() == 0
             && private_mode::open_windows() == 0
             && self.is_only_window()
+            && self.is_normal()
             && !self.updates.popup_opened
             && !self.tabs.tabs().iter().any(|t| t.playing_audio)
     }

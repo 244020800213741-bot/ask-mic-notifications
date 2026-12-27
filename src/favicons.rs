@@ -284,6 +284,14 @@ pub fn sanitize_svg(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(bytes.to_vec())
 }
 
+/// A stored picture as an icon file of the desktop. One that is drawn (SVG) has none.
+pub fn to_ico(png: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let picture = image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(std::io::Error::other)?;
+    picture.into_rgba8().write_to(&mut Cursor::new(&mut out), image::ImageFormat::Ico).map_err(std::io::Error::other)?;
+    Ok(out)
+}
+
 /// Decode a raster icon and return a PNG no larger than [`ICON_SIZE`].
 /// Small icons are re-encoded as-is (never upscaled).
 pub fn normalize_raster(bytes: &[u8]) -> Option<Vec<u8>> {

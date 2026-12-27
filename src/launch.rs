@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{branding, config, i18n, navigation, platform};
+use crate::{branding, config, i18n, navigation, platform, webapps};
 
 const LOCK_FILE: &str = "instance.lock";
 /// How long a second copy waits for the first one, which may still be starting or closing.
@@ -35,6 +35,8 @@ const ACK: &str = "ok";
 pub struct LaunchRequest {
     pub urls: Vec<String>,
     pub private: bool,
+    /// A site that has a window of its own ([`crate::webapps`]).
+    pub app: Option<String>,
     /// Lets the desktop bring the window to the front (Linux launchers).
     pub activation: Option<String>,
 }
@@ -60,6 +62,9 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>, dir: &Path) -> (Comm
                 "-V" | "--version" => return (Command::Version, Vec::new()),
                 "--private" => request.private = true,
                 "--autostart" => {}
+                app if app.strip_prefix(webapps::ARGUMENT).is_some_and(webapps::is_id) => {
+                    request.app = app.strip_prefix(webapps::ARGUMENT).map(Into::into);
+                }
                 _ => unknown.push(text.into_owned()),
             }
         } else if let Some(url) = address_of(&text, &dir.join(&arg)) {
@@ -254,7 +259,20 @@ mod tests {
     }
 
     fn open(urls: &[&str], private: bool) -> Command {
-        Command::Open(LaunchRequest { urls: urls.iter().map(ToString::to_string).collect(), private, activation: None })
+        Command::Open(LaunchRequest { urls: urls.iter().map(ToString::to_string).collect(), private, ..Default::default() })
+    }
+
+    #[test]
+    fn a_shortcut_names_a_site_by_its_id() {
+        let dir = Path::new("/");
+        let asked = |arg: &str| match parse_args([OsString::from(arg)], dir) {
+            (Command::Open(request), unknown) => (request.app, unknown.len()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(asked("--app=00000000000000ab"), (Some("00000000000000ab".into()), 0));
+        for wrong in ["--app=", "--app", "--app=https://a.test/", "--app=../../x", "--app=00000000000000abc"] {
+            assert_eq!(asked(wrong), (None, 1), "{wrong}");
+        }
     }
 
     #[test]
@@ -304,7 +322,7 @@ mod tests {
             seen.send(request).unwrap();
             handled.send(()).unwrap();
         });
-        let request = LaunchRequest { urls: vec!["https://a.test/".into()], private: true, activation: Some("t".into()) };
+        let request = LaunchRequest { urls: vec!["https://a.test/".into()], private: true, activation: Some("t".into()), app: None };
         assert!(matches!(start(dir.path(), &request), Launch::HandedOver));
         assert_eq!(requests.recv().unwrap(), request);
         assert!(matches!(start(dir.path(), &request), Launch::HandedOver), "keeps listening");

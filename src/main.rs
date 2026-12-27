@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use gunwale::app::{Browser, UserEvent};
+use gunwale::app::{Browser, UserEvent, window_of};
 use gunwale::config::{self, Config, Paths, Session};
 use gunwale::favicons::{self, Fetcher, SharedFavicons};
 use gunwale::launch::{self, Launch, LaunchRequest};
@@ -21,6 +21,7 @@ use gunwale::update_install::{self, Helper};
 use gunwale::platform::{self, MenuChoice};
 use gunwale::{autofill, branding, i18n, keys};
 use tao::event::{ElementState, Event, MouseButton, WindowEvent};
+use gunwale::webapps::{WebApp, WebApps};
 use gunwale::webview::ViewError;
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::window::WindowId;
@@ -70,20 +71,22 @@ impl Profile {
         target: &EventLoopWindowTarget<UserEvent>,
         config: Config,
         urls: &[String],
+        beside: Option<&Browser>,
     ) -> Result<Browser, ViewError> {
         let mut session: Session = config::load_json_or_default(&self.paths.session_file());
         if !config.performance.restore_tabs && !session.restart {
             session = Session::default();
         }
-        let only_websites_left = self.forget_own_pages(&config);
-        let browser = self.window(target, config, session, urls, None)?;
+        // The engine runs already when the window of a site is open.
+        let only_websites_left = beside.is_some() || self.forget_own_pages(&config);
+        let browser = self.window(target, config, session, urls, beside, None)?;
         if !only_websites_left {
             browser.forget_forms();
         }
         Ok(browser)
     }
 
-    /// `beside`: a normal window that is open already.
+    /// `beside`: a window of this profile that is open already.
     fn window(
         &mut self,
         target: &EventLoopWindowTarget<UserEvent>,
@@ -91,6 +94,7 @@ impl Profile {
         session: Session,
         urls: &[String],
         beside: Option<&Browser>,
+        app: Option<WebApp>,
     ) -> Result<Browser, ViewError> {
         let storage = self
             .storage
@@ -99,7 +103,22 @@ impl Profile {
             .clone();
         let (proxy, paths) = (self.proxy.clone(), self.paths.clone());
         let (favicons, machine) = (self.favicons.clone(), self.time_machine.clone());
-        Browser::new(target, proxy, paths, config, session, urls, storage, favicons, machine, beside)
+        Browser::new(target, proxy, paths, config, session, urls, storage, favicons, machine, beside, app)
+    }
+
+    /// The window of the installed site `id`. `None`: there is none with this id.
+    fn open_app(
+        &mut self,
+        target: &EventLoopWindowTarget<UserEvent>,
+        config: Config,
+        id: &str,
+        beside: Option<&Browser>,
+    ) -> Option<Result<Browser, ViewError>> {
+        let app = WebApps::load(&self.paths).find(id)?.clone();
+        if beside.is_none() {
+            self.forget_own_pages(&config);
+        }
+        Some(self.window(target, config, Session::default(), &[], beside, Some(app)))
     }
 
     /// At the first start after an update and before the engine starts, see
@@ -159,6 +178,39 @@ fn spawn_storage(paths: &Paths, favicons: SharedFavicons, proxy: EventLoopProxy<
     thread
 }
 
+/// A window that has the engine of the profile, and what its windows share.
+fn any_of_profile(windows: &HashMap<WindowId, Browser>) -> Option<&Browser> {
+    windows.values().find(|b| b.is_normal()).or_else(|| windows.values().find(|b| !b.is_private()))
+}
+
+/// The window of an installed site, in front of the others. False when no site has this `id`: it was
+/// removed and somebody kept the shortcut, so the browser opens.
+fn open_app(
+    target: &EventLoopWindowTarget<UserEvent>,
+    profile: &mut Profile,
+    windows: &mut HashMap<WindowId, Browser>,
+    focused: &mut WindowId,
+    id: &str,
+    activation: Option<&str>,
+) -> bool {
+    if let Some(open) = window_of(&*windows, id).and_then(|id| windows.get(&id)) {
+        open.raise(activation);
+        return true;
+    }
+    let beside = any_of_profile(windows);
+    let config = beside.map_or_else(|| config::load_config(&profile.paths.config_file()), |b| b.config().clone());
+    match profile.open_app(target, config, id, beside) {
+        Some(Ok(b)) => {
+            b.raise(activation);
+            *focused = b.window_id();
+            windows.insert(*focused, b);
+        }
+        Some(Err(e)) => tracing::error!("could not open a window: {e}"),
+        None => return false,
+    }
+    true
+}
+
 /// Links go to the open normal window. A window is only created when there is none (or for private ones).
 fn open_request(
     target: &EventLoopWindowTarget<UserEvent>,
@@ -166,8 +218,14 @@ fn open_request(
     windows: &mut HashMap<WindowId, Browser>,
     primary: &mut Option<WindowId>,
     focused: &mut WindowId,
-    LaunchRequest { urls, private, activation }: LaunchRequest,
+    LaunchRequest { urls, private, app, activation }: LaunchRequest,
 ) {
+    if let Some(id) = app.filter(|_| !private)
+        && open_app(target, profile, windows, focused, &id, activation.as_deref())
+    {
+        return;
+    }
+    let saved_config = |paths: &Paths| config::load_config(&paths.config_file());
     let normal = primary.filter(|id| windows.contains_key(id));
     if !private
         && let Some(b) = normal.and_then(|id| windows.get_mut(&id))
@@ -176,13 +234,14 @@ fn open_request(
         b.raise(activation.as_deref());
         return;
     }
-    let saved_config = || config::load_config(&profile.paths.config_file());
     let opened = if private {
-        let config = windows.get(&normal.unwrap_or(*focused)).map_or_else(saved_config, |b| b.config().clone());
+        let front = windows.get(&normal.unwrap_or(*focused));
+        let config = front.map_or_else(|| saved_config(&profile.paths), |b| b.config().clone());
         Browser::new_private(target, profile.proxy.clone(), profile.paths.clone(), &config, &urls)
     } else {
-        let config = saved_config();
-        profile.open_window(target, config, &urls)
+        let beside = any_of_profile(windows);
+        let config = beside.map_or_else(|| saved_config(&profile.paths), |b| b.config().clone());
+        profile.open_window(target, config, &urls, beside)
     };
     match opened {
         Ok(b) => {
@@ -256,6 +315,7 @@ fn main() {
     keys::use_changes(&config.shortcuts);
     if !branding::FROM_STORE
         && !request.private
+        && request.app.is_none()
         && let Some(update) = update_install::take_staged(&paths.data_dir, &config.updates, &request.urls)
         && let Ok(helper) = update.start_helper()
     {
@@ -294,10 +354,13 @@ fn main() {
     });
 
     let mut profile = Profile::new(paths.clone(), event_loop.create_proxy());
+    let site = request.app.as_deref().filter(|_| !request.private);
     let first_window = if request.private {
         Browser::new_private(&event_loop, event_loop.create_proxy(), paths.clone(), &config, &request.urls)
+    } else if let Some(app) = site.and_then(|id| profile.open_app(&event_loop, config.clone(), id, None)) {
+        app
     } else {
-        profile.open_window(&event_loop, config.clone(), &request.urls)
+        profile.open_window(&event_loop, config.clone(), &request.urls, None)
     };
     let first_window = match first_window {
         Ok(b) => b,
@@ -310,7 +373,7 @@ fn main() {
     };
 
     let mut windows: HashMap<WindowId, Browser> = HashMap::new();
-    let mut primary_window_id: Option<WindowId> = (!request.private).then_some(first_window.window_id());
+    let mut primary_window_id: Option<WindowId> = first_window.is_normal().then_some(first_window.window_id());
     let mut focused_window: WindowId = first_window.window_id();
     windows.insert(first_window.window_id(), first_window);
 
@@ -331,8 +394,8 @@ fn main() {
                         id: WindowId,
                         ending: bool| {
         if let Some(mut browser) = windows.remove(&id) {
-            let other = windows.iter_mut().find(|(_, b)| !b.is_private());
-            browser.shutdown(ending || other.is_none());
+            let other = windows.iter_mut().find(|(_, b)| b.is_normal());
+            browser.shutdown(ending || other.is_none(), ending);
             if *primary == Some(id) {
                 *primary = other.as_ref().map(|(id, _)| **id);
             }
@@ -377,7 +440,7 @@ fn main() {
                 WindowEvent::Focused(true) => {
                     focused_window = window_id;
                     if let Some(b) = windows.get_mut(&window_id) {
-                        if !b.is_private() {
+                        if b.is_normal() {
                             primary_window_id = Some(window_id);
                         }
                         b.on_window_focused();
@@ -402,12 +465,15 @@ fn main() {
             },
             Event::UserEvent(user_event) => match user_event {
                 UserEvent::OpenPrivateWindow { urls } => {
-                    let request = LaunchRequest { urls, private: true, activation: None };
+                    let request = LaunchRequest { urls, private: true, ..Default::default() };
                     open_request(target, &mut profile, &mut windows, &mut primary_window_id, &mut focused_window, request);
                 }
                 UserEvent::Launch { request, handled } => {
                     open_request(target, &mut profile, &mut windows, &mut primary_window_id, &mut focused_window, request);
                     let _ = handled.send(());
+                }
+                UserEvent::Open(request) => {
+                    open_request(target, &mut profile, &mut windows, &mut primary_window_id, &mut focused_window, request);
                 }
                 UserEvent::Quit | UserEvent::UninstallStarted { result: Ok(()), .. } => quit = true,
                 UserEvent::Storage(ev) => {
@@ -422,7 +488,7 @@ fn main() {
                 }
                 UserEvent::OpenWindow { session } => {
                     if let Some(beside) = primary_window_id.and_then(|id| windows.get(&id)) {
-                        let opened = profile.window(target, beside.config().clone(), *session, &[], Some(beside));
+                        let opened = profile.window(target, beside.config().clone(), *session, &[], Some(beside), None);
                         match opened {
                             Ok(b) => {
                                 focused_window = b.window_id();
@@ -547,6 +613,7 @@ fn event_window_id(event: &UserEvent) -> Option<WindowId> {
         | UserEvent::News { .. }
         | UserEvent::Menu(_)
         | UserEvent::OpenPrivateWindow { .. }
+        | UserEvent::Open(_)
         | UserEvent::Quit
         | UserEvent::Launch { .. } => None,
     }

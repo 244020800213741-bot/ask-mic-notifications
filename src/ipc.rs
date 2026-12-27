@@ -584,6 +584,14 @@ pub enum IpcMessage {
         act: WorkspaceAct,
         name: String,
     },
+    /// The panel of the installed sites. To install, `site` is the address that the panel showed; else
+    /// it is the id of one.
+    WebApp {
+        act: WebAppAct,
+        site: String,
+        #[serde(default)]
+        name: String,
+    },
     /// Blocker popover: pause or resume the blocker on the active site.
     SetSitePaused {
         paused: bool,
@@ -895,6 +903,14 @@ pub enum WorkspaceAct {
     Remove,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WebAppAct {
+    Install,
+    Open,
+    Remove,
+}
+
 /// Internal pages that can be opened from the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -981,6 +997,7 @@ impl IpcMessage {
             | Self::SaveBookmark { .. }
             | Self::RemoveBookmark { .. }
             | Self::Workspace { .. }
+            | Self::WebApp { .. }
             | Self::RenameBookmark { .. }
             | Self::CreateBookmarkFolder { .. }
             | Self::RenameBookmarkFolder { .. }
@@ -1317,6 +1334,7 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::SaveBookmark { .. }
                 | M::RemoveBookmark { .. }
                 | M::Workspace { .. }
+                | M::WebApp { .. }
                 | M::SetSitePaused { .. }
                 | M::SetSiteException { .. }
                 | M::ReloadWithoutProtections
@@ -1609,6 +1627,7 @@ mod tests {
             r#"{"cmd":"removeBookmark","url":"https://a.com/"}"#,
             r#"{"cmd":"saveBookmark","url":"https://a.test/","title":"x","address":"https://b.test/"}"#,
             r#"{"cmd":"workspace","act":"open","name":"x"}"#,
+            r#"{"cmd":"webApp","act":"open","site":"x"}"#,
             r#"{"cmd":"getDownloads"}"#,
             r#"{"cmd":"openDownload","id":"s1"}"#,
             r#"{"cmd":"showDownload","id":"d1"}"#,
@@ -1654,9 +1673,13 @@ mod tests {
         for body in [r#"{"cmd":"saveConfig","config":{}}"#, r#"{"cmd":"newTab"}"#, r#"{"cmd":"vaultList"}"#] {
             assert_eq!(authorize(Capability::Overlay, body, None), Err(Denied::NotAllowed), "{body}");
         }
-        let workspace = r#"{"cmd":"workspace","act":"save","name":"x"}"#;
-        assert!(!authorize(Capability::Overlay, workspace, None).unwrap().allowed_in_private());
-        assert_eq!(authorize(Capability::Settings, workspace, None), Err(Denied::NotAllowed));
+        for body in [
+            r#"{"cmd":"workspace","act":"save","name":"x"}"#,
+            r#"{"cmd":"webApp","act":"install","site":"https://a.test/","name":"x"}"#,
+        ] {
+            assert!(!authorize(Capability::Overlay, body, None).unwrap().allowed_in_private());
+            assert_eq!(authorize(Capability::Settings, body, None), Err(Denied::NotAllowed));
+        }
         // Pages cannot pause the blocker or reorder tabs.
         let pause = r#"{"cmd":"setSitePaused","paused":true}"#;
         assert_eq!(authorize(Capability::Settings, pause, None), Err(Denied::NotAllowed));

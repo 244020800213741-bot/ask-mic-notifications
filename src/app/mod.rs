@@ -26,6 +26,7 @@ mod timemachine;
 mod titles;
 mod updates;
 mod windows;
+mod webapps;
 mod workspaces;
 
 use std::cell::{Cell, RefCell};
@@ -88,12 +89,14 @@ use crate::timemachine::library::Handle;
 use crate::userscripts::UserScriptStore;
 use crate::vault::{PasswordEntry, Vault};
 use crate::video_ads;
+use crate::webapps::WebApp;
 use crate::webview::{Layout, Owner, SidebarSide, TabPrivacyOptions, ViewError, ViewId, ViewKind, Views};
 use crate::zoom;
 
 use overlay::{FindState, OverlayState};
 use timemachine::Machine;
 pub use timemachine::MachineEvent;
+pub use webapps::window_of;
 pub use windows::News;
 use windows::SharedWindows;
 use updates::Updates;
@@ -374,6 +377,8 @@ pub enum UserEvent {
     OpenPrivateWindow {
         urls: Vec<String>,
     },
+    /// Open this as if a program had asked for it: links in a normal window, a site in its own.
+    Open(LaunchRequest),
     /// Another copy of the browser was started and hands over what it was asked to open.
     Launch {
         request: LaunchRequest,
@@ -628,6 +633,8 @@ pub struct Browser {
     pending_clipboard_clear: Option<(Instant, String)>,
     /// The workspace that this window was opened from or saved as.
     workspace: Option<String>,
+    /// The site that this window is for.
+    app: Option<WebApp>,
     fullscreen: bool,
     maximized: bool,
     chrome_ready: bool,
@@ -797,7 +804,8 @@ fn request_policy(p: &PrivacySettings) -> PrivacyRequestPolicy {
 }
 
 impl Browser {
-    /// `beside`: a normal window that is open already.
+    /// `beside`: a window of the same profile that is open already. `app`: the site it is for, when it
+    /// is not one with tabs.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         target: &EventLoopWindowTarget<UserEvent>,
@@ -810,9 +818,12 @@ impl Browser {
         favicons: SharedFavicons,
         time_machine: Handle,
         beside: Option<&Self>,
+        app: Option<WebApp>,
     ) -> Result<Self, ViewError> {
         let (machine, policy) = (Some(time_machine), StoragePolicy::Persistent);
-        Self::build(target, proxy, paths, config, session, launch_urls, storage, favicons, machine, policy, None, beside)
+        Self::build(
+            target, proxy, paths, config, session, launch_urls, storage, favicons, machine, policy, None, beside, app,
+        )
     }
 
     /// Launch an isolated Private Browsing window with its own ephemeral profile,
@@ -847,6 +858,7 @@ impl Browser {
             StoragePolicy::Ephemeral,
             Some(profile),
             None,
+            None,
         )
     }
 
@@ -864,9 +876,12 @@ impl Browser {
         storage_policy: StoragePolicy,
         private_profile: Option<PrivateProfile>,
         beside: Option<&Self>,
+        app: Option<WebApp>,
     ) -> Result<Self, ViewError> {
         let is_private = storage_policy.is_ephemeral();
-        let leads = beside.is_none();
+        // One of the windows with tabs does it.
+        let leads = app.is_none() && beside.is_none_or(|b| !b.is_normal());
+        let look = app.as_ref().map_or_else(|| config.appearance.clone(), |_| config.appearance.of_app());
         let adblock = Rc::new(AdBlocker::new(config.adblock.enabled, &config.privacy.paused_sites));
         let tier = config.adblock.tier;
         adblock.set_cache_path(paths.filters_dir().join(adblock::tier_snapshot_filename(tier)));
@@ -881,12 +896,14 @@ impl Browser {
         let ask_before_download = Rc::new(std::cell::Cell::new(config.downloads.ask_before_download));
 
         // Start expanded when the first visible tab will be the New Tab page.
-        let show_welcome = !is_private && !config.onboarding_completed;
+        let show_welcome = !is_private && !config.onboarding_completed && app.is_none();
         let restoring = !is_private
             && !show_welcome
             && restores_tabs(&config, &session)
             && !session.tabs.is_empty();
-        let first_url = if show_welcome {
+        let first_url = if let Some(app) = &app {
+            app.url.clone()
+        } else if show_welcome {
             InternalPage::Welcome.display_url()
         } else if restoring {
             session.tabs.get(session.active_index).or(session.tabs.last()).map(|t| t.url.clone()).unwrap_or_default()
@@ -896,9 +913,9 @@ impl Browser {
             config.new_tab_url()
         };
         let layout = Layout {
-            chrome_height: config.appearance.chrome_height_for(is_new_tab(&first_url)),
-            sidebar_side: sidebar_side_for(config.appearance.layout),
-            sidebar_width: config.appearance.sidebar_width_px(),
+            chrome_height: look.chrome_height_for(is_new_tab(&first_url)),
+            sidebar_side: sidebar_side_for(look.layout),
+            sidebar_width: look.sidebar_width_px(),
             drawer: 0,
             fullscreen: false,
             expanded: is_new_tab(&first_url),
@@ -917,6 +934,8 @@ impl Browser {
         let theme_colors = theme_colors_for(&config, is_private, system_dark);
         let title = if is_private {
             format!("{} — {}", branding::APP_NAME, i18n::t(&config.language, "chrome.privateBadge"))
+        } else if let Some(app) = &app {
+            app.name.clone()
         } else {
             branding::APP_NAME.to_string()
         };
@@ -1120,6 +1139,7 @@ impl Browser {
             split_bar_drag: false,
             pending_clipboard_clear: None,
             workspace: None,
+            app,
             fullscreen: false,
             maximized,
             chrome_ready: false,
@@ -1206,7 +1226,7 @@ impl Browser {
     }
 
     pub(super) fn appearance_payload(&self) -> serde_json::Value {
-        let mut val = serde_json::to_value(&self.config.appearance).unwrap_or_else(|_| serde_json::json!({}));
+        let mut val = serde_json::to_value(&*self.look()).unwrap_or_else(|_| serde_json::json!({}));
         if let Some(obj) = val.as_object_mut() {
             obj.insert("resolvedTheme".to_string(), serde_json::json!(self.resolved_theme()));
             obj.insert("systemDark".to_string(), serde_json::json!(self.system_dark));
@@ -1348,6 +1368,11 @@ impl Browser {
     /// Open what the window starts with: the pages it was launched for, else the
     /// tab that was active in the restored session, else the home page.
     fn open_first_tabs(&mut self, session: Session, launch_urls: &[String]) {
+        if let Some(app) = &self.app {
+            let start = app.url.clone();
+            self.open_tab(&start, Placement::End);
+            return;
+        }
         let restored = self.restore_session(session);
         if !launch_urls.is_empty() {
             self.open_links(launch_urls);
@@ -1408,10 +1433,11 @@ impl Browser {
 
     fn layout(&self) -> Layout {
         let expanded = self.tabs.active().is_some_and(|t| is_new_tab(&t.url));
+        let look = self.look();
         Layout {
-            chrome_height: self.config.appearance.chrome_height_for(expanded),
-            sidebar_side: sidebar_side_for(self.config.appearance.layout),
-            sidebar_width: self.config.appearance.sidebar_width_px(),
+            chrome_height: look.chrome_height_for(expanded),
+            sidebar_side: sidebar_side_for(look.layout),
+            sidebar_width: look.sidebar_width_px(),
             drawer: self.drawer_px(Instant::now()),
             fullscreen: self.fullscreen,
             expanded,
@@ -1421,7 +1447,7 @@ impl Browser {
 
     /// How much the narrow sidebar is open now, in physical pixels.
     fn drawer_px(&self, now: Instant) -> u32 {
-        let whole = f64::from(self.config.appearance.sidebar_peek_px()) * self.views.window.scale_factor();
+        let whole = f64::from(self.look().sidebar_peek_px()) * self.views.window.scale_factor();
         (whole * self.drawer.at(now)).round() as u32
     }
 
@@ -1430,7 +1456,7 @@ impl Browser {
         let now = Instant::now();
         let saves_energy = self.energy_saver_active();
         let Some(lasts) = self.drawer.set(open, self.config.appearance.motion, saves_energy, now) else { return };
-        if !lasts.is_zero() && self.config.appearance.sidebar_peek_px() > 0 {
+        if !lasts.is_zero() && self.look().sidebar_peek_px() > 0 {
             let (proxy, window) = (self.proxy.clone(), self.views.window_id());
             // A little longer, so that the last picture shows the end of the way.
             platform::each_frame(&self.views.window, lasts + Duration::from_millis(30), move || {
@@ -1441,7 +1467,7 @@ impl Browser {
     }
 
     pub fn sync_titlebar_metrics(&self) {
-        let drag_height = self.config.appearance.drag_height();
+        let drag_height = self.look().drag_height();
         let right_reserved = if platform::CUSTOM_WINDOW_CONTROLS { 138 } else { 44 };
         let left_reserved = platform::MACOS_TRAFFIC_LIGHTS_PAD + 200;
         self.views.set_titlebar_metrics(TitlebarMetrics {
@@ -1542,6 +1568,9 @@ impl Browser {
     }
 
     fn open_tab(&mut self, display_url: &str, placement: Placement) -> TabId {
+        if let Some(page) = self.open_outside(display_url) {
+            return page;
+        }
         let id = self.add_tab(display_url, placement);
         self.activate_tab(id);
         id
@@ -1571,6 +1600,9 @@ impl Browser {
     /// Load a page in a tab behind the one on screen. The links that one page opens in a row keep
     /// their order.
     fn open_behind(&mut self, opener: Option<TabId>, display_url: &str, placement: Placement) {
+        if self.open_outside(display_url).is_some() {
+            return;
+        }
         let last = self.opened_behind.filter(|&(from, id)| Some(from) == opener && self.tabs.get(id).is_some());
         let placement = match (placement, last) {
             (Placement::After(tab), Some((from, id))) if tab == from => Placement::After(id),
@@ -2074,7 +2106,7 @@ impl Browser {
         if self.tabs.get(id).is_none() {
             return;
         }
-        let ends_window = self.config.tabs.close_window_with_last_tab || self.is_private();
+        let ends_window = self.config.tabs.close_window_with_last_tab || !self.is_normal();
         if self.tabs.len() == 1 && ends_window && self.downloads.borrow().active_count() > 0 {
             // The window would take the downloads with it: it stays and shows them.
             self.open_tab(&InternalPage::Downloads.display_url(), Placement::End);
@@ -2567,6 +2599,9 @@ impl Browser {
 
     fn shortcut(&mut self, action: Shortcut) {
         let active = self.tabs.active_id();
+        if self.app.is_some() && !crate::webapps::has_command(action) {
+            return;
+        }
         match action {
             Shortcut::NewTab => {
                 self.open_new_tab(self.new_tab_place());
@@ -2695,7 +2730,7 @@ impl Browser {
     }
 
     fn focus_address_bar(&mut self) {
-        if self.fullscreen && !self.layout().expanded {
+        if self.app.is_some() || self.fullscreen && !self.layout().expanded {
             return;
         }
         self.views.focus_chrome();
@@ -2905,7 +2940,7 @@ impl Browser {
                 WindowEventSignal::PowerChanged => self.refresh_power_status(),
                 WindowEventSignal::SystemThemeChanged => self.on_system_theme(),
             },
-            UserEvent::OpenPrivateWindow { .. } | UserEvent::Launch { .. } | UserEvent::Quit => {}
+            UserEvent::OpenPrivateWindow { .. } | UserEvent::Open(_) | UserEvent::Launch { .. } | UserEvent::Quit => {}
         }
     }
 
@@ -4140,6 +4175,7 @@ impl Browser {
                 }
             }
             IpcMessage::Workspace { act, name } => self.on_workspace(act, &name),
+            IpcMessage::WebApp { act, site, name } => self.on_web_app(act, &site, &name),
             IpcMessage::SetSitePaused { paused } => self.set_site_paused(paused),
             IpcMessage::SetSiteException { pause_adblock, allow_fingerprinting, allow_webgl, allow_http } => {
                 self.set_site_exception(pause_adblock, allow_fingerprinting, allow_webgl, allow_http);
@@ -4644,6 +4680,10 @@ impl Browser {
         if !self.is_private() {
             items.push(serde_json::json!({ "type": "separator" }));
             items.push(self.workspaces_row());
+            items.extend(self.web_apps_row().map(|mut row| {
+                row["tabId"] = id.into();
+                row
+            }));
         }
 
         self.show_context_menu(x, y, serde_json::Value::Array(items));
@@ -4970,6 +5010,10 @@ impl Browser {
             "saveSnapshot" => self.save_active_tab(true),
             "showSnapshots" => self.show_in_machine(None, false),
             "workspaces" => self.show_workspaces(false),
+            "webApps" => {
+                self.select_tab(tab_id);
+                self.show_web_apps(false);
+            }
             "newTabRight" => {
                 let placement = tab_id.map_or(Placement::AfterActive, Placement::After);
                 self.open_new_tab(placement);
@@ -5635,6 +5679,7 @@ impl Browser {
             push_deadline(self.next_power_check);
         }
 
+        self.rest_app();
         // Memory Saver only needs a timer when enabled AND there is at least one awake background tab.
         let has_bg_awake = self.tabs.tabs().iter().any(|t| t.state == TabState::Background && !is_new_tab(&t.url));
         let policy = self.effective_sleep_policy();
@@ -5805,7 +5850,8 @@ impl Browser {
     /// Save everything before the window closes. Safe to call twice. The
     /// caller then stops the storage thread, which flushes pending writes.
     /// `comes_back`: the browser ends, so the next start opens this window again.
-    pub fn shutdown(&mut self, comes_back: bool) {
+    /// `comes_back`: the next start shows it again. `ending`: every window closes now.
+    pub fn shutdown(&mut self, comes_back: bool, ending: bool) {
         if self.shut_down {
             return;
         }
@@ -5829,6 +5875,10 @@ impl Browser {
             // The windows of sites belong to the engine, which goes on with the other windows.
             self.leave_windows();
             return;
+        }
+        if !ending {
+            // The windows of sites that were installed stay, and one with tabs can open beside them.
+            self.leave_list();
         }
         self.views.close_popups();
     }

@@ -542,6 +542,10 @@ impl Browser {
         let (window, proxy, paths) = (self.views.window_id(), self.proxy.clone(), self.paths.clone());
         let started = std::thread::Builder::new().name("uninstall".into()).spawn(move || {
             let result = uninstaller::launch_uninstall(delete_data, &paths);
+            if result.is_ok() {
+                // They would open nothing.
+                super::webapps::forget_all(&paths);
+            }
             let _ = proxy.send_event(UserEvent::UninstallStarted { window, reply, result });
         });
         if let Err(e) = started {
@@ -1414,6 +1418,7 @@ impl Browser {
         self.userscripts.rules.clear();
         let _ = std::fs::remove_file(self.paths.userscripts_file());
         let _ = std::fs::remove_file(self.paths.workspaces_file());
+        super::webapps::forget_all(&self.paths);
         self.workspace = None;
         self.paths.wallpaper().remove();
         self.notes_text.clear();
@@ -1429,7 +1434,8 @@ impl Browser {
         self.tell_windows(News::ForgetVisits);
         self.tell_windows(News::Downloads { cleared: true });
         self.tell_windows(News::Scripts(Vec::new()));
-        for file in [self.paths.session_file(), self.paths.config_file(), self.paths.workspaces_file()] {
+        let of_browser = [self.paths.session_file(), self.paths.config_file()];
+        for file in of_browser.into_iter().chain([self.paths.workspaces_file(), self.paths.apps_file()]) {
             let _ = std::fs::remove_file(crate::config::set_aside(&file));
         }
         self.stats.take_delta();

@@ -62,6 +62,7 @@
     eye: "M1.8 8S4 3.8 8 3.8 14.2 8 14.2 8 12 12.2 8 12.2 1.8 8 1.8 8Z" + circle(8, 8, 1.8),
     eyeOff: "M6.3 4.1A6.3 6.3 0 0 1 8 3.8C12 3.8 14.2 8 14.2 8a11 11 0 0 1-1.7 2.2M9.9 11.9a6 6 0 0 1-1.9.3C4 12.2 1.8 8 1.8 8a11 11 0 0 1 2.6-3M2.5 2.5l11 11",
     plus: "M8 3.5v9M3.5 8h9",
+    window: "M2.5 4.8c0-.7.6-1.3 1.3-1.3h8.4c.7 0 1.3.6 1.3 1.3v6.4c0 .7-.6 1.3-1.3 1.3H3.8c-.7 0-1.3-.6-1.3-1.3ZM2.5 6.3h11",
     tabs: "M1.8 12.5h12.4M3 12.5V5.8c0-.9.6-1.5 1.5-1.5h3c.9 0 1.5.6 1.5 1.5v6.7M9 6.8h2.5c.9 0 1.5.6 1.5 1.5v4.2",
     split: box(2, 3, 12, 10, 1.5) + "M8 3v10",
     reload: "M12.8 6.2A5 5 0 1 0 13 9M13 3v3.4H9.6",
@@ -1072,6 +1073,7 @@
     savePageAs: "save",
     saveSnapshot: "rewind",
     workspaces: "tabs",
+    webApps: "window",
     copy: "copy",
     cut: "cut",
     paste: "paste",
@@ -1413,6 +1415,7 @@
     closeQuestion: { render: renderCloseQuestion, fade: true },
     timeMachine: { render: renderTimeMachine, fade: true },
     workspaces: { render: renderWorkspaces, fade: true },
+    webApps: { render: renderWebApps, fade: true },
   };
 
   // ------------------------------------------------------------------
@@ -1564,15 +1567,72 @@
       el("span", here ? "row-detail is-active" : "row-detail", here ? MB.t("workspaces.here") : MB.plural("workspaces.tabs", w.tabs))
     );
     open.title = w.name;
-    // It can't be undone: a second click on another button.
-    var remove = iconButton("trash", "workspaces.remove", MB.single(function () {
-      var sure = button("btn ghost", MB.t("workspaces.sure"), MB.single(function () { act("remove", w.name); }));
+    row.append(open, removeButton("workspaces.remove", function () { act("remove", w.name); }));
+    return row;
+  }
+
+  // It can't be undone: a second click on another button.
+  function removeButton(label, done) {
+    var remove = iconButton("trash", label, MB.single(function () {
+      var sure = button("btn ghost", MB.t("workspaces.sure"), MB.single(done));
       sure.addEventListener("blur", function () { sure.replaceWith(remove); });
       remove.replaceWith(sure);
       sure.focus();
     }));
-    row.append(open, remove);
-    return row;
+    return remove;
+  }
+
+  // ------------------------------------------------------------------
+  // Installed sites
+  // ------------------------------------------------------------------
+
+  function renderWebApps(content) {
+    var items = Array.isArray(content.items) ? content.items : [];
+    function act(what, site, name) { MB.send({ cmd: "webApp", act: what, site: site, name: name || "" }); }
+
+    var body = el("div", "body");
+    var input = null;
+    if (content.site) {
+      input = textField(content.name === undefined ? content.title : content.name);
+      input.maxLength = content.limit;
+      input.placeholder = MB.t("webApps.name");
+      input.setAttribute("aria-label", MB.t("webApps.name"));
+      input.dataset.keep = "name";
+      var install = button("btn primary", MB.t("webApps.install"), MB.single(send));
+      function send() {
+        if (!install.disabled) act("install", content.site, input.value);
+      }
+      function check() { install.disabled = !input.value.trim(); }
+      input.addEventListener("input", check);
+      onEnter(input, function (e) { if (!e.repeat) send(); });
+      check();
+      var form = el("div", "workspace-form");
+      form.append(input, install);
+      var error = el("p", "field-error", content.failed ? MB.t("webApps.failed") : "");
+      error.setAttribute("role", "alert");
+      body.append(form, error, el("p", "note", MB.t("webApps.about", { site: content.host })));
+    } else {
+      body.appendChild(el("p", "note", MB.t("webApps.cannot")));
+    }
+    panel.append(head(icon("window"), MB.t("webApps.title")), body);
+
+    if (items.length) {
+      var list = el("div", "workspaces");
+      items.forEach(function (app) {
+        var row = el("div", "workspace");
+        var open = button("row", null, MB.single(function () { act("open", app.id); }));
+        open.append(el("span", "row-title", app.name), el("span", "row-detail", app.host));
+        open.title = app.name;
+        row.append(open, removeButton("webApps.remove", function () { act("remove", app.id); }));
+        list.appendChild(row);
+      });
+      panel.appendChild(list);
+    }
+    refs = {
+      input: input,
+      selectAll: true,
+      snapshot: function () { return input ? { name: input.value } : {}; },
+    };
   }
 
   // Drop the panel's DOM, timer, state and inline styles.
@@ -1631,7 +1691,7 @@
   document.addEventListener("visibilitychange", refocus);
 
   // Popovers close when they lose focus (a click anywhere else).
-  var CLOSE_ON_BLUR = ["bookmark", "shield", "downloads", "tabSearch", "contextMenu", "passwordAutofill", "timeMachine", "workspaces"];
+  var CLOSE_ON_BLUR = ["bookmark", "shield", "downloads", "tabSearch", "contextMenu", "passwordAutofill", "timeMachine", "workspaces", "webApps"];
 
   window.addEventListener("blur", function () {
     if (!current || CLOSE_ON_BLUR.indexOf(current.panel) < 0) return;

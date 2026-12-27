@@ -57,6 +57,7 @@ pub(super) enum PanelKind {
     CloseQuestion,
     TimeMachine,
     Workspaces,
+    WebApps,
 }
 
 impl PanelKind {
@@ -714,7 +715,8 @@ impl Browser {
             | PanelKind::PasswordAutofill
             | PanelKind::CloseQuestion
             | PanelKind::TimeMachine
-            | PanelKind::Workspaces => return None,
+            | PanelKind::Workspaces
+            | PanelKind::WebApps => return None,
         })
     }
 

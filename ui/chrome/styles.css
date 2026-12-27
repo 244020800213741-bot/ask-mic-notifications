@@ -1253,6 +1253,39 @@ button.pill:hover {
   width: 170px;
 }
 
+/* ---------- Window of an installed site: back, reload, its name ---------- */
+
+:root[data-app] :is(#tabs, #new-tab, #omnibox, #status-pills, #forward:disabled, #home, #tool-row > .icon-btn:not(#downloads.active)) {
+  display: none;
+}
+
+#app-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 100%;
+  overflow: hidden;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+#app-title span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The end of an address says whose it is. */
+#app-title span:last-child {
+  flex: none;
+  max-width: 70%;
+  color: var(--text-secondary);
+  direction: rtl;
+}
+
+#app-title .insecure {
+  color: var(--warning);
+}
+
 /* ---------- Vertical Sidebar layouts (Left / Right) ---------- */
 
 :root[data-layout="sidebarLeft"] #tab-row,

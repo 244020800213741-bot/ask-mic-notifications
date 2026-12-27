@@ -113,6 +113,25 @@ pub use windows_downloads::{
 };
 #[cfg(target_os = "windows")]
 pub use windows_edge::DrawerEdge;
+#[cfg(target_os = "windows")]
+mod windows_shortcuts;
+#[cfg(target_os = "windows")]
+pub use windows_shortcuts::{SITE_SHORTCUTS, create_site_shortcuts};
+
+/// Nothing makes these files on the other systems yet, so no site can be installed there.
+#[cfg(not(target_os = "windows"))]
+mod no_shortcuts {
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    pub const SITE_SHORTCUTS: bool = false;
+
+    pub fn create_site_shortcuts(_name: &str, _argument: &str, _icon: Option<&Path>) -> io::Result<Vec<PathBuf>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+#[cfg(not(target_os = "windows"))]
+pub use no_shortcuts::{SITE_SHORTCUTS, create_site_shortcuts};
 
 /// Elsewhere the engine asks where a file goes before it writes, and tells the end of each download.
 #[cfg(not(target_os = "windows"))]

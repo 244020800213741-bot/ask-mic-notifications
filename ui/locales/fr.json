@@ -1505,7 +1505,8 @@
     "customizeToolbar": "Personnaliser la barre d’outils…",
     "saveSnapshot": "Enregistrer dans la machine à remonter le temps",
     "showSnapshots": "Voir dans la machine à remonter le temps",
-    "workspaces": "Espaces de travail…"
+    "workspaces": "Espaces de travail…",
+    "webApps": "Installer le site comme application…"
   },
   "loginPopup": {
     "saveTitle": "Enregistrer le mot de passe pour {host} ?",
@@ -1866,6 +1867,15 @@
     "open": "Ouvrir la machine",
     "view": "Voir",
     "first": "première"
+  },
+  "webApps": {
+    "title": "Sites installés",
+    "name": "Nom de l’application",
+    "install": "Installer",
+    "about": "{site} obtient sa propre fenêtre, sans onglets, et un raccourci sur le bureau et dans le menu Démarrer. Rien ne tourne quand la fenêtre est fermée.",
+    "cannot": "Ouvrez un site qui utilise HTTPS pour l’installer.",
+    "failed": "Le raccourci n’a pas pu être créé. Réessayez.",
+    "remove": "Supprimer l’application et ses raccourcis"
   },
   "workspaces": {
     "title": "Espaces de travail",

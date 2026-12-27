@@ -710,6 +710,11 @@ impl Views {
         }
     }
 
+    /// The picture of a site, if it is in memory.
+    pub fn favicon(&self, key: &str) -> Option<(String, std::sync::Arc<[u8]>)> {
+        self.favicons.lock().ok()?.get(key)
+    }
+
     pub fn set_titlebar_metrics(&self, metrics: platform::TitlebarMetrics) {
         platform::set_titlebar_metrics(&self.window, metrics);
     }

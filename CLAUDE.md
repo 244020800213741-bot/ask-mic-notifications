@@ -40,6 +40,7 @@ src/
     pages.rs       internal pages (settings, welcome, passwords, stats, error, history, bookmarks, downloads, about), vault, migration, uninstaller
     timemachine.rs when a page is read for the Time Machine, its page, panel, sessions, and what it answers
     windows.rs     the normal windows of one profile: what they share, and what they tell each other
+    webapps.rs     installed sites: their panel, and what is different in their windows
     workspaces.rs  the panel of the workspaces
     updates.rs     the update a person sees: check, card state, automatic updates (when a restart may happen), "Update and restart", restart once every window is closed
     render.rs      state snapshots sent to the top bar (tabs, groups, split, sidebar, NTP/Private NTP, energy/update pills, password key indicator, window controls)
@@ -64,7 +65,7 @@ src/
   public_suffix.rs registrable-domain lookup over a compact table built from filters/public_suffixes.txt
   protocol.rs      internal scheme: embedded minified assets, CSP, immutable vector SVG & Quick Link assets, favicon/wallpaper routes, error/stats/welcome/https-warning
   ipc.rs           typed messages (camelCase) + capability-based authorisation (incl. ErrorPageAction, Stats, TabGroupContextMenu, NewTabContextMenu, ToolbarContextMenu, ContextMenuAction, ToggleOpenWhenDone, RetryDownload, OpenDownloadsFolder, PauseAllDownloads, LoginEvent, PasswordPrompt, UninstallApp)
-  i18n.rs          partitioned, compressed locale loading (`en`, `pt-BR`, `fr`, `ru`; only the language in use stays in memory), live locale metadata, 100% key-parity tests of every file (1,743 keys), {app} placeholder
+  i18n.rs          partitioned, compressed locale loading (`en`, `pt-BR`, `fr`, `ru`; only the language in use stays in memory), live locale metadata, 100% key-parity tests of every file (1,751 keys), {app} placeholder
   adblock.rs       ContentFilter trait + `adblock` engine (public list tiers compact/balanced/full, `balanced` is written `standard` in the settings: Peter Lowe, EasyList, EasyPrivacy, uBlock Filters, EasyList Cookie, Fanboy Annoyances; same-site guard, MBAB/MBAC snapshots, cosmetic CSS, ad-redirect clean target extractor)
   filter_lists.rs  the public lists: address, tag and copy of each one by itself, what counts as a list, when to ask again
   video_ads.rs     the script that takes the ads out of what YouTube tells its player
@@ -82,11 +83,12 @@ src/
   favicons.rs      async fetch, monogram fallback, LRU + disk TTL (14 days)
   downloads.rs     download model, speed/ETA/segments state, "name (1).ext" naming, Content-Disposition parsing
   wallpaper.rs     the picture of the New Tab page: turned upright, made small, blurred once
+  webapps.rs       sites with a window of their own (`apps.json`, `--app=<id>`): what can be one, which address the window has to show
   workspaces.rs    named sets of tabs in `workspaces.json`: read when the panel opens, never kept in memory
   zoom.rs          per-domain zoom levels
   outside.rs       what the browser itself may ask from the network: the resolved address, and each redirect
   page_scripts.rs  on-demand scripts (find, scroll, block probe) + reply parsers
-  platform/        ALL OS-specific code (Windows WebView2 native errors/downloads/context menus/F6, Linux WebKitGTK, macOS WKWebView, `instance.rs` Unix socket / named pipe, `keyring.rs` Linux Secret Service, `update.rs` what an update needs from the system, `elevation.rs` starts again without administrator rights on Windows, `package.rs` profile folder and start with Windows of the Store package, `linux_extension.c` WebKit extension: request headers, selected text, folder inputs, `linux_chooser.rs` file dialogs, `linux_engine_end.rs` waits for the engine at exit, `linux_egl.c`/`linux_egl.rs` loads Mesa only when a page draws with it, `linux_copy.rs` / `platform::copy_secret` copied passwords, `windows_edge.rs` line and shadow of the open sidebar, `windows_downloads.rs` the downloads that WebView2 writes itself, `macos_menu.rs` menu bar, `macos_loads.rs` load failures and ends of downloads of WKWebView)
+  platform/        ALL OS-specific code (Windows WebView2 native errors/downloads/context menus/F6, Linux WebKitGTK, macOS WKWebView, `instance.rs` Unix socket / named pipe, `keyring.rs` Linux Secret Service, `update.rs` what an update needs from the system, `elevation.rs` starts again without administrator rights on Windows, `package.rs` profile folder and start with Windows of the Store package, `linux_extension.c` WebKit extension: request headers, selected text, folder inputs, `linux_chooser.rs` file dialogs, `linux_engine_end.rs` waits for the engine at exit, `linux_egl.c`/`linux_egl.rs` loads Mesa only when a page draws with it, `linux_copy.rs` / `platform::copy_secret` copied passwords, `windows_edge.rs` line and shadow of the open sidebar, `windows_shortcuts.rs` the shortcuts of installed sites, `windows_downloads.rs` the downloads that WebView2 writes itself, `macos_menu.rs` menu bar, `macos_loads.rs` load failures and ends of downloads of WKWebView)
 build.rs, build/   compile-time minifier (minify.rs), UI compression, public-suffix table (suffix_hash.rs), Windows icon
 .cargo/config.toml LIBSQLITE3_FLAGS: SQLite without the features the app never uses
 assets/icons/      pure vector UI ship mark (`ship-mark.svg`), immutable Quick Link SVGs (`quicklinks/`), and OS app icons (`.ico`, `.png`)
@@ -404,6 +406,14 @@ Windows 11). Linux: `libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev`.
 - **Lists of the engine (Windows).** An iterator doesn't hold the list it came from: keep the list until the end (`memory_of_page`). WebView2 158 read memory that was gone and ended the browser, 159 only had luck. The engine test on GitHub found it: read its log, it doesn't decide the build.
 - **The helper of an update** takes `--apply-update <plan> <program>` and reads only the plan of this profile. Without the third word the browser just opens: `test_installer.py` waited for it for an hour. A step of the CI that starts a program needs a limit of time.
 - **Several normal windows.** They share `WebContext`, the engine object and the storage. `session.json` has the first window as before and the others in `windows`, so an older version still reads it. What one changes goes to the others as `News`. Only the one that `leads()` looks for updates. A window that closes while others stay doesn't come back; the last one does, and so do all of them after an update or a sudden end. Tags of the storage start at `number << 32`, or a window would take the answers of another. A download is shown by the window that runs it; in the others its stored row says `elsewhere` and has no buttons, and `News::Downloads` makes them read the list again. `end_downloads` stores the end of what a closing window cut off: without it the others showed "Waiting for the server…" for good. On Linux the engine goes on with a file after its window closed, while another is open (`DOWNLOADS_GO_ON`): its end goes from the engine's hook to the stored list (`gone`).
+
+### Installed sites (`webapps.rs`)
+
+- **A window and nothing more.** `--app=<id>` reaches the running copy like any launch, and `open_app` in `main.rs` makes a `Browser` with `app` set: one page, the engine and the profile of the others. Nothing runs while it is closed. It is not in `session.json`, never `leads()`, and `is_normal()` is false for it: ask that, not `!is_private()`, when something belongs to a window with tabs.
+- **Its bar shows the name that the person gave**, never the title of the page, and the address as soon as the page is of another origin (`WebApp::stranger`). A page could write any address into its title.
+- **Everything else opens in a normal window:** `open_tab` and `open_behind` go through `open_outside`.
+- **Sleep.** Minimized, its tab counts as one in the background (`rest_app`), so the Memory Saver has no second set of rules.
+- **Only Windows makes shortcuts yet** (`platform::SITE_SHORTCUTS`); the window itself works on the three systems. Not there yet: the manifest of the site (name, start address, icons), `beforeinstallprompt`, a button of its own in the taskbar. Removing the browser from the settings of Windows leaves the shortcuts behind; the one in Settings takes them with it.
 
 ### Time Machine
 

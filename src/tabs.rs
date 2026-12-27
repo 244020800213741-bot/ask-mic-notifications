@@ -682,11 +682,17 @@ impl TabManager {
         true
     }
 
-    /// Mark a tab as sleeping. The active tab can never sleep.
-    pub fn set_sleeping(&mut self, id: TabId) -> bool {
-        if self.active == Some(id) {
-            return false;
+    /// The tab on screen counts as one in the background: its window is minimized. It stays the active
+    /// one, and [`Self::activate`] brings it back.
+    pub fn rest_active(&mut self, now: Instant) {
+        if let Some(tab) = self.active.and_then(|id| self.get_mut(id)).filter(|t| t.state == TabState::Active) {
+            tab.state = TabState::Background;
+            tab.last_active_at = now;
         }
+    }
+
+    /// Mark a tab as sleeping. A tab that is on screen can never sleep.
+    pub fn set_sleeping(&mut self, id: TabId) -> bool {
         match self.get_mut(id) {
             Some(tab) if tab.state == TabState::Background => {
                 tab.state = TabState::Sleeping;
@@ -1436,6 +1442,14 @@ mod tests {
         assert!(act.needs_wake);
         assert_eq!(m.get(b).unwrap().state, TabState::Active);
         assert_eq!(m.sleeping_count(), 0);
+
+        // The window of an installed site, minimized: its only tab sleeps and comes back.
+        m.rest_active(now);
+        assert!(m.set_sleeping(b));
+        m.rest_active(now);
+        assert_eq!((m.active_id(), m.get(b).unwrap().state), (Some(b), TabState::Sleeping));
+        let act = m.activate(b, now).unwrap();
+        assert!(act.needs_wake && act.previous.is_none());
     }
 
     #[test]

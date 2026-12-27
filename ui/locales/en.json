@@ -1505,7 +1505,8 @@
     "customizeToolbar": "Customize toolbar…",
     "saveSnapshot": "Save snapshot to the Time Machine",
     "showSnapshots": "View in the Time Machine",
-    "workspaces": "Workspaces…"
+    "workspaces": "Workspaces…",
+    "webApps": "Install site as app…"
   },
   "loginPopup": {
     "saveTitle": "Save password for {host}?",
@@ -1866,6 +1867,15 @@
     "open": "Open the Time Machine",
     "view": "View",
     "first": "first"
+  },
+  "webApps": {
+    "title": "Installed sites",
+    "name": "Name of the app",
+    "install": "Install",
+    "about": "{site} gets a window of its own, without tabs, and a shortcut on the desktop and in the Start menu. Nothing runs while the window is closed.",
+    "cannot": "Open a site that uses HTTPS to install it.",
+    "failed": "The shortcut could not be made. Try again.",
+    "remove": "Remove the app and its shortcuts"
   },
   "workspaces": {
     "title": "Workspaces",
