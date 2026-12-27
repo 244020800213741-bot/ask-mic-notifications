@@ -249,8 +249,8 @@ impl Store {
     fn init(conn: Connection) -> Answer<Self> {
         // Only works before the first table: the file gives back what snapshots leave behind.
         conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // One thread reads and writes: a log next to the file would only write everything twice.
+        conn.pragma_update(None, "journal_mode", "DELETE")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "temp_store", "FILE")?;
         conn.pragma_update(None, "cache_size", -512)?;
@@ -512,9 +512,7 @@ impl Store {
              DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM uses WHERE blob = blobs.id);
              COMMIT;",
         )?;
-        self.conn.prepare("PRAGMA incremental_vacuum")?.query([])?.next().map(drop)?;
-        // What was deleted would stay readable in the journal.
-        self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        self.conn.prepare("PRAGMA incremental_vacuum")?.query([])?.next().map(drop)
     }
 
     pub fn used_bytes(&self) -> Answer<i64> {

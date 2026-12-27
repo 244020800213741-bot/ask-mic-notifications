@@ -4,7 +4,7 @@
 //! * [`page`] writes it again without scripts and without the internet ([`css`], [`images`],
 //!   [`address`]), and takes its text, links and pictures out of it;
 //! * [`store`] keeps every part once, under the hash of its content;
-//! * [`library`] is the thread that does all of that; [`diff`] compares.
+//! * [`library`] is the thread that does all of that; [`diff`] and [`report`] compare.
 //!
 //! What starts a snapshot, and what the person sees, is in `app/timemachine.rs`.
 
@@ -15,6 +15,7 @@ pub mod files;
 pub mod images;
 pub mod library;
 pub mod page;
+pub mod report;
 pub mod store;
 
 use serde::{Deserialize, Serialize};
