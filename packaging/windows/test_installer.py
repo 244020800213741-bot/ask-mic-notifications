@@ -129,14 +129,18 @@ def try_mode(setup, work, everyone):
     (shell_folder(0x19 if everyone else 0x10) / f"{NAME}.lnk").unlink()
     # As in a real update: the program that waits for the end of the browser runs from the old file.
     old = folder / "gunwale.exe.old"
-    waiting = subprocess.Popen([folder / "gunwale.exe", "--apply-update", "nothing"], stdin=subprocess.PIPE, cwd=work)
+    waiting = subprocess.Popen([folder / "gunwale.exe", "--apply-update", "nothing", folder / "gunwale.exe"], stdin=subprocess.PIPE, cwd=work)
     check(run(f'"{setup}" /S /UPDATE /{mode}') == 0, "updates itself")
     check([name for name, is_there in there().items() if not is_there] == ["desktop"],
           "in the same folder, without the shortcut that the person had removed")
     check(old.exists(), "the program from before is there to go back to")
     check(run(f'"{setup}" /S /ROLLBACK=0.0.0 /{mode}') == 0 and not old.exists() and (folder / "gunwale.exe").exists()
           and entry().get("DisplayVersion") == "0.0.0", "and it goes back")
-    waiting.communicate(b"")
+    try:
+        waiting.communicate(b"", timeout=30)
+    except subprocess.TimeoutExpired:
+        waiting.kill()
+    check(waiting.returncode == 0, "the program that waited ends without opening anything")
     set_autostart(r"C:\Another folder\gunwale.exe")
     run(entry()["QuietUninstallString"] + " /REMOVE_DATA=1")
     check(wait_for(lambda: not left()), f"nothing is left: {left()}")

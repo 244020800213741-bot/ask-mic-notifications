@@ -67,6 +67,7 @@ jobs:
       # A test copy with a name of its own, for this user and for everyone.
       - name: Install, update and uninstall
         if: runner.os == 'Windows'
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
