@@ -421,6 +421,8 @@
       "dntHint": "An older request not to be followed. Many sites ignore it.",
       "blockThirdPartyCookies": "Block third-party cookies",
       "blockThirdPartyCookiesHint": "Stops other companies on a page from following you between sites.",
+      "siteDatabases": "Let sites keep databases on this computer (IndexedDB)",
+      "siteDatabasesHint": "Some sites, such as WhatsApp Web, don't work without it. A site can use it to recognize you, as with cookies, and it is erased together with cookies and site data. Applies to tabs opened from now on.",
       "timeRange": "Time range",
       "ranges": {
         "1h": "Last hour",

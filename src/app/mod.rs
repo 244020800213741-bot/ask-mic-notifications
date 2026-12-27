@@ -1383,6 +1383,7 @@ impl Browser {
             block_third_party_cookies: self.config.privacy.block_third_party_cookies,
             block_webgl: self.config.privacy.is_webgl_blocked(host.as_deref()),
             webrtc_ip_protection: self.config.privacy.webrtc_ip_protection,
+            site_databases: self.config.site_databases,
         };
         let privacy_script = if ViewKind::for_url(url) == ViewKind::Web {
             privacy::build_protection_script(&self.config.privacy, host.as_deref(), self.session_seed)

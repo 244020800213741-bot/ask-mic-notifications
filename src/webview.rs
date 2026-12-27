@@ -142,6 +142,7 @@ pub struct TabPrivacyOptions {
     pub block_third_party_cookies: bool,
     pub block_webgl: bool,
     pub webrtc_ip_protection: bool,
+    pub site_databases: bool,
 }
 
 struct TabView {
@@ -396,6 +397,7 @@ impl Views {
                 block_third_party_cookies: false,
                 block_webgl: false,
                 webrtc_ip_protection: false,
+                site_databases: false,
             };
             // Opened again right after it closed, or after an update: the engine of the old copy can
             // still be putting the profile away.
@@ -634,6 +636,7 @@ impl Views {
             block_third_party_cookies: privacy_opts.block_third_party_cookies,
             block_webgl: privacy_opts.block_webgl,
             webrtc_ip_protection: privacy_opts.webrtc_ip_protection,
+            site_databases: privacy_opts.site_databases,
         };
         let bounds = content_rect(&self.window, layout);
         let load_url = protocol::to_load_url(display_url);
@@ -1113,6 +1116,7 @@ impl Views {
             block_third_party_cookies: false,
             block_webgl: false,
             webrtc_ip_protection: false,
+            site_databases: false,
         };
         let ipc_proxy = self.proxy.clone();
         let window_id = self.window_id;

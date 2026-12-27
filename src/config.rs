@@ -769,6 +769,9 @@ pub struct Config {
     pub start_with_os: bool,
     /// Default web page zoom percentage (50..=200).
     pub default_zoom: u32,
+    /// Linux: sites may keep IndexedDB databases, as they can on the other systems. On, because a
+    /// site that needs them fails without saying why.
+    pub site_databases: bool,
     pub appearance: Appearance,
     pub new_tab: NewTabPrefs,
     pub performance: Performance,
@@ -793,6 +796,7 @@ impl Default for Config {
             startup_pages: Vec::new(),
             start_with_os: false,
             default_zoom: 100,
+            site_databases: true,
             appearance: Appearance::default(),
             new_tab: NewTabPrefs::default(),
             performance: Performance::default(),

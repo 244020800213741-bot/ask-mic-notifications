@@ -1438,7 +1438,8 @@ fn tune_settings(wv: &webkit2gtk::WebView, options: Option<EngineOptions>) {
     apply_hw_accel_policy(wv);
     if let Some(settings) = WebViewExt::settings(wv) {
         settings.set_enable_hyperlink_auditing(false);
-        settings.set_enable_html5_database(false);
+        // IndexedDB: the old Web SQL that this was for is gone from WebKit.
+        settings.set_enable_html5_database(options.is_some_and(|opts| opts.site_databases));
         settings.set_enable_offline_web_application_cache(false);
         settings.set_enable_smooth_scrolling(true);
         if let Some(opts) = options {

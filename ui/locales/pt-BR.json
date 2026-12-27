@@ -421,6 +421,8 @@
       "dntHint": "Um pedido mais antigo para não ser rastreado. Muitos sites o ignoram.",
       "blockThirdPartyCookies": "Bloquear cookies de terceiros",
       "blockThirdPartyCookiesHint": "Impede que outras empresas presentes na página sigam você entre os sites.",
+      "siteDatabases": "Permitir que os sites guardem bancos de dados neste computador (IndexedDB)",
+      "siteDatabasesHint": "Alguns sites, como o WhatsApp Web, não funcionam sem isso. Um site pode usá-lo para reconhecer você, como faz com cookies, e ele é apagado junto com os cookies e dados de sites. Vale para as abas abertas a partir de agora.",
       "timeRange": "Período",
       "ranges": {
         "1h": "Última hora",

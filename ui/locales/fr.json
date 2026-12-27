@@ -421,6 +421,8 @@
       "dntHint": "Une demande plus ancienne de ne pas être suivi. Beaucoup de sites l’ignorent.",
       "blockThirdPartyCookies": "Bloquer les cookies tiers",
       "blockThirdPartyCookiesHint": "Empêche les autres entreprises présentes sur une page de vous suivre d’un site à l’autre.",
+      "siteDatabases": "Autoriser les sites à conserver des bases de données sur cet ordinateur (IndexedDB)",
+      "siteDatabasesHint": "Certains sites, comme WhatsApp Web, ne fonctionnent pas sans. Un site peut s’en servir pour vous reconnaître, comme avec les cookies, et elles sont effacées avec les cookies et les données de sites. S’applique aux onglets ouverts à partir de maintenant.",
       "timeRange": "Période",
       "ranges": {
         "1h": "Dernière heure",
