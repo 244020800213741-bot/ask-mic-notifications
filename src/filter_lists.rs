@@ -447,8 +447,9 @@ mod tests {
                 let request = String::from_utf8_lossy(&request[..n]).to_ascii_lowercase();
                 let path = request.split(' ').nth(1).unwrap_or("").trim_start_matches('/').to_string();
                 let condition = request.lines().find(|line| line.starts_with("if-")).unwrap_or("").to_string();
-                let _ = stream.write_all(answer(&path, &condition).as_bytes());
+                // First: who gets the answer may look at once.
                 seen.lock().unwrap().push(format!("{path} {condition}").trim().to_string());
+                let _ = stream.write_all(answer(&path, &condition).as_bytes());
             }
         });
         (address, asked)

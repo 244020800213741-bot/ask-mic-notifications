@@ -150,6 +150,8 @@ def try_mode(setup, work, everyone):
     run(entry()["QuietUninstallString"] + " /REMOVE_DATA=1")
     check(wait_for(lambda: not left()), f"nothing is left: {left()}")
     check(wait_for(lambda: not (ROAMING / DATA).exists() and not (LOCAL / DATA).exists()), "the data goes when asked")
+    # The uninstaller looks once more whether all is gone, and would take what comes next with it.
+    time.sleep(3)
     check((elsewhere / "file").exists(), "what a junction in it leads to stays")
     check(NAME in values(USER, RUN), "the entry of another copy stays")
     set_autostart(None)
