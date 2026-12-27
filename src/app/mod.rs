@@ -4801,7 +4801,7 @@ impl Browser {
                 items.push(serde_json::json!({
                     "label": i18n::t(lang, "contextMenu.copy"),
                     "action": "copy",
-                    "value": sel,
+                    "value": selection_to_copy(sel),
                     "shortcut": keys::editing('C', lang),
                 }));
             }
@@ -4812,7 +4812,7 @@ impl Browser {
             items.push(serde_json::json!({
                 "label": search_label,
                 "action": "searchSelection",
-                "value": sel,
+                "value": sel.chars().take(LONGEST_SEARCH).collect::<String>(),
             }));
             items.push(serde_json::json!({ "type": "separator" }));
         }
@@ -4833,7 +4833,7 @@ impl Browser {
             items.push(serde_json::json!({
                 "label": i18n::t(lang, "contextMenu.copy"),
                 "action": "copy",
-                "value": info.selection_text.as_deref().unwrap_or(""),
+                "value": selection_to_copy(info.selection_text.as_deref().unwrap_or("")),
                 "shortcut": keys::editing('C', lang),
                 "disabled": !has_sel,
             }));
@@ -6019,6 +6019,16 @@ fn image_menu(lang: &str, url: &str, can_copy: bool) -> [serde_json::Value; 4] {
             "disabled": !enabled,
         })
     })
+}
+
+/// The text of a menu goes to the panel that draws it and back, and a page decides how long it is. A longer
+/// one (in bytes) is copied by the engine: for that the value is empty.
+const LONGEST_SELECTION: usize = 65_536;
+/// Letters of a selection that go to the search engine.
+const LONGEST_SEARCH: usize = 2_000;
+
+fn selection_to_copy(text: &str) -> &str {
+    if text.len() > LONGEST_SELECTION { "" } else { text }
 }
 
 fn truncate_selection_preview(text: &str, max_chars: usize) -> String {

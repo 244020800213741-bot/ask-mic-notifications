@@ -49,15 +49,17 @@ static gboolean on_send_request(WebKitWebPage *page, WebKitURIRequest *request, 
     return FALSE;
 }
 
-/* The text selected in the frame, or in the field, of a node. */
+/* The text selected in the frame, or in the field, of a node. One letter over `LONGEST_SELECTION` (app/mod.rs)
+ * is enough for the browser to see that there is more, and never half of one. */
 static const char SELECTED_TEXT[] =
     "(function (node) {"
+    "  function some(text) { return text.slice(0, 65538).replace(/[\\uD800-\\uDBFF]$/, ''); }"
     "  var doc = node.ownerDocument || node, field = doc.activeElement;"
     "  while (field && field.shadowRoot && field.shadowRoot.activeElement) field = field.shadowRoot.activeElement;"
     "  if (field && typeof field.selectionStart === 'number'"
     "      && (field.contains(node) || node.getRootNode().host === field))"
-    "    return field.type === 'password' ? '' : field.value.substring(field.selectionStart, field.selectionEnd);"
-    "  return String(doc.defaultView.getSelection());"
+    "    return field.type === 'password' ? '' : some(field.value.substring(field.selectionStart, field.selectionEnd));"
+    "  return some(String(doc.defaultView.getSelection()));"
     "})";
 
 /* The browser draws its own menu: tell it what is selected. */
@@ -102,7 +104,11 @@ static void on_window(WebKitScriptWorld *world, WebKitWebPage *page, WebKitFrame
     WebKitDOMDOMWindow *window = webkit_dom_document_get_default_view(WEBKIT_DOM_DOCUMENT(document));
     if (!window)
         return;
-    webkit_dom_event_target_add_event_listener(WEBKIT_DOM_EVENT_TARGET(window), "click", G_CALLBACK(on_click), TRUE, page);
+    /* Another page can keep the window of a closed one and click in it: the closure ends with the page. */
+    GClosure *click = g_closure_ref(g_cclosure_new_object(G_CALLBACK(on_click), G_OBJECT(page)));
+    g_closure_sink(click);
+    webkit_dom_event_target_add_event_listener_with_closure(WEBKIT_DOM_EVENT_TARGET(window), "click", click, TRUE);
+    g_closure_unref(click);
     /* The listener lives as long as this reference, and WebKit lets go of the document in time. */
     g_object_set_data_full(G_OBJECT(document), "window", window, g_object_unref);
 }
