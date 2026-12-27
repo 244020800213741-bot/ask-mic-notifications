@@ -114,8 +114,25 @@ pub fn opened_app_ended(bundle: &Path, limit: std::time::Duration) -> Option<std
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::ExitStatusExt;
 
-    let running = Command::new("/bin/ps").args(["-axo", "pid=,comm="]).output().ok()?;
-    let pid = process_in(bundle, &String::from_utf8_lossy(&running.stdout))?;
+    let deadline = std::time::Instant::now() + limit;
+    let pid = loop {
+        // Only those of this person: of the others nobody tells how they end.
+        // SAFETY: it only reads a number of this process.
+        let me = unsafe { libc::geteuid() }.to_string();
+        let running = Command::new("/bin/ps").args(["-x", "-U", &me, "-o", "pid=,comm="]).output().ok()?;
+        let running = String::from_utf8_lossy(&running.stdout);
+        if let Some(pid) = process_in(bundle, &running) {
+            break pid;
+        }
+        // It can run from a folder that macOS made for it.
+        let runs = running.lines().any(|line| line.trim_end().ends_with(concat!("/", env!("CARGO_PKG_NAME"))));
+        if std::time::Instant::now() >= deadline {
+            // Never seen in all this time: it ended before anybody looked.
+            return (!runs).then(|| ExitStatusExt::from_raw(1 << 8));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let limit = deadline.saturating_duration_since(std::time::Instant::now());
     let wait = libc::timespec { tv_sec: limit.as_secs().cast_signed(), tv_nsec: limit.subsec_nanos().into() };
     let watch = libc::kevent {
         ident: pid,
@@ -235,6 +252,7 @@ mod tests {
         assert_eq!(opened_app_ended(&bundle, Duration::from_millis(50)), None, "it still runs");
         let ended = opened_app_ended(&bundle, Duration::from_secs(20)).expect("its end is told");
         assert_eq!(ended.code(), Some(3), "{ended}");
-        assert_eq!(opened_app_ended(&bundle, Duration::from_millis(50)), None, "nothing is left to watch");
+        let gone = opened_app_ended(&bundle, Duration::from_millis(50)).expect("it ended before anybody looked");
+        assert!(!gone.success());
     }
 }

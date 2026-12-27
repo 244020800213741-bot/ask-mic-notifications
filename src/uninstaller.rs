@@ -12,6 +12,9 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use aes_gcm::aead::OsRng;
+use aes_gcm::aead::rand_core::RngCore;
+
 use crate::branding;
 use crate::config::Paths;
 use crate::platform::update::{as_launched, detach};
@@ -231,9 +234,11 @@ fn data_items(paths: &Paths) -> Vec<Item> {
 }
 
 /// Leave a script behind that waits for the end of this process and removes what is left.
-fn start_cleanup(cleanup: Cleanup) -> Result<(), UninstallError> {
+fn start_cleanup(cleanup: Cleanup) -> Result<PathBuf, UninstallError> {
     let ending = if cfg!(windows) { "cmd" } else { "sh" };
-    let name = format!("{}-uninstall-{}.{ending}", env!("CARGO_PKG_NAME"), cleanup.pid);
+    // Everybody can write to that folder on some systems: nobody knows the name before the file is
+    // there, and nobody else can read or change it then.
+    let name = format!("{}-uninstall-{:016x}.{ending}", env!("CARGO_PKG_NAME"), OsRng.next_u64());
     let file = std::env::temp_dir().join(&name);
     let (text, mut command) = if cfg!(windows) {
         let mut command = Command::new(system32("cmd.exe"));
@@ -247,11 +252,10 @@ fn start_cleanup(cleanup: Cleanup) -> Result<(), UninstallError> {
         as_launched(&mut command).arg(&file);
         (unix_script(&cleanup)?, command)
     };
-    let _ = std::fs::remove_file(&file);
-    std::fs::File::create_new(&file)
+    crate::owner_only::create_new_file(&file)
         .and_then(|mut script| std::io::Write::write_all(&mut script, text.as_bytes()))
         .map_err(failed)?;
-    start(&mut command)
+    start(&mut command).map(|()| file)
 }
 
 /// A program of Windows, never another one with the same name.
@@ -284,6 +288,10 @@ fn windows_script(cleanup: &Cleanup) -> (String, Vec<(String, OsString)>) {
             Item::EmptyFolder(path) => (path, "rmdir"),
         };
         let text = path.to_string_lossy();
+        // No path of Windows has one, and here it would end the text and begin a command.
+        if text.contains('"') {
+            continue;
+        }
         let plain = text.strip_prefix(r"\\?\").map_or_else(|| path.clone().into_os_string(), Into::into);
         variables.push((format!("GONE{i}"), plain));
         if matches!(item, Item::EmptyFolder(_)) {
@@ -636,6 +644,15 @@ mod tests {
     /// The real script, with a program that is still running when it starts and with letters that a
     /// shell or the code page of a country would change.
     #[test]
+    fn no_path_ends_the_text_of_the_windows_script() {
+        let item = |path: &str| Item::Folder(PathBuf::from(path));
+        let cleanup = Cleanup { pid: 1, items: vec![item(r#"C:\a" & calc & "\b"#), item(r"C:\a\b")] };
+        let (text, variables) = windows_script(&cleanup);
+        assert_eq!(variables, [("GONE1".to_string(), OsString::from(r"C:\a\b"))]);
+        assert!(!text.contains("GONE0"));
+    }
+
+    #[test]
     fn the_script_waits_for_the_program_and_removes_only_what_it_should() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("João & Zoë 100% (1) '日本'");
@@ -659,10 +676,12 @@ mod tests {
         let mut running = Command::new(&program).args(args).stdout(Stdio::null()).spawn().unwrap();
         let mut cleanup = Cleanup::new(Some(&program), &paths, true).unwrap();
         cleanup.pid = running.id();
-        let script = std::env::temp_dir().join(format!(
-            "{}-uninstall-{}.{}", env!("CARGO_PKG_NAME"), cleanup.pid, if cfg!(windows) { "cmd" } else { "sh" }
-        ));
-        start_cleanup(cleanup).unwrap();
+        let script = start_cleanup(cleanup).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         std::thread::sleep(std::time::Duration::from_millis(700));
         assert!(program.exists() && paths.config_dir.exists(), "nothing goes while the program runs");
         running.wait().unwrap();

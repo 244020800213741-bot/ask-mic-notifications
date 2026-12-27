@@ -566,6 +566,30 @@ fn verify(path: &Path, expected: &str) -> Result<(), Failure> {
     Err(Failure::new(InstallError::Mismatch, "verify", format_args!("SHA-256 is {found} instead of {expected}")))
 }
 
+/// Like [`verify`], and on Windows nobody can change the file while the answer is kept: it may run as
+/// administrator then, and again to put the old version back.
+fn hold(path: &Path, expected: &str) -> Result<File, Failure> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        const FILE_SHARE_READ: u32 = 1;
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, FILE_SHARE_READ);
+    }
+    let held = options.open(path).map_err(at("verify"))?;
+    match verify(path, expected) {
+        Ok(()) => Ok(held),
+        Err(e) => {
+            // Now it can be removed on Windows too.
+            drop(held);
+            if e.error == InstallError::Mismatch {
+                let _ = fs::remove_file(path);
+            }
+            Err(e)
+        }
+    }
+}
+
 /// Everything that can be done, or can fail, before the browser has to close.
 fn finish_preparing(mut plan: Plan, dir: &Path, report: &impl Fn(Step)) -> Result<Step, Failure> {
     let payload = plan.payload.clone().ok_or_else(|| Failure::new(InstallError::Failed, "plan", "no file"))?;
@@ -917,7 +941,7 @@ fn apply(plan: &Plan, dir: &Path) -> Result<(), Failure> {
         return open_browser(plan).map(drop).map_err(does_not_start("open"));
     };
     // It waited on the disk since it was checked.
-    verify(payload, &plan.sha256)?;
+    let _held = hold(payload, &plan.sha256)?;
     let old = old_path(&plan.target);
     match plan.install {
         Install::Program | Install::AppImage => swap(payload, &plan.target, &old, Some(&plan.sha256))?,
@@ -929,6 +953,8 @@ fn apply(plan: &Plan, dir: &Path) -> Result<(), Failure> {
         }
         Install::WindowsSetup { all_users } => {
             let result = run_setup(payload, all_users, &plan.target, &old).and_then(|()| {
+                // The installer could hold another version than its name says, an older one too.
+                probe(&plan.target, &plan.version)?;
                 log(dir, "the installer is done, opening the new version");
                 trial(plan)
             });
@@ -981,9 +1007,11 @@ fn copy_any(from: &Path, to: &Path) -> io::Result<()> {
         let status = Command::new("/usr/bin/ditto").arg(from).arg(to).status()?;
         return status.success().then_some(()).ok_or_else(|| io::Error::other("ditto failed"));
     }
-    fs::copy(from, to)?;
+    // A file of its own, never one that somebody put there meanwhile, nor where a link leads.
+    let mut file = File::create_new(to)?;
+    io::copy(&mut File::open(from)?, &mut file)?;
     system::make_executable(to)?;
-    File::open(to).and_then(|f| f.sync_all()).or_else(|e| if cfg!(windows) { Ok(()) } else { Err(e) })
+    file.sync_all()
 }
 
 fn remove_any(path: &Path) -> io::Result<()> {
@@ -1467,6 +1495,7 @@ mod tests {
         fs::write(&target, "old").unwrap();
         let why = swap(&new, &target, &old, Some(HELLO)).map_err(|failure| failure.error);
         assert_eq!(why, Err(InstallError::Mismatch));
+        assert!(copy_any(&new, &target).is_err(), "it never writes into a file that is there");
         assert_eq!(fs::read(&target).unwrap(), b"old");
         assert!(!old.exists() && !tmp.path().join("app.new").exists());
         fs::write(&new, "hello\n").unwrap();
