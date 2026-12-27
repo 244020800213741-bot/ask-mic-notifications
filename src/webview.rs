@@ -353,10 +353,13 @@ const LINK_CLICK_SCRIPT: &str = r#"
 /// Part of [`shortcut_script`] where the program doesn't see the clicks and keys of a page
 /// (`platform::SEES_INPUT`): the page tells, at most once in [`TOLD_EVERY`]. Scrolling counts only
 /// `until` that time (Unix milliseconds): after it no update restarts the browser by itself any more.
-/// A page isn't told of a click in one of its frames, only that the frame gets the focus. That counts
-/// too: a click on Google's button, which is a frame, lets the page around it open the window to sign
-/// in. The next click there moves no focus, so the pointer that comes back to the frame counts. The
-/// pointer alone doesn't: many pages load with a frame under it.
+///
+/// A page isn't told of a click in one of its frames, nor of the pointer over a frame of another site,
+/// only that the frame gets the focus. That counts too: a click on Google's button, which is a frame,
+/// lets the page around it open the window to sign in. When a script gives a frame the focus it doesn't
+/// count: no microtask runs then between two listeners, as one does when no script is at work. (A frame
+/// of another site that takes the focus itself looks like a click.) The next click in a frame moves no
+/// focus, so the pointer that comes back to it counts, where the page sees it.
 fn used_script(until: u64) -> String {
     format!(
         r#"
@@ -372,16 +375,25 @@ fn used_script(until: u64) -> String {
   function scrolled(e) {{
     if (now() < {until}) used(e); else off("wheel", scrolled, how);
   }}
-  function framed(e) {{
+  var soon = window.queueMicrotask.bind(window), byScript = false, inside = null;
+  function focusedFrame() {{
     var into = document.activeElement;
     while (into && into.shadowRoot && into.shadowRoot.activeElement) into = into.shadowRoot.activeElement;
-    if (into && into.tagName === "IFRAME" && (e.type === "blur" || e.composedPath()[0] === into)) used(e);
+    return into && into.tagName === "IFRAME" ? into : null;
+  }}
+  function left(e) {{
+    inside = byScript ? null : focusedFrame();
+    if (inside) used(e);
+  }}
+  function over(e) {{
+    if (inside && e.composedPath()[0] === inside && focusedFrame() === inside) used(e);
   }}
   on("pointerdown", used, how);
   on("keydown", used, how);
   on("click", used, how);
-  on("pointerover", framed, how);
-  on("blur", framed, how);
+  on("blur", function () {{ byScript = true; soon(function () {{ byScript = false; }}); }}, how);
+  on("blur", left, how);
+  on("pointerover", over, how);
   if (now() < {until}) on("wheel", scrolled, how);"#,
         every = TOLD_EVERY.as_millis()
     )
@@ -433,6 +445,16 @@ fn new_tab_handler(
 /// Saver has to know that there may be something to lose.
 /// Where the engine doesn't say how a link was clicked, the page does ([`LINK_CLICK_SCRIPT`]).
 fn shortcut_script(token: &str, used_until: u64) -> String {
+    page_script(
+        token,
+        if platform::TELLS_LINK_CLICKS { "" } else { LINK_CLICK_SCRIPT },
+        if platform::SHOWS_BEFORE_DRAWING { DRAWN_SCRIPT } else { "" },
+        &if platform::SEES_INPUT { String::new() } else { used_script(used_until) },
+    )
+}
+
+/// The parts of [`shortcut_script`] share one closure, and so their names.
+fn page_script(token: &str, clicks: &str, drawn: &str, used: &str) -> String {
     format!(
         r#"(function () {{
   "use strict";
@@ -463,10 +485,7 @@ fn shortcut_script(token: &str, used_until: u64) -> String {
       send('{{"cmd":"pageTyped","token":"' + TOKEN + '"}}');
     }}
   }}, true);{clicks}{drawn}{used}
-}})();"#,
-        clicks = if platform::TELLS_LINK_CLICKS { "" } else { LINK_CLICK_SCRIPT },
-        drawn = if platform::SHOWS_BEFORE_DRAWING { DRAWN_SCRIPT } else { "" },
-        used = if platform::SEES_INPUT { String::new() } else { used_script(used_until) }
+}})();"#
     )
 }
 
@@ -1845,6 +1864,53 @@ mod tests {
         assert!(s.contains("window.opener"), "popups get no shortcuts");
         assert_eq!(s.contains("pageUsed"), !platform::SEES_INPUT);
         assert_eq!(s.contains(r#""IFRAME""#), !platform::SEES_INPUT, "a click in a frame can open a window of the page");
+    }
+
+    /// With all of its parts, whatever this system needs: a name that two of them used made every click
+    /// in a frame go unnoticed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_click_in_a_frame_is_told_and_a_focus_by_script_is_not() {
+        use javascriptcore::{Context, ContextExt, ExceptionExt};
+        const PAGE: &str = r#"
+            var listeners = {}, waiting = [], sent = [], frame = { tagName: "IFRAME" }, body = { tagName: "BODY" };
+            var document = { activeElement: body, visibilityState: "visible", addEventListener: function () {} };
+            var window = {
+              addEventListener: function (kind, run) { (listeners[kind] = listeners[kind] || []).push(run); },
+              removeEventListener: function () {},
+              requestAnimationFrame: function () { if (!arguments.length) throw new TypeError("no callback"); },
+              queueMicrotask: function (run) { waiting.push(run); },
+              webkit: { messageHandlers: { ipc: { postMessage: function (text) { sent.push(JSON.parse(text).cmd); } } } }
+            };
+            function rest() { waiting.splice(0).forEach(function (run) { run(); }); }
+            // Between two listeners the engine runs what waits, unless a script of the page is at work.
+            function fire(kind, target, byScript) {
+              var e = { type: kind, isTrusted: true, composedPath: function () { return [target]; } };
+              (listeners[kind] || []).forEach(function (run) { run(e); if (!byScript) rest(); });
+              rest();
+              return sent.splice(0).join(" ");
+            }"#;
+        const TEST: &str = r#"
+            var said = [];
+            document.activeElement = frame;
+            said.push(fire("blur", window, true), fire("pointerover", frame, false));
+            document.activeElement = body;
+            said.push(fire("blur", window, false));
+            document.activeElement = { tagName: "MY-LOGIN", shadowRoot: { activeElement: frame } };
+            said.push(fire("blur", window, false));
+            clock += 5000;
+            said.push(fire("pointerover", body, false), fire("pointerover", frame, false));
+            JSON.stringify(said);"#;
+        let script = page_script("t", LINK_CLICK_SCRIPT, DRAWN_SCRIPT, &used_script(0));
+        let context = Context::new();
+        let mut answer = String::new();
+        for code in [PAGE, "var clock = 1e6; Date.now = function () { return clock; };", &script, TEST] {
+            answer = context.evaluate(code).map(|a| a.to_string()).unwrap_or_default();
+            if let Some(e) = context.exception() {
+                panic!("{}", e.report().unwrap_or_default());
+            }
+        }
+        assert_eq!(answer, r#"["","","","pageUsed","","pageUsed"]"#);
     }
 
     #[test]
