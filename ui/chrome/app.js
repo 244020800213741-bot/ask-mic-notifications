@@ -1185,8 +1185,12 @@
     return { index: targetIndex, dropChipGroupId: null, dropGroupId: dropGroupId };
   }
 
+  // A click on the tab that is already open takes its page to the top, and back (Rust decides).
+  // It waits for the time of a double click, which means something else.
+  var againTimer = 0;
   els.tabs.addEventListener("mousedown", function (e) {
     cancelTabHover(true);
+    clearTimeout(againTimer);
     if (e.button !== 0 || e.target.closest(".tab-close") || e.target.closest(".tab-audio") || e.target.closest(".tab-group-chip")) return;
     var id = tabIdFrom(e.target);
     if (id === null) return;
@@ -1303,6 +1307,11 @@
     els.splitDropCue.hidden = true;
     if (!d.moved) {
       clearDragIndicators();
+      if (d.prevActiveId === d.id && e.detail === 1) {
+        againTimer = setTimeout(function () {
+          if (state && state.activeId === d.id) MB.send({ cmd: "activateTab", id: d.id, again: true });
+        }, 300);
+      }
       return;
     }
     var drop = d.splitEdge ? null : updateDragDropTarget(d, e.clientX, e.clientY);

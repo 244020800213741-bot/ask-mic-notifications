@@ -104,6 +104,8 @@ const WARM_TABS: usize = 2;
 pub enum ScriptKind {
     Favicon,
     SleepProbe,
+    /// How far down the page is, for a click on its tab.
+    ScrollTop,
     Find,
     /// Resources referenced by the page (blocked counter, see
     /// `platform::BLOCK_COUNT_PROBE`).
@@ -2756,6 +2758,13 @@ impl Browser {
                 let probe = page_scripts::parse_sleep_probe(result);
                 self.finish_sleep(tab, probe);
             }
+            ScriptKind::ScrollTop => {
+                if let Some(y) = page_scripts::parse_scroll_top(result)
+                    && let Some(to) = self.tabs.get_mut(tab).and_then(|t| t.clicked_again(y))
+                {
+                    self.views.eval_tab(tab, &page_scripts::scroll_to(to));
+                }
+            }
             ScriptKind::Favicon => {
                 if !self.storage_policy.allows_favicon_disk_write() {
                     return;
@@ -3005,7 +3014,10 @@ impl Browser {
             IpcMessage::ClearNewTabWallpaper => {
                 self.clear_wallpaper(source_tab.map(|t| (t, cap)));
             }
-            IpcMessage::ActivateTab { id } => {
+            IpcMessage::ActivateTab { id, again: true } => {
+                self.views.eval_tab_with_result(id, page_scripts::SCROLL_TOP, ScriptKind::ScrollTop);
+            }
+            IpcMessage::ActivateTab { id, .. } => {
                 if source == Source::Overlay {
                     self.hide_overlay();
                 }

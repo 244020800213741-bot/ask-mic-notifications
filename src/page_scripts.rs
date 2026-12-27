@@ -238,6 +238,18 @@ pub fn parse_sleep_probe(json: &str) -> Option<SleepProbe> {
     Some(SleepProbe { scroll: (x.max(0.0), y.max(0.0)), playing_media: playing })
 }
 
+/// How far down the page is.
+pub const SCROLL_TOP: &str = "window.scrollY||0";
+
+pub fn parse_scroll_top(json: &str) -> Option<f64> {
+    serde_json::from_str::<f64>(json).ok().filter(|y| y.is_finite())
+}
+
+/// At once, also where the site asks for a slow scroll: the next click reads where the page is.
+pub fn scroll_to(y: f64) -> String {
+    format!("window.scrollTo({{top:{:.1},behavior:'instant'}})", y.max(0.0))
+}
+
 /// Restore a saved scroll position once the page has loaded. Retries for a
 /// second while late content (images, fonts) grows the page.
 pub fn restore_scroll(x: f64, y: f64) -> String {
@@ -304,6 +316,16 @@ mod tests {
         assert!(p.playing_media);
         assert_eq!(parse_sleep_probe("[1,2]"), None);
         assert_eq!(parse_string(r#""https://a.com/i.png""#).as_deref(), Some("https://a.com/i.png"));
+    }
+
+    #[test]
+    fn only_a_number_comes_back_from_the_page() {
+        assert_eq!(parse_scroll_top("1840.5"), Some(1840.5));
+        for wrong in ["null", "\"9\"", "[1]", "1e999", ""] {
+            assert_eq!(parse_scroll_top(wrong), None, "{wrong}");
+        }
+        assert_eq!(scroll_to(1840.52), "window.scrollTo({top:1840.5,behavior:'instant'})");
+        assert_eq!(scroll_to(-3.0), "window.scrollTo({top:0.0,behavior:'instant'})");
     }
 
     #[test]

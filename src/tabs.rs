@@ -149,6 +149,14 @@ pub struct ClosedTabMatch {
     pub url: String,
 }
 
+/// Where the page was when a click on its tab took it to the top.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeftAt {
+    y: f64,
+    /// A click at the top was already let go.
+    waited: bool,
+}
+
 /// Combined open and recently-closed results from [`TabManager::search`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -187,6 +195,8 @@ pub struct Tab {
     pub muted: bool,
     /// Scroll position saved when the tab went to sleep, restored on wake.
     pub scroll: Option<(f64, f64)>,
+    /// See [`Tab::clicked_again`].
+    pub left_at: Option<LeftAt>,
     /// Requests the Ad & Tracker Blocker stopped on the current page.
     pub blocked: u32,
     /// Page zoom (1.0 = 100%).
@@ -333,6 +343,26 @@ impl Default for TabManager {
     }
 }
 
+impl Tab {
+    /// A click on the tab that is already open, with its page at `y`: where the page goes.
+    ///
+    /// The first click goes to the top, the second does nothing, in case it was one too many, and
+    /// the third goes back. Whoever scrolled meanwhile starts again.
+    pub fn clicked_again(&mut self, y: f64) -> Option<f64> {
+        if y >= 1.0 {
+            self.left_at = Some(LeftAt { y, waited: false });
+            return Some(0.0);
+        }
+        match self.left_at.as_mut()? {
+            left if !left.waited => {
+                left.waited = true;
+                None
+            }
+            _ => self.left_at.take().map(|left| left.y),
+        }
+    }
+}
+
 impl TabManager {
     pub fn new() -> Self {
         Self {
@@ -422,6 +452,7 @@ impl TabManager {
             playing_audio: false,
             muted: false,
             scroll: None,
+            left_at: None,
             blocked: 0,
             zoom: 1.0,
             favicon: None,
@@ -665,6 +696,7 @@ impl TabManager {
             && t.url != url
         {
             t.url = url.to_string();
+            t.left_at = None;
         }
     }
 
@@ -982,6 +1014,26 @@ mod tests {
 
     fn open(m: &mut TabManager, url: &str, now: Instant) -> TabId {
         m.open(url, url, Placement::End, false, false, now)
+    }
+
+    #[test]
+    fn a_click_on_the_open_tab_goes_to_the_top_and_the_third_goes_back() {
+        let mut m = TabManager::default();
+        let id = open(&mut m, "https://a.test/", Instant::now());
+        let mut click = |y| m.get_mut(id).unwrap().clicked_again(y);
+        assert_eq!(click(0.0), None, "nothing to do at the top");
+        assert_eq!(click(1840.5), Some(0.0));
+        assert_eq!(click(0.0), None, "one too many");
+        assert_eq!(click(0.0), Some(1840.5));
+        // Back there, it starts again, and so does whoever scrolled in between.
+        assert_eq!(click(1840.5), Some(0.0));
+        assert_eq!(click(300.0), Some(0.0));
+        assert_eq!((click(0.0), click(0.0), click(0.0)), (None, Some(300.0), None));
+        // Another page has nothing to go back to.
+        assert_eq!(click(500.0), Some(0.0));
+        m.set_url(id, "https://a.test/other");
+        let mut click = |y| m.get_mut(id).unwrap().clicked_again(y);
+        assert_eq!((click(0.0), click(0.0)), (None, None));
     }
 
     #[test]

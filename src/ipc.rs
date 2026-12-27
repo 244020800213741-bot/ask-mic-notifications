@@ -231,6 +231,9 @@ pub enum IpcMessage {
     },
     ActivateTab {
         id: TabId,
+        /// A click on the tab that is already open: to the top of its page, and back.
+        #[serde(default)]
+        again: bool,
     },
     CloseTab {
         id: TabId,
@@ -1343,6 +1346,18 @@ mod tests {
                 range: ClearRange::All,
             }
         );
+    }
+
+    #[test]
+    fn a_click_on_the_open_tab_is_only_for_the_top_bar() {
+        let again = r#"{"cmd":"activateTab","id":1,"again":true}"#;
+        assert_eq!(authorize(Capability::Chrome, again, None).unwrap(), IpcMessage::ActivateTab { id: 1, again: true });
+        assert_eq!(
+            authorize(Capability::Chrome, r#"{"cmd":"activateTab","id":1}"#, None).unwrap(),
+            IpcMessage::ActivateTab { id: 1, again: false }
+        );
+        assert!(authorize(Capability::Web, again, None).is_err());
+        assert!(authorize(Capability::Settings, again, None).is_err());
     }
 
     /// Every Phase 3 feature (migration, destructive resets, privacy exceptions,
