@@ -248,8 +248,14 @@ fn main() {
         failed
     };
     let deadline = Instant::now() + Duration::from_secs(60);
+    let mut over = false;
     event_loop.run(move |event, target, flow| {
         let _alive = &profile;
+        // On Windows tao still hands out what waits when the loop ends: all steps ran again then, in
+        // pages that had the marks of the first time.
+        if over {
+            return;
+        }
         match event {
             Event::UserEvent(answer) => {
                 if let Some((_, page)) = &app {
@@ -263,6 +269,7 @@ fn main() {
                         snapshot(page, &mut check);
                         protected_video(page, &mut check);
                         app = None;
+                        over = true;
                         *flow = ControlFlow::ExitWithCode(check("every step ran", "", "").min(1));
                     }
                     return;
@@ -369,6 +376,7 @@ fn main() {
             }
             _ if Instant::now() > deadline => {
                 check("the page answers", "nothing", "an answer");
+                over = true;
                 *flow = ControlFlow::ExitWithCode(1);
             }
             Event::NewEvents(StartCause::Init) => *flow = ControlFlow::WaitUntil(deadline),
