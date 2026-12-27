@@ -89,6 +89,18 @@ impl Keyring for SecretService {
         let (_, prompt) = read::<(ObjectPath, ObjectPath)>(&answer?)?;
         bus.answer_prompt(&prompt)
     }
+
+    fn remove(&self, id: &str) -> Result<(), KeyringError> {
+        let bus = Bus::connect()?;
+        let (open, locked) = bus.search(id)?;
+        for item in &open {
+            let (prompt,) = read::<(ObjectPath,)>(&bus.call(item, ITEM_IFACE, "Delete", ().to_variant())?)?;
+            if prompt.as_str() != NOTHING {
+                return Err(KeyringError::Locked);
+            }
+        }
+        if locked.is_empty() { Ok(()) } else { Err(KeyringError::Locked) }
+    }
 }
 
 fn attributes(id: &str) -> HashMap<&str, &str> {
@@ -223,5 +235,7 @@ mod tests {
         SecretService.store(&id, &[7; 32], false).expect("replace");
         assert_eq!(SecretService.load(&id), Ok(vec![7; 32]));
         assert_eq!(SecretService.unlock(&id), Ok(()));
+        assert_eq!(SecretService.remove(&id), Ok(()));
+        assert_eq!(SecretService.load(&id), Err(KeyringError::Missing));
     }
 }

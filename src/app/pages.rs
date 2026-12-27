@@ -1144,12 +1144,13 @@ impl Browser {
         self.stored_downloads.clear();
         self.userscripts.rules.clear();
         let _ = std::fs::remove_file(self.paths.userscripts_file());
-        if let Some(v) = &self.vault {
-            let _ = v.wipe_all();
+        let vault = self.erase_vault();
+        if let Err(e) = &vault {
+            tracing::error!("the vault was not erased: {e}");
         }
         self.apply_config(Config::default());
 
-        self.clearing = Some(ClearJob { reply, pending: 2, ok: true, is_factory_reset: true });
+        self.clearing = Some(ClearJob { reply, pending: 2, ok: vault.is_ok(), is_factory_reset: true });
         let tag = self.new_tag(QueryTarget::Clear);
         self.storage.send(Job::Clear {
             tag,
@@ -2258,6 +2259,18 @@ impl Browser {
         self.send_to_page(tab, cap, &payload);
     }
 
+    /// The files go as they are: the vault may never have been open, or its key may be gone.
+    fn erase_vault(&mut self) -> Result<(), String> {
+        if self.is_private() {
+            return self.ensure_vault()?.wipe_all().map(drop);
+        }
+        self.vault = None;
+        self.login_to_save = None;
+        self.chrome_dirty |= !self.tab_has_saved_passwords.is_empty();
+        self.tab_has_saved_passwords.clear();
+        Vault::erase(&self.paths.data_dir)
+    }
+
     pub(super) fn vault_wipe_all(&mut self, tab: TabId, cap: Capability, confirm: &str) {
         if cap != Capability::Settings {
             return;
@@ -2271,16 +2284,8 @@ impl Browser {
             );
             return;
         }
-        let wiped = if self.vault.is_none() && !self.is_private() {
-            // Not open, maybe because its key is gone: the files go as they are.
-            Vault::erase(&self.paths.data_dir).map(|()| (0, VaultCounts::default()))
-        } else {
-            self.ensure_vault().and_then(|v| Ok((v.wipe_all()?, v.counts())))
-        };
-        let payload = match wiped {
-            Ok((removed, counts)) => {
-                json!({ "type": "vaultWiped", "ok": true, "removed": removed, "counts": counts })
-            }
+        let payload = match self.erase_vault() {
+            Ok(()) => json!({ "type": "vaultWiped", "ok": true, "counts": VaultCounts::default() }),
             Err(e) => json!({ "type": "vaultWiped", "ok": false, "error": e }),
         };
         self.send_to_page(tab, cap, &payload);

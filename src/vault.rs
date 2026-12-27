@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::rand_core::RngCore;
@@ -175,7 +176,13 @@ pub trait Keyring: Sync {
     /// Save `value` under `id`. With `ask`, a locked keyring is unlocked first,
     /// as in [`Keyring::unlock`].
     fn store(&self, id: &str, value: &[u8], ask: bool) -> Result<(), KeyringError>;
+    /// Delete what is saved under `id`. Never asks the person anything.
+    fn remove(&self, id: &str) -> Result<(), KeyringError>;
 }
+
+/// Held while the key moves to the keyring and while the vault is erased, or a move that ends late
+/// would bring the key file back.
+static KEY_FILE: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyringError {
@@ -258,23 +265,43 @@ impl Vault {
         Ok(vault)
     }
 
-    /// Delete a vault that cannot be opened any more, with its key.
+    /// Delete the vault in `data_dir` with its key, open or not. No [`Vault`] of it may be left: Windows
+    /// keeps a file that is open.
     pub fn erase(data_dir: &Path) -> Result<(), String> {
+        let (id, erased) = Self::erase_files(data_dir);
+        if let Some((keyring, id)) = platform::keyring().zip(id) {
+            // Off the UI thread: a keyring can take seconds to answer.
+            let _ = std::thread::Builder::new().name("vault-key".into()).spawn(move || {
+                if let Err(e) = keyring.remove(&id) {
+                    tracing::warn!("the key of the erased vault stays in the system keyring: {e:?}");
+                }
+            });
+        }
+        erased
+    }
+
+    /// The entry of the keyring that is left over, and whether every file is gone. The key goes first:
+    /// without it nothing can read what a failure leaves behind.
+    fn erase_files(data_dir: &Path) -> (Option<String>, Result<(), String>) {
+        let _no_move = KEY_FILE.lock().unwrap_or_else(PoisonError::into_inner);
+        let key_path = data_dir.join(VAULT_KEY_FILE);
+        let id = keyring_entry(&key_path);
         let database = data_dir.join(VAULT_DB_FILE);
         let beside = |suffix: &str| -> PathBuf {
             let mut name = database.clone().into_os_string();
             name.push(suffix);
             name.into()
         };
-        for path in [database.clone(), beside("-wal"), beside("-shm"), beside("-journal"), data_dir.join(VAULT_KEY_FILE)] {
+        let mut erased = Ok(());
+        for path in [key_path, beside("-wal"), beside("-shm"), beside("-journal"), database.clone()] {
             match fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(format!("failed to delete {}: {e}", path.display()));
+                    erased = Err(format!("failed to delete {}: {e}", path.display()));
                 }
                 _ => {}
             }
         }
-        Ok(())
+        (id, erased)
     }
 
     /// Open a vault directly at `db_path` with an explicit 32-byte AES-256 key.
@@ -1317,6 +1344,10 @@ fn move_key_to_keyring(key_path: &Path, keyring: &dyn Keyring, ask: bool) -> Res
     if !same {
         return Err(stored.map_or_else(|e| format!("{e:?}"), |_| "the keyring changed it".into()));
     }
+    let _no_erase = KEY_FILE.lock().unwrap_or_else(PoisonError::into_inner);
+    if !key_path.exists() {
+        return keyring.remove(&id).map_err(|e| format!("{e:?}"));
+    }
     write_key_file(key_path, format!("{IN_KEYRING}{id}").as_bytes())
 }
 
@@ -1508,7 +1539,6 @@ fn write_key_file(key_path: &Path, bytes: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tempfile::tempdir;
 
@@ -1926,6 +1956,9 @@ Site,https://brave.com/login,user1,pass1,note1\n";
     struct FakeKeyring {
         entries: Mutex<HashMap<String, Vec<u8>>>,
         locked: AtomicBool,
+        /// The person erases the vault right after the key was saved.
+        erase_after_store: AtomicBool,
+        data_dir: Mutex<PathBuf>,
     }
 
     impl Keyring for FakeKeyring {
@@ -1949,8 +1982,39 @@ Site,https://brave.com/login,user1,pass1,note1\n";
                 self.unlock(id)?;
             }
             self.entries.lock().unwrap().insert(id.into(), value.to_vec());
+            if self.erase_after_store.load(Ordering::SeqCst) {
+                Vault::erase_files(&self.data_dir.lock().unwrap()).1.expect("erase");
+            }
             Ok(())
         }
+
+        fn remove(&self, id: &str) -> Result<(), KeyringError> {
+            self.entries.lock().unwrap().remove(id).map(drop).ok_or(KeyringError::Missing)
+        }
+    }
+
+    #[test]
+    fn erasing_takes_the_files_and_the_key_also_while_it_moves_to_the_keyring() {
+        let dir = tempdir().expect("tempdir");
+        let left = || fs::read_dir(dir.path()).expect("list").flatten().map(|f| f.file_name()).collect::<Vec<_>>();
+        assert_eq!(Vault::erase_files(dir.path()), (None, Ok(())), "nothing was ever saved");
+
+        let entry = PasswordEntry { origin: "https://a.test".into(), password: "secret".into(), ..Default::default() };
+        let save = || Vault::open_in(dir.path(), false, None).expect("open").save_password(&entry).expect("save");
+        save();
+        let keyring = FakeKeyring::default();
+        let key_path = dir.path().join(VAULT_KEY_FILE);
+        move_key_to_keyring(&key_path, &keyring, true).expect("moved");
+        let (id, erased) = Vault::erase_files(dir.path());
+        assert_eq!((erased, left()), (Ok(()), vec![]));
+        assert!(keyring.entries.lock().unwrap().contains_key(&id.expect("the key was in the keyring")));
+
+        save();
+        let keyring = FakeKeyring::default();
+        *keyring.data_dir.lock().unwrap() = dir.path().into();
+        keyring.erase_after_store.store(true, Ordering::SeqCst);
+        move_key_to_keyring(&key_path, &keyring, true).expect("nothing to move any more");
+        assert!(left().is_empty() && keyring.entries.lock().unwrap().is_empty(), "the key came back: {:?}", left());
     }
 
     #[test]
