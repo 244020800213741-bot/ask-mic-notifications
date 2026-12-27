@@ -2020,7 +2020,8 @@ pub fn export_netscape_html_with_folders(bookmarks: &[Bookmark], folders: &[Book
         let indent = "    ".repeat(depth);
         if let Some(bms) = bms_by_folder.get(&parent) {
             for b in bms {
-                let href = escape_html(&b.url);
+                // Any program can read this file: a name and a password in an address stay out of it.
+                let href = escape_html(&crate::navigation::without_credentials(&b.url));
                 let title = escape_html(&b.title);
                 let added = b.added_at.max(0);
                 out.push_str(&format!("{indent}<DT><A HREF=\"{href}\" ADD_DATE=\"{added}\">{title}</A>\n"));
@@ -2809,6 +2810,14 @@ mod tests {
         );
         let links: Vec<_> = tree.bookmarks.iter().map(|b| (b.title.as_str(), b.folder_index)).collect();
         assert_eq!(links, [("both", Some(0)), ("else", Some(1)), ("mine", Some(0)), ("deep", Some(2))]);
+    }
+
+    #[test]
+    fn an_exported_bookmark_has_no_password() {
+        let url = "https://me:secret@a.test/x".to_string();
+        let mark = Bookmark { url, title: "A".into(), added_at: 0, favicon: None, folder_id: None };
+        let html = export_netscape_html_with_folders(&[mark], &[]);
+        assert!(html.contains("https://a.test/x") && !html.contains("secret"), "{html}");
     }
 
     #[test]

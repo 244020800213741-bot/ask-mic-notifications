@@ -1410,9 +1410,7 @@ impl Config {
             self.adblock.custom_rules.truncate(end);
         }
         self.language = crate::i18n::normalize_language(&self.language).to_string();
-        if navigation::normalize_url(&self.home_page).is_none() {
-            self.home_page = branding::internal_url("newtab");
-        }
+        self.home_page = navigation::home_address(&self.home_page).unwrap_or_else(|| branding::internal_url("newtab"));
         self.quick_links = sanitize_quick_links(std::mem::take(&mut self.quick_links));
         keys::tidy(&mut self.shortcuts);
         self.privacy.sanitize();

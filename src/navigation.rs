@@ -313,7 +313,23 @@ pub fn edited_address(text: &str, saved: &str) -> Option<String> {
     if text == saved {
         return Some(saved.to_string());
     }
-    normalize_url(text).filter(|url| ["http://", "https://", "file://"].iter().any(|scheme| url.starts_with(scheme)))
+    normalize_url(text).filter(|url| is_site_or_file(url))
+}
+
+/// A website, or a file of this computer. A file on another one is neither: Windows signs in there by itself,
+/// and so gives away the name and a hash of the password of the person.
+fn is_site_or_file(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else { return false };
+    match parsed.scheme() {
+        "http" | "https" => !crate::protocol::is_internal(url),
+        "file" => parsed.host().is_none(),
+        _ => false,
+    }
+}
+
+/// The address of the home page, or `None` when it can't be one.
+pub fn home_address(text: &str) -> Option<String> {
+    normalize_url(text).filter(|url| is_site_or_file(url) || crate::protocol::page_of(url).is_some())
 }
 
 /// If `text` looks like a URL, return it normalised (with a scheme).
@@ -876,6 +892,17 @@ mod tests {
     }
 
     #[test]
+    fn the_home_page_is_a_site_a_page_of_ours_or_a_file_of_this_computer() {
+        assert_eq!(home_address("a.test").as_deref(), Some("https://a.test/"));
+        assert_eq!(home_address("file:///home/me/start.html").as_deref(), Some("file:///home/me/start.html"));
+        let newtab = crate::branding::internal_url("newtab");
+        assert_eq!(home_address(&newtab), Some(newtab));
+        for bad in ["file://evil.test/share/a", r"file:\\evil.test\share", "about:blank", "javascript:x"] {
+            assert_eq!(home_address(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn an_edited_bookmark_keeps_only_addresses_that_open() {
         let saved = "https://me:secret@a.test/Path";
         let edited = |text| edited_address(text, saved);
@@ -884,7 +911,9 @@ mod tests {
         assert_eq!(edited("https://me:other@a.test/").as_deref(), Some("https://me:other@a.test/"));
         assert_eq!(edited("localhost:8080").as_deref(), Some("http://localhost:8080/"));
         let internal = format!("{PROTOCOL_SCHEME}://settings");
-        for bad in ["", "  ", "two words", "javascript:alert(1)", "data:text/html,x", "about:blank", "https://", &internal] {
+        let engine_form = format!("https://{PROTOCOL_SCHEME}.passwords/");
+        for bad in ["", "  ", "two words", "javascript:alert(1)", "data:text/html,x", "about:blank", "https://", &internal, &engine_form]
+        {
             assert_eq!(edited(bad), None, "{bad}");
         }
         assert_eq!(edited_address("javascript:x", "javascript:x").as_deref(), Some("javascript:x"), "an old one can be renamed");
