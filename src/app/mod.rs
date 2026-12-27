@@ -40,7 +40,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 use tao::window::{Fullscreen, WindowId};
 
-use crate::adblock::{self, AdBlockTier, AdBlocker};
+use crate::adblock::{self, AdBlockTier, AdBlocker, ResourceType};
 use crate::autofill;
 use crate::branding;
 use crate::config::{
@@ -110,6 +110,8 @@ const SLEEP_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 const RULES_KEPT_FOR: Duration = Duration::from_secs(60);
 /// A page that plays something, or holds text that would be lost, stays awake for this long.
 const ASK_AGAIN_AFTER: Duration = Duration::from_secs(5 * 60);
+/// Pictures and frames that the blocker stops come in groups: their boxes are hidden together.
+const HIDE_BOXES_IN: Duration = Duration::from_millis(300);
 /// See [`Browser::settle_soon`].
 const SETTLES_IN: Duration = Duration::from_millis(1500);
 /// From a click that asks for a tab until the engine, or the page itself, opens it.
@@ -643,6 +645,8 @@ pub struct Browser {
     /// Pages that finished loading before the blocker had its rules.
     unhidden: HashSet<TabId>,
     settling: HashMap<TabId, Settling>,
+    /// Pictures and frames that the blocker stopped, and when their boxes are hidden.
+    boxes: HashMap<TabId, (Instant, Vec<String>)>,
     overlay: OverlayState,
     find: FindState,
     leaving: Leaving,
@@ -1116,6 +1120,7 @@ impl Browser {
             lists: lists::Lists::default(),
             unhidden: HashSet::new(),
             settling: HashMap::new(),
+            boxes: HashMap::new(),
             overlay: OverlayState::default(),
             find: FindState::default(),
             leaving: Leaving::default(),
@@ -2057,9 +2062,7 @@ impl Browser {
         }
         let old_split = self.tabs.split_view();
         self.pending_sleep.remove(&id);
-        self.blocked_urls.remove(&id);
-        self.blocked_network_by_tab.remove(&id);
-        self.blocked_cosmetic_by_tab.remove(&id);
+        self.clear_block_counts(id);
         self.https_upgraded.remove(&id);
         self.login_addresses.remove(&id);
         self.tab_errors.remove(&id);
@@ -3102,7 +3105,13 @@ impl Browser {
                     self.chrome_dirty = true;
                 }
             }
-            TabSignal::Blocked { domain, is_tracker } => {
+            TabSignal::Blocked { domain, is_tracker, shown } => {
+                if let Some(address) = shown.filter(|_| self.config.adblock.cosmetic_hiding) {
+                    let (_, boxes) = self.boxes.entry(id).or_insert_with(|| (Instant::now() + HIDE_BOXES_IN, Vec::new()));
+                    if boxes.len() < 200 {
+                        boxes.push(address);
+                    }
+                }
                 if let Some(t) = self.tabs.get_mut(id) {
                     t.blocked = t.blocked.saturating_add(1);
                 }
@@ -3377,6 +3386,17 @@ impl Browser {
         self.blocked_urls.remove(&tab);
         self.blocked_network_by_tab.remove(&tab);
         self.blocked_cosmetic_by_tab.remove(&tab);
+        self.boxes.remove(&tab);
+    }
+
+    fn hide_boxes(&mut self, now: Instant) -> Option<Instant> {
+        let due: Vec<TabId> = self.boxes.iter().filter(|(_, (at, _))| now >= *at).map(|(tab, _)| *tab).collect();
+        for tab in due {
+            if let Some((_, addresses)) = self.boxes.remove(&tab).filter(|_| self.views.has_view(tab)) {
+                self.views.eval_tab(tab, &page_scripts::hide_boxes(&addresses));
+            }
+        }
+        self.boxes.values().map(|(at, _)| *at).min()
     }
 
     fn on_hidden(&mut self, tab: TabId, result: &str) {
@@ -3563,11 +3583,18 @@ impl Browser {
         let seen = self.blocked_urls.entry(tab).or_default();
         let before = seen.len();
         let mut newly_blocked: Vec<Option<String>> = Vec::new();
+        let mut boxes = Vec::new();
         for (url, kind) in page_scripts::parse_block_probe(result) {
             if !seen.contains(&url) && self.adblock.check(&url, &page, kind) {
                 newly_blocked.push(navigation::host_of(&url));
+                if matches!(kind, ResourceType::Image | ResourceType::Subdocument) {
+                    boxes.push(url.clone());
+                }
                 seen.insert(url);
             }
+        }
+        if !boxes.is_empty() && self.config.adblock.cosmetic_hiding {
+            self.views.eval_tab(tab, &page_scripts::hide_boxes(&boxes));
         }
         if seen.len() == before {
             return;
@@ -5573,6 +5600,9 @@ impl Browser {
             push_deadline(at);
         }
         if let Some(at) = self.settle(now) {
+            push_deadline(at);
+        }
+        if let Some(at) = self.hide_boxes(now) {
             push_deadline(at);
         }
 

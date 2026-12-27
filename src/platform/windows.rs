@@ -17,7 +17,7 @@
 //! * Selective "Clear browsing data" (with optional time range) via the profile.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -2472,14 +2472,42 @@ fn refuse_request(
     url: &str,
     kind: ResourceType,
 ) -> windows::core::Result<()> {
+    refuse(env, args)?;
+    signal(blocked(url, kind));
+    Ok(())
+}
+
+fn refuse(
+    env: &ICoreWebView2Environment,
+    args: &ICoreWebView2WebResourceRequestedEventArgs,
+) -> windows::core::Result<()> {
     // SAFETY: live COM objects on the UI thread.
     unsafe {
         let response = env.CreateWebResourceResponse(None, 403, &HSTRING::from("Blocked"), &HSTRING::new())?;
-        args.SetResponse(&response)?;
+        args.SetResponse(&response)
     }
-    let domain = crate::navigation::host_of(url);
-    signal(TabSignal::Blocked { domain, is_tracker: classify_blocked_as_tracker(url, kind) });
-    Ok(())
+}
+
+fn blocked(url: &str, kind: ResourceType) -> TabSignal {
+    TabSignal::Blocked {
+        domain: crate::navigation::host_of(url),
+        is_tracker: classify_blocked_as_tracker(url, kind),
+        shown: matches!(kind, ResourceType::Image | ResourceType::Subdocument).then(|| url.to_string()),
+    }
+}
+
+/// The page that a request belongs to: the address that the tab loads or shows.
+fn page_of(view: &ICoreWebView2, loading: &RefCell<String>) -> String {
+    let is_web = |url: &String| url.starts_with("http://") || url.starts_with("https://");
+    let tracked = Some(loading.borrow().clone()).filter(is_web);
+    tracked.or_else(|| source_of(view).filter(is_web)).unwrap_or_default()
+}
+
+fn source_of(view: &ICoreWebView2) -> Option<String> {
+    let mut raw = PWSTR::null();
+    // SAFETY: live COM object on the UI thread; the engine gives the string away.
+    unsafe { view.Source(&mut raw) }.ok()?;
+    Some(take_pwstr(raw))
 }
 
 fn attach(
@@ -2523,6 +2551,38 @@ fn attach(
         // suppresses spurious abort errors triggered by download handoff.
         let recent_downloads: Rc<RefCell<Vec<(String, Instant)>>> = Rc::default();
         let recent_doc_urls_req = Rc::clone(&recent_doc_urls);
+        // The page of a frame is a "document" for the handler below, as the page of the tab is. Only
+        // this event tells them apart, and it comes first. A frame that is cancelled here asks its
+        // server all the same, and gets its answer below; so does one that comes while the rules are
+        // being read (`false`), because only there it can wait for them.
+        let frames: Rc<RefCell<VecDeque<(String, bool)>>> = Rc::default();
+        {
+            let (block, signal) = (Rc::clone(&block), Rc::clone(&signal));
+            let (doc_url, frames) = (Rc::clone(&current_doc_url), Rc::clone(&frames));
+            webview.add_FrameNavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
+                    let (Some(sender), Some(args)) = (sender, args) else { return Ok(()) };
+                    let mut uri = PWSTR::null();
+                    args.Uri(&mut uri)?;
+                    let uri = take_pwstr(uri);
+                    if !(uri.starts_with("http://") || uri.starts_with("https://")) || crate::protocol::is_internal(&uri) {
+                        return Ok(());
+                    }
+                    let stop = block(&uri, &page_of(&sender, &doc_url), ResourceType::Subdocument);
+                    if stop == Some(true) {
+                        args.SetCancel(true)?;
+                        signal(blocked(&uri, ResourceType::Subdocument));
+                    }
+                    if stop != Some(false) {
+                        let mut frames = frames.borrow_mut();
+                        frames.truncate(31);
+                        frames.push_front((uri, stop.is_some()));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
         webview.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
                 let (Some(sender), Some(args)) = (sender, args) else { return Ok(()) };
@@ -2572,7 +2632,16 @@ fn attach(
 
                 let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
                 args.ResourceContext(&mut context)?;
-                let kind = resource_type(context);
+                let mut kind = resource_type(context);
+                if kind == ResourceType::Document {
+                    let mut frames = frames.borrow_mut();
+                    let at = frames.iter().position(|(frame, _)| crate::navigation::is_same_page(frame, &uri));
+                    match at.and_then(|at| frames.remove(at)) {
+                        Some((_, true)) => return refuse(&env, &args),
+                        Some((_, false)) => kind = ResourceType::Subdocument,
+                        None => {}
+                    }
+                }
                 if kind == ResourceType::Document {
                     let now = Instant::now();
                     let mut docs = recent_doc_urls_req.borrow_mut();
@@ -2592,18 +2661,12 @@ fn attach(
                     signal(TabSignal::Blocked {
                         domain: crate::navigation::host_of(&uri),
                         is_tracker: true,
+                        shown: None,
                     });
                     return Ok(());
                 }
 
-                let tracked = doc_url_req.borrow().clone();
-                let page = if tracked.starts_with("http://") || tracked.starts_with("https://") {
-                    tracked
-                } else {
-                    let mut raw = PWSTR::null();
-                    let src = if sender.Source(&mut raw).is_ok() { take_pwstr(raw) } else { String::new() };
-                    if src.starts_with("http://") || src.starts_with("https://") { src } else { String::new() }
-                };
+                let page = page_of(&sender, &doc_url_req);
                 match block(&uri, &page, kind) {
                     Some(true) => refuse_request(&env, &args, &signal, &uri, kind)?,
                     Some(false) => {}

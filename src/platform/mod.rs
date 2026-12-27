@@ -425,6 +425,8 @@ pub enum TabSignal {
     Blocked {
         domain: Option<String>,
         is_tracker: bool,
+        /// The address, when it was of a picture or a frame: its box stays on the page.
+        shown: Option<String>,
     },
     /// User right-clicked inside a website tab (rendered in the Gunwale overlay).
     ContextMenu(WebContextMenuInfo),

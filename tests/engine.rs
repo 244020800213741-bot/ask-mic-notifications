@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use gunwale::config::Paths;
 use gunwale::loads::LoadSeq;
-use gunwale::page_scripts::{font_sizes, image_address_at, style};
+use gunwale::page_scripts::{font_sizes, hide_boxes, image_address_at, style};
 use gunwale::platform::{
     self, DownloadHooks, Engine, EngineOptions, PrivacyRequestPolicy, TabHooks, TabSignal, WebViewHost,
     WindowThemeColors,
@@ -282,6 +282,7 @@ fn main() {
                     drawer(&window, &page, &mut check);
                     later_script(&page, &mut check);
                     drop(page);
+                    ads(|hooks| page_of_a_tab(&engine, &host, &window, &mut context, options, hooks), &mut check);
                     #[cfg(windows)]
                     programs(|hooks| page_of_a_tab(&engine, &host, &window, &mut context, options, hooks), &mut check);
                     if std::env::var_os("MB_KEEP_CLIPBOARD").is_none() {
@@ -732,6 +733,77 @@ fn protected_video(view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i3
         let has = if said.borrow().contains("com.widevine.alpha: keys") { "keys".to_string() } else { said.borrow().clone() };
         check("protected films get keys from Widevine", &has, "keys");
     }
+}
+
+/// What the blocker stops leaves no broken picture and no empty frame. On Windows it is our handlers
+/// that stop it, and the page of a frame was never asked about: the frames of ads were all there.
+fn ads(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
+    use std::io::{Read, Write};
+
+    const FRONT: &str = "<!doctype html><style>* { border: 0 }</style><img src='/ad/picture' width=80 height=60>\
+        <iframe src='/ad/frame' width=80 height=60></iframe><iframe src='/frame' width=80 height=60></iframe>\
+        <img src='/picture' width=80 height=60>";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let address = format!("http://{}", listener.local_addr().expect("its address"));
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let note = std::sync::Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0; 4096];
+            let read = stream.read(&mut request).unwrap_or_default();
+            let place = String::from_utf8_lossy(&request[..read]).split(' ').nth(1).unwrap_or_default().to_string();
+            let (kind, body) = match place.as_str() {
+                "/" => ("text/html", FRONT),
+                "/frame" => ("text/html", "<iframe src='/ad/inner'></iframe>"),
+                "/picture" => ("image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='60'/>"),
+                _ => ("text/plain", ""),
+            };
+            note.lock().expect("the list").push(place);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+
+    let stopped: Rc<RefCell<Vec<String>>> = Rc::default();
+    let into = Rc::clone(&stopped);
+    let mut hooks = failure_hooks(Told::default(), |_| {});
+    hooks.block = Rc::new(|url, _, _| Some(url.contains("/ad/")));
+    hooks.signal = Rc::new(move |signal| {
+        if let TabSignal::Blocked { shown: Some(url), .. } = signal {
+            into.borrow_mut().push(url);
+        }
+    });
+    let view = page_with(hooks);
+    view.load_url(&address).expect("the engine loads it");
+    let ads = ["picture", "frame", "inner"].map(|name| format!("{address}/ad/{name}"));
+    if cfg!(windows) {
+        wait_for(Duration::from_secs(10), || stopped.borrow().len() >= ads.len());
+        let mut told = stopped.take();
+        told.sort();
+        let mut all = ads.to_vec();
+        all.sort();
+        check("the blocker stops pictures and frames, also in a frame", &told.join(" "), &all.join(" "));
+        wait_for(Duration::from_secs(1), || false);
+        let loaded: Vec<String> = asked.lock().expect("the list").iter().filter(|place| place.starts_with("/ad/")).cloned().collect();
+        check("and nothing of them is asked for", &loaded.join(" "), "");
+    } else {
+        wait_for(Duration::from_secs(10), || asked.lock().expect("the list").iter().any(|place| place == "/ad/inner"));
+        wait_for(Duration::from_secs(1), || false);
+    }
+    view.evaluate_script(&hide_boxes(&ads)).expect("the page runs scripts");
+    let (sent, told) = std::sync::mpsc::channel();
+    let ask = move |heights| sent.send(heights).expect("the test waits");
+    let heights = "[...document.querySelectorAll('img, iframe')].map(e => e.offsetHeight).join(' ')";
+    view.evaluate_script_with_callback(heights, ask).expect("the page runs scripts");
+    let mut seen = None;
+    wait_for(Duration::from_secs(5), || {
+        seen = seen.take().or(told.try_recv().ok());
+        seen.is_some()
+    });
+    check("their boxes are gone, and only theirs", &seen.unwrap_or_default(), "\"0 0 60 60\"");
 }
 
 /// The engine keeps what a site gives only once, and a program ends although the engine never says so

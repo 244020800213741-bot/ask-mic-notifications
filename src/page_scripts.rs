@@ -295,6 +295,24 @@ var l=w[i].classList,id=w[i].getAttribute('id');for(var j=0;j<l.length;j++)if(l[
 if(id&&id.length<100)k.add(id);}}\
 }catch(_){}return [n,Array.from(c),Array.from(k)];}";
 
+/// Hide the pictures and frames of `addresses`, which the blocker stopped: a broken picture or an empty
+/// frame is all that the engine leaves of them. The rules name the `src`, so what gets another one
+/// is there again.
+pub fn hide_boxes(addresses: &[String]) -> String {
+    let addresses = serde_json::to_string(addresses).unwrap_or_else(|_| "[]".into());
+    format!("({HIDE_BOXES_BODY})({addresses})")
+}
+
+const HIDE_BOXES_BODY: &str = "function(list){var d=document,gone=new Set(list),rules=new Set;try{\
+function is(a){return gone.has((a||'').split('#')[0]);}\
+d.querySelectorAll('img[src],iframe[src]').forEach(function(e){\
+if((is(e.src)||is(e.currentSrc))&&!e.naturalWidth)rules.add(e.localName+'[src='+CSS.escape(e.getAttribute('src'))+']{display:none!important}');});\
+if(!rules.size)return;\
+var s=[].slice.call(d.adoptedStyleSheets).filter(function(s){var r=s.cssRules[0];return r&&r.selectorText==='mb-boxes';})[0],old=s;\
+if(!s){s=new CSSStyleSheet;s.insertRule('mb-boxes{}');}\
+rules.forEach(function(r){s.insertRule(r,s.cssRules.length);});\
+if(!old)d.adoptedStyleSheets=[].slice.call(d.adoptedStyleSheets).concat([s]);}catch(_){}}";
+
 /// The answer of [`hide`].
 #[derive(Debug, Default, PartialEq)]
 pub struct Hidden {
