@@ -93,10 +93,15 @@ impl Browser {
             next.adblock.lists_version = version;
         }
         next.adblock.lists_missing = checked.missing;
-        self.lists.failures = if next.adblock.lists_missing.is_empty() { 0 } else { self.lists.failures + 1 };
         self.take_config(next, true);
-        self.plan_lists(Duration::ZERO);
+        self.after_lists();
         self.tell_lists(Some(result));
+    }
+
+    /// The lists were asked for, by this window or by another: plan the next time.
+    pub(super) fn after_lists(&mut self) {
+        self.lists.failures = if self.config.adblock.lists_missing.is_empty() { 0 } else { self.lists.failures + 1 };
+        self.plan_lists(Duration::ZERO);
         self.overlay.data_changed(PanelKind::Shield);
     }
 

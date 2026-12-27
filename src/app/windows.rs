@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use super::{Browser, UserEvent, session_of};
+use crate::adblock::AdBlockConfig;
 use crate::config::{Config, Session};
 use crate::storage::StorageEvent;
 use crate::userscripts::UserScriptRule;
@@ -119,7 +120,12 @@ impl Browser {
     pub fn on_news(&mut self, news: News) {
         match news {
             News::Settings(config) => {
+                let asked = |blocker: &AdBlockConfig| (blocker.lists_checked, blocker.lists_missing.clone());
+                let lists_came = asked(&config.adblock) != asked(&self.config.adblock);
                 self.take_config(*config, false);
+                if lists_came {
+                    self.after_lists();
+                }
                 self.tell_lists(None);
             }
             News::Scripts(rules) => self.userscripts.rules = rules,

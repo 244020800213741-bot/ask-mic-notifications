@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::io::{Error, Read};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -187,46 +188,52 @@ fn check_lists(sources: &[(&str, String)], only: Option<&[String]>, file: &Path)
     let mut copies = read_copies(file);
     let mut checked = Checked::default();
     let mut answered = false;
-    let mut lists = Vec::with_capacity(sources.len());
     let mut new = Vec::new();
     for (id, url) in sources {
         let copy = copies.remove(*id);
         let kept = copy.is_some();
         let missing = |reason| MissingList { id: id.to_string(), reason, kept };
-        let not_now = kept && only.is_some_and(|only| !only.iter().any(|one| one == id));
-        let list = match if not_now { Ok(None) } else { fetch(&agent, url, copy.as_ref()) } {
+        if kept && only.is_some_and(|only| !only.iter().any(|one| one == id)) {
+            continue;
+        }
+        match fetch(&agent, url, copy.as_ref()) {
             Ok(list) => {
-                answered |= !not_now;
-                if list.is_some() {
-                    new.push(missing(Reason::Disk));
-                }
-                list.or(copy)
+                answered = true;
+                new.extend(list.map(|list| (*id, list, missing(Reason::Disk))));
             }
             Err((reason, said)) => {
                 tracing::warn!("the filter list {id} didn't come: {said}");
                 checked.missing.push(missing(reason));
-                copy
             }
-        };
-        lists.extend(list.map(|list| (*id, list)));
+        }
     }
     checked.all = only.is_none() && answered;
     if !new.is_empty() {
-        let text = write_lists(&lists);
-        let written = if text.len() as u64 > MAX_FILE_BYTES {
-            Err(Error::other("too big"))
-        } else {
-            adblock::write_bytes_atomic(file, text.as_bytes())
-        };
-        match written {
-            Ok(()) => checked.version = Some(adblock::fingerprint(&text)),
+        let (lists, mut lost): (Vec<_>, Vec<_>) = new.into_iter().map(|(id, list, lost)| ((id, list), lost)).unzip();
+        match save(sources, lists, file) {
+            Ok(text) => checked.version = Some(adblock::fingerprint(&text)),
             Err(e) => {
                 tracing::warn!("the filter lists could not be saved: {e}");
-                checked.missing.append(&mut new);
+                checked.missing.append(&mut lost);
             }
         }
     }
     checked
+}
+
+/// Put new lists in the file. The others stay as they are in it by now: two windows can ask at the
+/// same time, and what one of them wrote is not undone by the other.
+fn save(sources: &[(&str, String)], new: Vec<(&str, List)>, file: &Path) -> std::io::Result<String> {
+    static WRITES: Mutex<()> = Mutex::new(());
+    let _alone = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut lists = read_copies(file);
+    lists.extend(new.into_iter().map(|(id, list)| (id.to_string(), list)));
+    let lists: Vec<_> = sources.iter().filter_map(|(id, _)| Some((*id, lists.remove(*id)?))).collect();
+    let text = write_lists(&lists);
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(Error::other("too big"));
+    }
+    adblock::write_bytes_atomic(file, text.as_bytes()).map(|()| text)
 }
 
 /// A list as it is in the file.
@@ -367,7 +374,7 @@ fn is_ours(condition: &str) -> bool {
 mod tests {
     use std::io::Write;
     use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use super::*;
 
@@ -551,6 +558,21 @@ mod tests {
         let full = check_lists(&lists[..1], None, &folder_in_the_way);
         assert_eq!(full.missing, [missing("one", Reason::Disk, false)]);
         assert_eq!(full.version, None);
+    }
+
+    #[test]
+    fn two_windows_that_ask_at_once_keep_the_lists_of_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lists.txt");
+        let sources = ["a", "b"].map(|id| (id, String::new()));
+        let copy = |rules: &str| List { tag: "\"1\"".into(), rules: format!("{rules}\n") };
+        save(&sources, vec![("a", copy("||old.test^")), ("b", copy("||old.test^"))], &file).unwrap();
+        std::thread::scope(|windows| {
+            windows.spawn(|| save(&sources, vec![("a", copy("||new-a.test^"))], &file).unwrap());
+            windows.spawn(|| save(&sources, vec![("b", copy("||new-b.test^"))], &file).unwrap());
+        });
+        let lists = read_copies(&file);
+        assert_eq!((&lists["a"], &lists["b"]), (&copy("||new-a.test^"), &copy("||new-b.test^")));
     }
 
     /// The file of the versions until 1.0-b7.1 has no tags.
