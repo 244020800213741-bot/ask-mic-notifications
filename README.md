@@ -362,7 +362,7 @@ No. On the websites of the Chrome Web Store and of Edge Add-ons, the button that
 That happens only with *Warn about dangerous sites and downloads* on: Microsoft SmartScreen doesn't know the file. Keep it if you trust where it comes from.
 
 **Another program says that Gunwale uses 700 MB with a few tabs. The page here says less.**
-Both can be right: they count different things. See [four real websites](#four-real-websites-in-four-browsers).
+There are two reasons, and both happen. Programs count memory in different ways: the same four tabs are `302`, `706` or `807 MB`. And real use needs more than a fresh start: in our longest session those tabs held up to `705 MB` of RAM, while a YouTube video played in another tab. See [four real websites](#four-real-websites-in-four-browsers) for the numbers and for what to do about it.
 
 ## Build from source
 
