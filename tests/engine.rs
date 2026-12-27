@@ -181,6 +181,9 @@ fn main() {
         println!("engine: skipped, MB_ENGINE_TESTS is not set");
         return;
     }
+    #[cfg(windows)]
+    fall::tell();
+    println!("engine: version {}", wry::webview_version().unwrap_or_default());
     platform::prepare_environment(true, std::path::Path::new(""));
     let event_loop = EventLoopBuilder::<Option<String>>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -1160,5 +1163,55 @@ fn page_menu(window: &Window, view: &WebView, check: &mut dyn FnMut(&str, &str, 
         menu.performActionForItemAtIndex(1);
         NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(2.0));
         check("and copies it", &pasted(), IMAGE);
+    }
+}
+
+/// Says where the program fell, before it does: the runner of GitHub gives only the code.
+#[cfg(windows)]
+mod fall {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AddVectoredExceptionHandler(first: u32, handler: unsafe extern "system" fn(*mut *mut Record) -> i32) -> *mut c_void;
+        fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut *mut c_void, hash: *mut u32) -> u16;
+        fn GetModuleHandleExW(flags: u32, address: *const c_void, module: *mut *mut c_void) -> i32;
+        fn GetModuleFileNameW(module: *mut c_void, name: *mut u16, size: u32) -> u32;
+    }
+    #[repr(C)]
+    struct Record {
+        code: u32,
+        flags: u32,
+        next: *mut Record,
+        address: *mut c_void,
+        count: u32,
+        info: [usize; 15],
+    }
+    fn place(address: *const c_void) -> String {
+        let (mut module, mut name) = (std::ptr::null_mut(), [0u16; 260]);
+        unsafe {
+            if GetModuleHandleExW(6, address, &mut module) == 0 {
+                return format!("{address:p}");
+            }
+            let length = GetModuleFileNameW(module, name.as_mut_ptr(), 260) as usize;
+            let path = String::from_utf16_lossy(&name[..length]);
+            format!("{}+{:#x}", path.rsplit('\\').next().unwrap_or_default(), address as usize - module as usize)
+        }
+    }
+    unsafe extern "system" fn handler(pointers: *mut *mut Record) -> i32 {
+        unsafe {
+            let record = &**pointers;
+            if record.code == 0xc000_0005 {
+                println!("fell at {} ({} {:#x})", place(record.address), record.info[0], record.info[1]);
+                let mut frames = [std::ptr::null_mut(); 40];
+                let count = RtlCaptureStackBackTrace(0, 40, frames.as_mut_ptr(), std::ptr::null_mut());
+                for frame in &frames[..count as usize] {
+                    println!("   {}", place(*frame));
+                }
+            }
+        }
+        0
+    }
+    pub fn tell() {
+        unsafe { AddVectoredExceptionHandler(1, handler) };
     }
 }

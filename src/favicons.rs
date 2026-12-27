@@ -714,7 +714,8 @@ mod tests {
                 } else {
                     "302 Found\r\nLocation: /round\r\nContent-Length: 0\r\n\r\n"
                 };
-                let _ = write!(stream, "HTTP/1.1 {answer}");
+                // Each answer ends its connection. Without saying so, the next request may take it again.
+                let _ = write!(stream, "HTTP/1.1 {}", answer.replacen("\r\n", "\r\nConnection: close\r\n", 1));
             }
         });
         let agent: ureq::Agent = ureq::Agent::config_builder().max_redirects(0).build().into();
