@@ -1412,7 +1412,6 @@ pub fn read_page(view: &WebView, script: &'static str, done: PageText) {
 
 /// More than this is not taken from one page (bytes, as the engine writes them).
 const MOST_OF_A_PAGE: usize = 24 * 1024 * 1024;
-const MOST_LOADED_AGAIN: usize = 4 * 1024 * 1024;
 
 /// The files of one page while they come, one after the other so that no answer is large.
 struct Files {
@@ -1421,8 +1420,6 @@ struct Files {
     left: std::vec::IntoIter<String>,
     found: Vec<(String, String)>,
     bytes: usize,
-    /// How many may still be loaded again.
-    again: usize,
     done: FilesDone,
 }
 
@@ -1445,41 +1442,9 @@ fn next_file(coming: Coming) {
         if let Some(answer) = answer {
             files.bytes += answer.len();
             files.found.push((url, answer));
-        } else if files.again > 0 {
-            files.again -= 1;
-            drop(now);
-            return load_file(coming, url);
         }
         drop(now);
         next_file(coming);
-    });
-}
-
-/// The engine shows it and no longer has the file: from its cache, or from the site.
-fn load_file(coming: Coming, url: String) {
-    let Some((engine, frame)) = coming.borrow().as_ref().map(|f| (f.engine.clone(), f.frame.clone())) else { return };
-    let options = json!({ "disableCache": false, "includeCredentials": false });
-    let ask = json!({ "frameId": frame, "url": url, "options": options });
-    let asked = engine.clone();
-    devtools(&engine, "Network.loadNetworkResource", &ask, move |answer| {
-        let answer = json_of(answer);
-        let good = value_in(&answer, "/resource/httpStatusCode").as_f64() == Some(200.0);
-        let Some(stream) = value_in(&answer, "/resource/stream").as_str().map(str::to_string) else { return next_file(coming) };
-        // One piece is enough: a picture that is larger isn't worth its place.
-        let ask = json!({ "handle": stream, "size": MOST_LOADED_AGAIN });
-        let engine = asked.clone();
-        devtools(&asked, "IO.read", &ask, move |answer| {
-            devtools(&engine, "IO.close", &json!({ "handle": stream }), |_| {});
-            let answer = json_of(answer);
-            let whole = value_in(&answer, "/data").as_str().filter(|data| good && data.len() < MOST_LOADED_AGAIN);
-            if let (Some(data), Some(files)) = (whole, coming.borrow_mut().as_mut()) {
-                let base64 = value_in(&answer, "/base64Encoded").as_bool().unwrap_or_default();
-                let file = json!({ "content": data, "base64Encoded": base64 }).to_string();
-                files.bytes += file.len();
-                files.found.push((url, file));
-            }
-            next_file(coming);
-        });
     });
 }
 
@@ -1489,11 +1454,12 @@ fn no_more_files(coming: &Coming) {
     (files.done)(PageFiles::Answers(files.found));
 }
 
-/// Files that the engine has in its memory or cache. `again`: how many of those that it no longer has
-/// may be loaded once more.
-pub fn page_files(view: &WebView, urls: Vec<String>, again: usize, done: FilesDone) -> Enough {
+/// Files that the engine has in its memory or cache. What it no longer has stays out: a page names any
+/// address it likes, also one of this computer or of the network at home, and asking for it here would
+/// go past the rules of the engine for pages.
+pub fn page_files(view: &WebView, urls: Vec<String>, done: FilesDone) -> Enough {
     let engine: ICoreWebView2 = view.webview();
-    let files = Files { engine: engine.clone(), frame: String::new(), left: urls.into_iter(), found: Vec::new(), bytes: 0, again, done };
+    let files = Files { engine: engine.clone(), frame: String::new(), left: urls.into_iter(), found: Vec::new(), bytes: 0, done };
     let coming: Coming = Rc::new(RefCell::new(Some(files)));
     let enough = Rc::clone(&coming);
     let asked = engine.clone();

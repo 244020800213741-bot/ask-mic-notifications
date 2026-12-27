@@ -693,7 +693,7 @@ fn snapshot(view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
     };
     let wanted = capture.wanted();
     let (tell, told) = std::sync::mpsc::channel();
-    let _enough = platform::page_files(view, wanted.clone(), 0, Box::new(move |files| drop(tell.send(files))));
+    let _enough = platform::page_files(view, wanted.clone(), Box::new(move |files| drop(tell.send(files))));
     let mut files: Option<PageFiles> = None;
     wait_for(Duration::from_secs(10), || {
         files = files.take().or(told.try_recv().ok());

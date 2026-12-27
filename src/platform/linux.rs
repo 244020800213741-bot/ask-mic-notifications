@@ -620,7 +620,7 @@ pub fn read_page(view: &WebView, script: &'static str, done: PageText) {
 }
 
 /// The files of the page as WebKit has them in its memory. It only gives all of them at once.
-pub fn page_files(view: &WebView, _urls: Vec<String>, _again: usize, done: FilesDone) -> Enough {
+pub fn page_files(view: &WebView, _urls: Vec<String>, done: FilesDone) -> Enough {
     let done = Rc::new(Cell::new(Some(done)));
     let enough = Rc::clone(&done);
     view.webview().save(webkit2gtk::SaveMode::Mhtml, gio::Cancellable::NONE, move |archive| {

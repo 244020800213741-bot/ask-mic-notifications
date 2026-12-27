@@ -33,8 +33,6 @@ const SETTLED_AFTER: Duration = Duration::from_secs(4);
 /// Reading a page takes a few hundredths of a second. Nobody may feel them while writing or scrolling.
 const QUIET: Duration = Duration::from_millis(700);
 const TRY_AGAIN: Duration = Duration::from_secs(1);
-/// Files that the engine shows and no longer has: this many are loaded again.
-const LOADED_AGAIN: usize = 24;
 /// For no longer than this: a mouse on an uneven table never rests.
 const WAIT_FOR_QUIET: Duration = Duration::from_secs(20);
 /// A page that doesn't answer.
@@ -383,8 +381,6 @@ impl Browser {
             return library.run(move |lib| lib.abandon(ticket));
         };
         current.ticket = Some(ticket);
-        // A snapshot that nobody asked for never uses the network.
-        let again = if matches!(current.purpose, Purpose::Auto) { 0 } else { LOADED_AGAIN };
         let limit = self.config.time_machine.limit_bytes();
         let send = sender(self);
         let end = {
@@ -412,7 +408,7 @@ impl Browser {
                 }
             });
         };
-        let enough = platform::page_files(view, files, again, Box::new(done));
+        let enough = platform::page_files(view, files, Box::new(done));
         if let Some(current) = self.machine.looks.get_mut(&tab).filter(|l| l.number == look) {
             current.enough = Some(enough);
             current.until = Instant::now() + FILES_LIMIT;
