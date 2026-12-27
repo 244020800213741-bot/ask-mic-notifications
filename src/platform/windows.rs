@@ -2310,7 +2310,7 @@ fn install_accelerator_hook(
     }
 }
 
-unsafe fn extract_cookie_header(list: &ICoreWebView2CookieList) -> Option<String> {
+unsafe fn extract_cookie_header(list: &ICoreWebView2CookieList, from_same_site: bool) -> Option<String> {
     let mut count = 0u32;
     // SAFETY: `list` is a live WebView2 cookie list provided in the completion callback.
     unsafe { list.Count(&mut count) }.ok()?;
@@ -2321,6 +2321,12 @@ unsafe fn extract_cookie_header(list: &ICoreWebView2CookieList) -> Option<String
     for i in 0..count {
         // SAFETY: `i < count` within the live cookie list.
         let Ok(cookie) = (unsafe { list.GetValueAtIndex(i) }) else { continue };
+        let mut kind = COREWEBVIEW2_COOKIE_SAME_SITE_KIND::default();
+        // SAFETY: valid COM cookie object on UI thread.
+        let known = unsafe { cookie.SameSite(&mut kind) }.is_ok();
+        if !from_same_site && (!known || kind == COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT) {
+            continue;
+        }
         let mut raw_name = PWSTR::null();
         let mut raw_val = PWSTR::null();
         // SAFETY: valid COM cookie object on UI thread.
@@ -3052,6 +3058,11 @@ fn attach(
                     }
 
                     let address = HSTRING::from(&uri);
+                    // What a site asked to keep from the links of others (`SameSite=Strict`).
+                    let from_same_site = {
+                        let page = doc_url_dl.borrow();
+                        page.is_empty() || crate::adblock::same_site(&page, &uri)
+                    };
                     request.url = uri;
                     let request = Rc::new(Cell::new(Some(request)));
                     if let Ok(w2) = wv_dl.cast::<ICoreWebView2_2>()
@@ -3060,7 +3071,7 @@ fn attach(
                         let (signal, request) = (Rc::clone(&signal), Rc::clone(&request));
                         let handler = GetCookiesCompletedHandler::create(Box::new(move |_, list| {
                             if let Some(mut request) = request.take() {
-                                request.cookies = list.and_then(|list| extract_cookie_header(&list));
+                                request.cookies = list.and_then(|list| extract_cookie_header(&list, from_same_site));
                                 signal(TabSignal::DownloadRequested(request));
                             }
                             Ok(())

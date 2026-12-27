@@ -32,6 +32,7 @@ use crate::config::DownloadAccelConnections;
 use crate::downloads::{is_taken, unique_path};
 use crate::i18n;
 use crate::outside::{self, UNSAFE};
+use crate::privacy::referrer_for_navigation;
 
 /// Default minimum file size before enabling parallel multi-part segments (2 MiB).
 pub const MIN_MULTIPART_BYTES: u64 = 2 * 1024 * 1024;
@@ -414,10 +415,10 @@ fn apply_common_headers<B>(
         Some(v) => req.header("User-Agent", v),
         None => req.header("User-Agent", &default_user_agent()),
     };
-    if let Some(ref referer) = info.referer
-        && !referer.is_empty()
-    {
-        req = req.header("Referer", referer);
+    // As a browser does by default: another site learns the site of the page and not its address, and
+    // one without encryption learns nothing.
+    if let Some(referer) = info.referer.as_deref().and_then(|r| referrer_for_navigation(r, target_url, true)) {
+        req = req.header("Referer", &referer);
     }
     if let Some(ref cookies) = info.cookies
         && !cookies.is_empty()
@@ -2247,6 +2248,26 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         assert_eq!(cross, None);
+    }
+
+    #[test]
+    fn another_site_does_not_learn_the_address_of_the_page() {
+        let mut req = DownloadRequest::new(
+            1,
+            "https://cdn.test/file.bin".into(),
+            PathBuf::from("out.bin"),
+            false,
+            DownloadAccelConnections::Four,
+        );
+        req.referer = Some("https://app.test/doc?token=XYZ#part".into());
+        let agent = build_agent("");
+        let sent = |to: &str| {
+            let request = apply_common_headers(agent.get(to), &req, to);
+            request.headers_ref().and_then(|h| h.get("referer")).and_then(|v| v.to_str().ok()).map(str::to_string)
+        };
+        assert_eq!(sent("https://app.test/file.bin").as_deref(), Some("https://app.test/doc?token=XYZ"));
+        assert_eq!(sent("https://cdn.test/file.bin").as_deref(), Some("https://app.test/"));
+        assert_eq!(sent("http://cdn.test/file.bin"), None);
     }
 
     #[test]
