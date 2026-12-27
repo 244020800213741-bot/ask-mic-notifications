@@ -125,6 +125,8 @@ pub enum DownloaderEvent {
 #[derive(Clone, Debug)]
 pub struct DownloadControl {
     paused: Arc<AtomicBool>,
+    /// How many times it was paused: one that is over already counts for a server that hung up meanwhile.
+    pauses: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
     gate: Arc<(Mutex<()>, Condvar)>,
     /// The unfinished file, while there is one.
@@ -141,6 +143,7 @@ impl DownloadControl {
     pub fn new() -> Self {
         Self {
             paused: Arc::new(AtomicBool::new(false)),
+            pauses: Arc::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
             gate: Arc::new((Mutex::new(()), Condvar::new())),
             part: Arc::default(),
@@ -148,6 +151,7 @@ impl DownloadControl {
     }
 
     pub fn pause(&self) {
+        self.pauses.fetch_add(1, Ordering::SeqCst);
         self.paused.store(true, Ordering::SeqCst);
     }
 
@@ -1115,7 +1119,7 @@ fn run_single_stream(
     let mut last_emit = Instant::now() - PROGRESS_INTERVAL;
     let mut attempt = 0usize;
     // Paused with the connection open, because the server can't go on from the middle. It may close it.
-    let mut rested = false;
+    let mut pauses = control.pauses.load(Ordering::SeqCst);
 
     loop {
         if !control.wait_if_paused() {
@@ -1225,7 +1229,6 @@ fn run_single_stream(
                 if !control.wait_if_paused() {
                     return cancelled();
                 }
-                rested = true;
             }
 
             match reader.read(&mut buf) {
@@ -1263,8 +1266,8 @@ fn run_single_stream(
         // Without a length, the end of the connection looks like the end of the file.
         let has_end = total.is_some() || res.headers().contains_key("transfer-encoding");
         // The pause can also come while this waits for the server.
-        let rested = std::mem::take(&mut rested) || control.is_paused();
-        if rested && (stream_err.is_some() || !has_end || total.is_some_and(|t| received < t)) {
+        let before = std::mem::replace(&mut pauses, control.pauses.load(Ordering::SeqCst));
+        if before != pauses && (stream_err.is_some() || !has_end || total.is_some_and(|t| received < t)) {
             tracing::debug!("download {}: the server did not wait, from the start again", request.id);
             received = 0;
             file.set_len(0).map_err(|e| format!("truncate part file: {e}"))?;
@@ -1404,7 +1407,9 @@ mod tests {
     #[test]
     fn a_pause_that_the_server_does_not_wait_for_costs_a_new_start() {
         // At once, or when the download waits for more already.
-        for (with_length, pause_after) in [(true, 0), (false, 0), (true, 300), (false, 300)] {
+        for (with_length, pause_after, rests) in
+            [(true, 0, 1200), (false, 0, 1200), (true, 300, 1200), (false, 300, 1200), (true, 300, 0)]
+        {
             let payload = deterministic_payload(300_000);
             let was_paused = Arc::new(AtomicBool::new(false));
             let (addr, answers) = impatient_server(payload.clone(), with_length, Arc::clone(&was_paused));
@@ -1428,7 +1433,7 @@ mod tests {
                             std::thread::sleep(Duration::from_millis(pause_after));
                             control.pause();
                             was_paused.store(true, Ordering::SeqCst);
-                            std::thread::sleep(Duration::from_millis(1200));
+                            std::thread::sleep(Duration::from_millis(rests));
                             control.resume();
                         });
                     }
