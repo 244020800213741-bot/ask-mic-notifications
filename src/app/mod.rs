@@ -1641,6 +1641,7 @@ impl Browser {
         let owner = Rc::clone(owner);
         let blocker = Rc::clone(&self.adblock);
         let filter = Rc::clone(&self.adblock);
+        let let_go = Rc::clone(&self.adblock);
         let rules = Rc::clone(&self.adblock);
         let priv_ref = Rc::clone(&self.shared_privacy);
         TabHooks {
@@ -1651,6 +1652,7 @@ impl Browser {
             block: Rc::new(move |url, page, kind| blocker.check_now(url, page, kind)),
             when_rules_ready: Rc::new(move |answer| rules.when_loaded(answer)),
             filter_active: Rc::new(move |page| !filter.is_inactive_on(page)),
+            opens_windows: Rc::new(move |page| let_go.is_let_go(page)),
             privacy_policy: Rc::new(move || request_policy(&priv_ref.borrow())),
             text: self.views.text(),
             security_warnings: self.engine_switches.smart_screen,

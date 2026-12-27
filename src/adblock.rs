@@ -1872,12 +1872,15 @@ impl AdBlocker {
         host_of(page_url)
     }
 
-    /// True when the blocker does nothing on `page_url` (off, paused there, or
-    /// within a one-time temporary host bypass window).
+    /// True when the blocker does nothing on `page_url` (off, or [let go](Self::is_let_go) there).
     pub fn is_inactive_on(&self, page_url: &str) -> bool {
-        if !self.config.borrow().enabled {
-            return true;
-        }
+        !self.config.borrow().enabled || self.is_let_go(page_url)
+    }
+
+    /// True when the person lets `page_url` do as it likes: the blocker is paused there, or within a
+    /// one-time temporary host bypass window. It may open windows by itself then, and only then: that
+    /// a site needs a click for one doesn't depend on whether ads are blocked.
+    pub fn is_let_go(&self, page_url: &str) -> bool {
         if self.is_temporarily_allowed(page_url) {
             return true;
         }

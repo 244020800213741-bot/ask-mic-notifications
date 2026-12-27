@@ -353,6 +353,10 @@ const LINK_CLICK_SCRIPT: &str = r#"
 /// Part of [`shortcut_script`] where the program doesn't see the clicks and keys of a page
 /// (`platform::SEES_INPUT`): the page tells, at most once in [`TOLD_EVERY`]. Scrolling counts only
 /// `until` that time (Unix milliseconds): after it no update restarts the browser by itself any more.
+/// A page isn't told of a click in one of its frames, only that the frame gets the focus. That counts
+/// too: a click on Google's button, which is a frame, lets the page around it open the window to sign
+/// in. The next click there moves no focus, so the pointer that comes back to the frame counts. The
+/// pointer alone doesn't: many pages load with a frame under it.
 fn used_script(until: u64) -> String {
     format!(
         r#"
@@ -368,9 +372,16 @@ fn used_script(until: u64) -> String {
   function scrolled(e) {{
     if (now() < {until}) used(e); else off("wheel", scrolled, how);
   }}
+  function framed(e) {{
+    var into = document.activeElement;
+    while (into && into.shadowRoot && into.shadowRoot.activeElement) into = into.shadowRoot.activeElement;
+    if (into && into.tagName === "IFRAME" && (e.type === "blur" || e.composedPath()[0] === into)) used(e);
+  }}
   on("pointerdown", used, how);
   on("keydown", used, how);
   on("click", used, how);
+  on("pointerover", framed, how);
+  on("blur", framed, how);
   if (now() < {until}) on("wheel", scrolled, how);"#,
         every = TOLD_EVERY.as_millis()
     )
@@ -1833,6 +1844,7 @@ mod tests {
         assert!(s.contains("isTrusted"));
         assert!(s.contains("window.opener"), "popups get no shortcuts");
         assert_eq!(s.contains("pageUsed"), !platform::SEES_INPUT);
+        assert_eq!(s.contains(r#""IFRAME""#), !platform::SEES_INPUT, "a click in a frame can open a window of the page");
     }
 
     #[test]

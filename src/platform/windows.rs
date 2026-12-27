@@ -2507,7 +2507,7 @@ thread_local! {
 /// off in WebView2, which leaves it to the program: a page could open tabs without end. `wry` doesn't
 /// tell, but it answers the engine in a later turn of the event loop, when this is known.
 pub fn gesture_for(url: &str) -> Gesture {
-    let told = WINDOWS_ASKED.with_borrow_mut(|all| Some(all.swap_remove(all.iter().position(|(one, _)| one == url)?)));
+    let told = WINDOWS_ASKED.with_borrow_mut(|all| Some(all.remove(all.iter().position(|(one, _)| one == url)?)));
     told.map_or(Gesture::Seen, |(_, gesture)| gesture)
 }
 
@@ -2716,7 +2716,7 @@ fn attach(
         )?;
 
         {
-            let (filter_active, doc_url) = (Rc::clone(&hooks.filter_active), Rc::clone(&current_doc_url));
+            let (opens_windows, doc_url) = (Rc::clone(&hooks.opens_windows), Rc::clone(&current_doc_url));
             webview.add_NewWindowRequested(
                 &NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
                     let (Some(sender), Some(args)) = (sender, args) else { return Ok(()) };
@@ -2724,10 +2724,11 @@ fn attach(
                     args.IsUserInitiated(&mut by_person)?;
                     args.Uri(&mut uri)?;
                     let uri = take_pwstr(uri);
-                    if filter_active(&page_of(&sender, &doc_url)) {
+                    if !opens_windows(&page_of(&sender, &doc_url)) {
                         let gesture = match by_person.as_bool() {
                             false => Gesture::None,
-                            true if is_from_main_frame(&args).unwrap_or(false) => Gesture::InPage,
+                            // Also when nobody can say: a script of ours may be behind it.
+                            true if is_from_main_frame(&args).unwrap_or(true) => Gesture::InPage,
                             true => Gesture::Seen,
                         };
                         WINDOWS_ASKED.with_borrow_mut(|all| all.push((uri, gesture)));

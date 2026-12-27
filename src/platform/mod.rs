@@ -527,6 +527,8 @@ pub struct TabHooks {
     pub when_rules_ready: WaitFn,
     /// Should the content filter be active on this page URL?
     pub filter_active: Rc<dyn Fn(&str) -> bool>,
+    /// Windows: may this page open windows without a click or a key of the person?
+    pub opens_windows: Rc<dyn Fn(&str) -> bool>,
     /// Current live privacy request/permission policy.
     pub privacy_policy: Rc<dyn Fn() -> PrivacyRequestPolicy>,
     /// Interface text by locale key, for native dialogs.
