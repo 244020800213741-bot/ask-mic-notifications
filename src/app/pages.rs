@@ -1005,6 +1005,7 @@ impl Browser {
 
     /// The stored list gets a download that starts. A private window has no list.
     fn store_start(&self, id: u64) {
+        self.note_private_parts();
         if self.storage_policy.allows_download_history_write()
             && let Some(item) = self.downloads.borrow().get(id)
         {
@@ -1019,11 +1020,19 @@ impl Browser {
 
     /// The stored list learns how a download ended.
     fn store_end(&self, id: u64) {
+        self.note_private_parts();
         if self.storage_policy.allows_download_history_write()
             && let Some(item) = self.downloads.borrow().get(id).filter(|d| !downloads::is_running(d))
             && let Some(db) = item.db_id
         {
             self.store_download(finish_job(db, item));
+        }
+    }
+
+    /// What a private window that is killed leaves in the downloads folder: the next start takes it away.
+    fn note_private_parts(&self) {
+        if let Some(profile) = &self.private_profile {
+            profile.note_parts(&self.downloads.borrow().parts());
         }
     }
 

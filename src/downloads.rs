@@ -446,6 +446,11 @@ impl Downloads {
         RESERVED_NAMES.with_borrow(|names| unique_path(dir, &name, taken, names))
     }
 
+    /// The unfinished files of the downloads that run.
+    pub fn parts(&self) -> Vec<PathBuf> {
+        self.items.iter().filter(|d| is_running(d)).map(|d| part_path_for(&d.path)).collect()
+    }
+
     /// The window closes, and what still runs in it ends: other windows may have the names.
     pub fn release_names(&self) {
         self.items.iter().filter(|d| is_running(d)).for_each(|d| release(&d.path));
@@ -1074,6 +1079,7 @@ mod tests {
         assert_eq!(path, named("setup.exe"), "it is free again");
         a.finish(first, false, None);
         assert_eq!(chosen(&mut a, "setup.exe"), named("setup (2).exe"), "the end of the old one comes late");
+        assert_eq!(b.parts(), [named("setup.exe.gwpart"), named("setup (1).exe.gwpart")]);
         b.finish(again, false, None);
         assert_eq!(chosen(&mut a, "setup.exe"), named("setup.exe"));
         b.release_names();
