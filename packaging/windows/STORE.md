@@ -18,6 +18,7 @@ To try it, turn on Developer Mode in Windows, run the `Add-AppxPackage -Register
 - Settings > About says that the Store manages the updates.
 - Windows offers the browser in Settings > Default apps, and a link from another program opens in it.
 - "Start with Windows" turns on and off, also from the Task Manager.
+- The Time Machine saves a page, shows it again after a restart, and an export lands in the downloads folder.
 - The profile is in `%LOCALAPPDATA%\Packages\AbstraktAgencia.Gunwale_*\LocalState`.
 
 The Windows App Certification Kit (part of the SDK) runs the technical checks of the Store beforehand.
