@@ -772,16 +772,22 @@ impl Browser {
         self.chrome_dirty = true;
     }
 
-    /// The popover is done with the bookmark of `url`. Only the page on screen can get a new one.
-    pub(super) fn save_bookmark(&mut self, url: &str, title: &str) {
+    /// The popover is done with the bookmark of `url`. Only the page on screen can get a new one. With an
+    /// address, the popover stays open until it is one that can be saved.
+    pub(super) fn save_bookmark(&mut self, url: &str, title: &str, address: Option<&str>) {
         if self.is_private() {
             return;
         }
-        let title = title.trim();
-        if self.bookmark_urls.contains(url) {
-            self.rename_bookmark(url, title);
-        } else if self.tabs.active().is_some_and(|t| t.url == url && is_web(url)) {
-            self.add_bookmark(url, if title.is_empty() { url } else { title });
+        if !self.bookmark_urls.contains(url) && self.tabs.active().is_some_and(|t| t.url == url && is_web(url)) {
+            self.add_bookmark(url, if title.trim().is_empty() { url } else { title.trim() });
+        }
+        match self.rename_bookmark(url, title, address) {
+            Ok(()) if address.is_some() => {
+                self.hide_overlay();
+                self.focus_active();
+            }
+            Ok(()) => {}
+            Err(text) => self.views.eval_overlay(&format!("window.ov && window.ov.addressRefused({});", json!(text))),
         }
     }
 
@@ -820,19 +826,31 @@ impl Browser {
         }
     }
 
-    pub(super) fn rename_bookmark(&mut self, url: &str, title: &str) {
+    /// Give a bookmark another name, and another address if there is one. The error is the text to show.
+    pub(super) fn rename_bookmark(&mut self, url: &str, title: &str, address: Option<&str>) -> Result<(), String> {
         if self.is_private() {
-            return;
+            return Ok(());
         }
-        let title = title.trim();
-        if title.is_empty() {
-            return;
+        let refused = |key| Err(crate::i18n::t(&self.config.language, key));
+        let Some(address) = navigation::edited_address(address.unwrap_or(url), url) else {
+            return refused("newtab.invalidUrl");
+        };
+        if address != url && self.bookmark_urls.contains(&address) {
+            return refused("bookmarks.addressTaken");
         }
-        self.storage.send(Job::RenameBookmark { url: url.to_string(), title: title.to_string() });
-        if let Some(b) = self.bookmarks.iter_mut().find(|b| b.url == url) {
-            b.title = title.to_string();
+        let Some(b) = self.bookmarks.iter_mut().find(|b| b.url == url) else { return Ok(()) };
+        if !title.trim().is_empty() {
+            b.title = title.trim().to_string();
         }
+        if address != url {
+            b.url.clone_from(&address);
+            b.favicon = crate::favicons::origin_of(&address).and_then(|o| self.favicon_keys.get(&o).cloned());
+            self.bookmark_urls.remove(url);
+            self.bookmark_urls.insert(address.clone());
+        }
+        self.storage.send(Job::RenameBookmark { url: url.to_string(), title: b.title.clone(), address });
         self.chrome_dirty = true;
+        Ok(())
     }
 
     pub(super) fn remove_bookmark(&mut self, url: &str) {

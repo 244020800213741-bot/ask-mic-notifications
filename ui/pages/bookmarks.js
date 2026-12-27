@@ -20,7 +20,8 @@
   var folders = [];
   var activeFolder = "all"; // "all" | "toolbar" | "unfiled" | numeric folder id
   var text = "";
-  var editing = null; // url of the bookmark being renamed
+  var editing = null; // url of the bookmark being edited
+  var refuseAddress = null; // says in its row why the new address was not saved
   var editingFolderId = null;
   var counts = null; // bookmarks per folder, kept from the last unfiltered list
   var loaded = false;
@@ -325,8 +326,11 @@
     input.type = "text";
     input.spellcheck = false;
     input.value = bookmark.title || "";
-    input.setAttribute("aria-label", MB.t("bookmarks.rename"));
-    item.appendChild(input);
+    input.setAttribute("aria-label", MB.t("bookmarks.name"));
+    var fields = el("div", "edit-fields");
+    var address = addressField(bookmark.url, fields);
+    fields.prepend(input);
+    item.appendChild(fields);
 
     var cancel = L.button("btn ghost", MB.t("bookmarks.cancel"), function () {
       editing = null;
@@ -339,6 +343,11 @@
 
     item.addEventListener("submit", function (e) {
       e.preventDefault();
+      if (address.value.trim() !== bookmark.url) {
+        // The row closes when the answer says that the address was saved.
+        MB.send({ cmd: "renameBookmark", url: bookmark.url, title: input.value, address: address.value });
+        return;
+      }
       var title = input.value.trim();
       if (title) {
         MB.send({ cmd: "renameBookmark", url: bookmark.url, title: title });
@@ -355,11 +364,40 @@
         renderList();
       }
     });
+    address.addEventListener("keydown", function (e) {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      cancel.click();
+    });
     setTimeout(function () {
       input.focus();
       input.select();
     }, 0);
     return item;
+  }
+
+  function addressField(url, fields) {
+    var address = el("input", "field");
+    address.type = "text";
+    address.inputMode = "url";
+    address.spellcheck = false;
+    address.maxLength = 16384;
+    address.value = url;
+    address.setAttribute("aria-label", MB.t("bookmarks.address"));
+    var error = el("p", "field-error");
+    error.setAttribute("role", "alert");
+    refuseAddress = function (text) {
+      error.textContent = text;
+      address.classList.toggle("invalid", !!text);
+      if (text) {
+        address.setAttribute("aria-invalid", "true");
+        address.focus();
+      } else address.removeAttribute("aria-invalid");
+    };
+    address.addEventListener("input", function () { refuseAddress(""); });
+    fields.append(address, error);
+    return address;
   }
 
   function row(bookmark, selectTemplate) {
@@ -428,6 +466,11 @@
         }
         render();
       }
+    } else if (msg.type === "bookmarkEdited" && editing) {
+      if (msg.error) return refuseAddress(msg.error);
+      editing = null;
+      requestFolders();
+      request();
     } else if (msg.type === "bookmarks") {
       var nextItems = Array.isArray(msg.items) ? msg.items : [];
       var nextFolders = Array.isArray(msg.folders) ? msg.folders : folders;

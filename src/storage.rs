@@ -674,8 +674,11 @@ impl Store {
         self.conn.query_row("SELECT id FROM bookmarks WHERE url = ?1", params![url], |r| r.get(0)).ok()
     }
 
-    pub fn rename_bookmark(&self, url: &str, title: &str) -> rusqlite::Result<bool> {
-        Ok(self.conn.execute("UPDATE bookmarks SET title = ?2 WHERE url = ?1", params![url, title])? > 0)
+    /// Rename the bookmark of `url` and move it to `address`. It keeps its folder and its place. Another
+    /// bookmark that has the address already stays, and this one doesn't change.
+    pub fn rename_bookmark(&self, url: &str, title: &str, address: &str) -> rusqlite::Result<bool> {
+        let sql = "UPDATE bookmarks SET title = ?2, url = ?3 WHERE url = ?1";
+        Ok(self.conn.execute(sql, params![url, title, address])? > 0)
     }
 
     pub fn remove_bookmark(&self, url: &str) -> rusqlite::Result<bool> {
@@ -1945,9 +1948,11 @@ pub enum Job {
         url: String,
         title: String,
     },
+    /// A new name, and a new address unless it is the same.
     RenameBookmark {
         url: String,
         title: String,
+        address: String,
     },
     RemoveBookmark {
         url: String,
@@ -2216,9 +2221,11 @@ fn handle(
             store.add_bookmark(&url, &title, now)?;
             sink(StorageEvent { tag: 0, answer: Answer::BookmarksChanged });
         }
-        Job::RenameBookmark { url, title } => {
-            store.rename_bookmark(&url, &title)?;
+        Job::RenameBookmark { url, title, address } => {
+            // Also after a failure: the lists in memory have the new address already.
+            let done = store.rename_bookmark(&url, &title, &address);
             sink(StorageEvent { tag: 0, answer: Answer::BookmarksChanged });
+            done?;
         }
         Job::RemoveBookmark { url } => {
             store.remove_bookmark(&url)?;
@@ -2610,10 +2617,16 @@ mod tests {
         assert!(!s.add_bookmark("https://a.com/", "A again", 2).unwrap(), "no duplicates");
         assert!(s.add_bookmark("https://b.com/", "", 3).unwrap());
         s.set_title("https://b.com/", "Bee").unwrap();
-        assert!(s.rename_bookmark("https://a.com/", "Alpha").unwrap());
+        assert!(s.rename_bookmark("https://a.com/", "Alpha", "https://a.com/").unwrap());
         let all = s.bookmarks("").unwrap();
         assert_eq!(all.iter().map(|b| b.title.as_str()).collect::<Vec<_>>(), vec!["Alpha", "Bee"]);
         assert_eq!(s.bookmarks("bee").unwrap().len(), 1);
+        assert!(s.rename_bookmark("https://a.com/", "Lost", "https://b.com/").is_err(), "that address is taken");
+        assert_eq!(s.bookmarks("").unwrap(), all, "both are still there");
+        assert!(s.rename_bookmark("https://a.com/", "Moved", "https://c.com/").unwrap());
+        let moved = s.bookmarks("").unwrap().into_iter().map(|b| (b.url, b.title)).collect::<Vec<_>>();
+        assert_eq!(moved[0], ("https://c.com/".into(), "Moved".into()), "in the same place");
+        assert!(s.rename_bookmark("https://c.com/", "Alpha", "https://a.com/").unwrap());
         assert!(s.is_bookmarked("https://a.com/").unwrap());
         assert!(s.remove_bookmark("https://a.com/").unwrap());
         assert!(!s.is_bookmarked("https://a.com/").unwrap());

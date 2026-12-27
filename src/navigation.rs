@@ -226,6 +226,16 @@ pub fn is_valid_custom_template(template: &str) -> bool {
     matches!(Url::parse(&probe), Ok(u) if matches!(u.scheme(), "http" | "https") && u.host().is_some())
 }
 
+/// The address of a bookmark after a person edited it, or `None` when the browser couldn't open it.
+/// Text that wasn't touched stays as it was saved.
+pub fn edited_address(text: &str, saved: &str) -> Option<String> {
+    let text = text.trim();
+    if text == saved {
+        return Some(saved.to_string());
+    }
+    normalize_url(text).filter(|url| ["http://", "https://", "file://"].iter().any(|scheme| url.starts_with(scheme)))
+}
+
 /// If `text` looks like a URL, return it normalised (with a scheme).
 pub fn normalize_url(text: &str) -> Option<String> {
     let text = text.trim();
@@ -632,5 +642,20 @@ mod tests {
         assert_eq!(whole_address(shown, &long), long);
         assert_eq!(whole_address("https://b.example/", &long), "https://b.example/");
         assert_eq!(whole_address("https://a.example/", "https://a.example/page"), "https://a.example/");
+    }
+
+    #[test]
+    fn an_edited_bookmark_keeps_only_addresses_that_open() {
+        let saved = "https://me:secret@a.test/Path";
+        let edited = |text| edited_address(text, saved);
+        assert_eq!(edited(" https://me:secret@a.test/Path ").as_deref(), Some(saved), "nothing changed");
+        assert_eq!(edited("B.test/New?q=1").as_deref(), Some("https://b.test/New?q=1"));
+        assert_eq!(edited("https://me:other@a.test/").as_deref(), Some("https://me:other@a.test/"));
+        assert_eq!(edited("localhost:8080").as_deref(), Some("http://localhost:8080/"));
+        let internal = format!("{PROTOCOL_SCHEME}://settings");
+        for bad in ["", "  ", "two words", "javascript:alert(1)", "data:text/html,x", "about:blank", "https://", &internal] {
+            assert_eq!(edited(bad), None, "{bad}");
+        }
+        assert_eq!(edited_address("javascript:x", "javascript:x").as_deref(), Some("javascript:x"), "an old one can be renamed");
     }
 }

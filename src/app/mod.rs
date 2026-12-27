@@ -3297,7 +3297,7 @@ impl Browser {
                     self.views.focus_tab(id);
                 }
             }
-            IpcMessage::SaveBookmark { url, title } => self.save_bookmark(&url, &title),
+            IpcMessage::SaveBookmark { url, title, address } => self.save_bookmark(&url, &title, address.as_deref()),
             IpcMessage::RemoveBookmark { url } => {
                 self.remove_bookmark(&url);
                 if source == Source::Overlay {
@@ -3592,7 +3592,12 @@ impl Browser {
             IpcMessage::RenameBookmarkFolder { id, name } => self.rename_bookmark_folder(id, &name),
             IpcMessage::DeleteBookmarkFolder { id } => self.delete_bookmark_folder(id),
             IpcMessage::MoveBookmarkToFolder { url, folder_id } => self.move_bookmark_to_folder(&url, folder_id),
-            IpcMessage::RenameBookmark { url, title } => self.rename_bookmark(&url, &title),
+            IpcMessage::RenameBookmark { url, title, address } => {
+                let error = self.rename_bookmark(&url, &title, address.as_deref()).err();
+                if let Some(id) = source_tab {
+                    self.send_to_page(id, cap, &serde_json::json!({ "type": "bookmarkEdited", "error": error }));
+                }
+            }
             IpcMessage::GetDownloads => {
                 if let Some(id) = source_tab {
                     if self.is_private() {

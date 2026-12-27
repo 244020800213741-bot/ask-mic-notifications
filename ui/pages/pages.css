@@ -692,6 +692,28 @@ select.field option,
   flex: 1;
 }
 
+.edit-fields {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.list-row.editing .edit-fields .field {
+  flex: none;
+}
+
+.field-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--text-sm);
+}
+
+.field-error:empty {
+  display: none;
+}
+
 .row-main {
   min-width: 0;
   flex: 1;

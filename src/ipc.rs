@@ -547,10 +547,13 @@ pub enum IpcMessage {
         forward: bool,
     },
     FindClose,
-    /// Bookmark popover: save (add or rename) a bookmark.
+    /// Bookmark popover: save (add or rename) a bookmark. `address` is the new address, and only comes
+    /// when the person is done: a popover that lost the keyboard may have half of one.
     SaveBookmark {
         url: String,
         title: String,
+        #[serde(default)]
+        address: Option<String>,
     },
     /// Blocker popover: pause or resume the blocker on the active site.
     SetSitePaused {
@@ -733,6 +736,8 @@ pub enum IpcMessage {
     RenameBookmark {
         url: String,
         title: String,
+        #[serde(default)]
+        address: Option<String>,
     },
     /// Also used by the bookmark popover.
     RemoveBookmark {
@@ -1267,9 +1272,9 @@ mod tests {
             r#"{"cmd":"getHistory","query":"bank"}"#,
             r#"{"cmd":"deleteHistory","url":"https://a.com/"}"#,
             r#"{"cmd":"getBookmarks"}"#,
-            r#"{"cmd":"renameBookmark","url":"https://a.com/","title":"x"}"#,
+            r#"{"cmd":"renameBookmark","url":"https://a.com/","title":"x","address":"https://b.com/"}"#,
             r#"{"cmd":"removeBookmark","url":"https://a.com/"}"#,
-            r#"{"cmd":"saveBookmark","url":"https://a.test/","title":"x"}"#,
+            r#"{"cmd":"saveBookmark","url":"https://a.test/","title":"x","address":"https://b.test/"}"#,
             r#"{"cmd":"getDownloads"}"#,
             r#"{"cmd":"openDownload","id":"s1"}"#,
             r#"{"cmd":"showDownload","id":"d1"}"#,

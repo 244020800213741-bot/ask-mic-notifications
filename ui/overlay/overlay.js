@@ -372,14 +372,33 @@
 
   function renderBookmark(content) {
     var input = textField(content.title);
+    var address = textField(content.address === undefined ? content.url : content.address);
+    address.maxLength = 16384;
+    address.inputMode = "url";
+    var error = el("p", "field-error");
+    error.setAttribute("role", "alert");
+
+    // Rust closes the panel, or says what is wrong with the address.
     function done() {
-      MB.send({ cmd: "saveBookmark", url: content.url, title: input.value });
-      close();
+      MB.send({ cmd: "saveBookmark", url: content.url, title: input.value, address: address.value });
+    }
+    function refuse(text) {
+      error.textContent = text;
+      address.classList.toggle("invalid", !!text);
+      if (text) {
+        address.setAttribute("aria-invalid", "true");
+        address.focus();
+      } else address.removeAttribute("aria-invalid");
     }
     onEnter(input, done);
+    onEnter(address, done);
+    address.addEventListener("input", function () { refuse(""); });
 
-    var label = el("label", "field-label", MB.t("overlay.bookmarkName"));
-    label.appendChild(input);
+    function labelled(key, field) {
+      var label = el("label", "field-label", MB.t(key));
+      label.appendChild(field);
+      return label;
+    }
 
     var actions = el("div", "actions");
     actions.append(
@@ -391,12 +410,13 @@
     );
 
     var body = el("div", "body");
-    body.append(label, actions);
+    body.append(labelled("overlay.bookmarkName", input), labelled("overlay.bookmarkAddress", address), error, actions);
     panel.append(head(icon("star"), MB.t(content.isNew ? "overlay.bookmarkAdded" : "overlay.bookmarkEdit")), body);
     refs = {
       input: input,
       selectAll: true,
-      snapshot: function () { return { title: input.value }; },
+      snapshot: function () { return { title: input.value, address: address.value }; },
+      refuse: refuse,
     };
   }
 
@@ -1437,6 +1457,9 @@
     },
     select: function (index) {
       if (current && refs && current.panel === "suggestions") selectRow(refs.rows, Number(index));
+    },
+    addressRefused: function (text) {
+      if (current && refs && current.panel === "bookmark") refs.refuse(String(text));
     },
     findResult: function (r) {
       if (r && current && refs && current.panel === "find") setFindCount(Number(r.total) || 0, Number(r.current) || 0);
