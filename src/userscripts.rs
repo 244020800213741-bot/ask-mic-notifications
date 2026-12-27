@@ -11,6 +11,8 @@ use std::collections::HashSet;
 use std::io;
 use std::path::Path;
 
+use aes_gcm::aead::OsRng;
+use aes_gcm::aead::rand_core::RngCore;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
@@ -160,6 +162,7 @@ pub fn pattern_matches(pattern: &str, url: &str) -> bool {
         return false;
     };
     let page = Page {
+        is_https: parsed.scheme() == "https",
         host: raw_host.trim_end_matches('.').to_ascii_lowercase(),
         port: parsed.port_or_known_default(),
         path: parsed.path().to_ascii_lowercase(),
@@ -170,6 +173,7 @@ pub fn pattern_matches(pattern: &str, url: &str) -> bool {
 
 /// The parts of an address that patterns look at.
 struct Page {
+    is_https: bool,
     host: String,
     port: Option<u16>,
     path: String,
@@ -178,6 +182,10 @@ struct Page {
 
 fn single_pattern_matches(raw: &str, page: &Page) -> bool {
     let p = raw.trim().to_ascii_lowercase();
+    // A rule for `http://` goes on working where the site has moved to HTTPS, and never the other way.
+    if p.starts_with("https://") && !page.is_https {
+        return false;
+    }
     let p = p
         .strip_prefix("https://")
         .or_else(|| p.strip_prefix("http://"))
@@ -332,13 +340,18 @@ pub fn styles(rules: &[UserScriptRule], url: &str) -> Vec<String> {
 
 /// The scripts of the person for `url`. Each one runs by itself: the engine reads a whole script before
 /// it starts, so a mistake in one would stop everything that comes in the same text.
+///
+/// Brackets in the script of a rule could close ours, and what follows would run without the question
+/// where it is. `break` then stands outside the block with its name, which nobody can guess: that is a
+/// mistake in the text, and the engine runs nothing of it.
 pub fn scripts(rules: &[UserScriptRule], url: &str) -> Vec<String> {
     let Some(elsewhere) = elsewhere(url) else { return Vec::new() };
     rules_for(rules, url)
         .filter(|rule| !rule.js.trim().is_empty())
         .map(|rule| {
+            let end = format!("e{:016x}", OsRng.next_u64());
             format!(
-                "(function(){{\"use strict\";if({elsewhere})return;function r(){{try{{\n{}\n}}catch(e){{console.error({},e);}}}}\
+                "(function(){{\"use strict\";if({elsewhere})return;function r(){{{end}:{{try{{\n{}\n}}catch(e){{console.error({},e);}}break {end};}}}}\
                  if(document.readyState===\"loading\")document.addEventListener(\"DOMContentLoaded\",r,{{once:true}});\
                  else r();}})();",
                 rule.js,
@@ -400,6 +413,11 @@ mod tests {
         assert!(pattern_matches("youtube.com", "https://www.youtube.com/"));
         assert!(!pattern_matches("youtube.com", "https://music.youtube.com/"));
         assert!(!pattern_matches("youtube.com", "https://notyoutube.com/"));
+
+        // Written out, HTTPS is a condition. HTTP is none: most sites have moved since.
+        assert!(pattern_matches("https://bank.example/*", "https://bank.example/a"));
+        assert!(!pattern_matches("https://bank.example/*", "http://bank.example/a"));
+        assert!(pattern_matches("http://bank.example/*", "https://bank.example/a"));
 
         // Path wildcard.
         assert!(pattern_matches("github.com/org/*", "https://github.com/org/repo"));
