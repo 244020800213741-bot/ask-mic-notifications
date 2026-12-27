@@ -121,6 +121,9 @@ const SETTLES_IN: Duration = Duration::from_millis(1500);
 /// From a click that asks for a tab until the engine, or the page itself, opens it.
 const CLICK_OPENS_WITHIN: Duration = Duration::from_secs(1);
 
+/// Pages of another program that load at the same time.
+const LINKS_AT_ONCE: usize = 8;
+
 /// The vault closes after this long without a use, so that its key isn't in memory all day.
 const VAULT_REST: Duration = Duration::from_secs(5 * 60);
 
@@ -1389,9 +1392,14 @@ impl Browser {
         }
     }
 
-    /// Open pages requested by another program, each in its own tab.
+    /// Open pages requested by another program, each in its own tab. Of a long list only the last ones
+    /// load, and the others wait for a click.
     pub fn open_links(&mut self, urls: &[String]) {
-        for url in urls {
+        let (asleep, awake) = urls.split_at(urls.len().saturating_sub(LINKS_AT_ONCE));
+        for url in asleep {
+            self.tabs.open(url, "", Placement::End, false, true, Instant::now());
+        }
+        for url in awake {
             self.open_tab(url, Placement::End);
         }
     }

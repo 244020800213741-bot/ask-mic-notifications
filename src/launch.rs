@@ -27,6 +27,10 @@ const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(750);
 /// Programs answered at the same time.
 const MAX_CONNECTIONS: usize = 8;
+/// How long the other copy may take to read the answer before its connection closes.
+const FAREWELL: Duration = Duration::from_secs(1);
+/// Addresses that one request can open.
+const MAX_ADDRESSES: usize = 100;
 const ACK: &str = "ok";
 
 /// What to show when the browser is opened.
@@ -39,6 +43,19 @@ pub struct LaunchRequest {
     pub app: Option<String>,
     /// Lets the desktop bring the window to the front (Linux launchers).
     pub activation: Option<String>,
+}
+
+impl LaunchRequest {
+    /// The request with only addresses that the browser opens, written as it writes them. Our own pages
+    /// are among them: a program of this person could start the browser with one just as well.
+    pub fn checked(mut self) -> Self {
+        let asked = self.urls.len();
+        self.urls = self.urls.iter().filter_map(|url| navigation::normalize_url(url)).take(MAX_ADDRESSES).collect();
+        if self.urls.len() < asked {
+            tracing::warn!("{} of {asked} addresses were left out", asked - self.urls.len());
+        }
+        self
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -168,7 +185,7 @@ fn hand_over(profile: &Path, request: &LaunchRequest, timeout: Duration) -> bool
     let (done, answer) = mpsc::channel();
     std::thread::spawn(move || {
         let mut reply = String::new();
-        let sent = stream.write_all(line.as_bytes()).and_then(|()| stream.flush());
+        let sent = stream.write_all(line.as_bytes());
         let _ = sent.and_then(|()| BufReader::new(stream).take(16).read_line(&mut reply));
         let _ = done.send(reply.trim() == ACK);
     });
@@ -239,13 +256,12 @@ fn answer(
     on_request: &impl Fn(LaunchRequest, mpsc::Sender<()>),
 ) -> io::Result<()> {
     let line = read_request(&mut stream)?;
-    let mut request: LaunchRequest = serde_json::from_slice(&line)?;
-    request.urls.retain(|url| navigation::normalize_url(url).is_some());
+    let request: LaunchRequest = serde_json::from_slice(&line)?;
     let (handled, wait) = mpsc::channel();
-    on_request(request, handled);
+    on_request(request.checked(), handled);
     if wait.recv().is_ok() {
         writeln!(stream, "{ACK}")?;
-        stream.flush()?;
+        stream.until_read(FAREWELL);
     }
     Ok(())
 }
@@ -344,6 +360,34 @@ mod tests {
         let _more: Vec<_> = (0..MAX_CONNECTIONS).filter_map(|_| platform::connect_instance(dir.path()).ok()).collect();
         assert!(matches!(start(dir.path(), &LaunchRequest::default()), Launch::HandedOver));
         assert!(asked.elapsed() < 4 * REQUEST_TIMEOUT, "{:?}", asked.elapsed());
+    }
+
+    #[test]
+    fn programs_that_never_read_the_answer_do_not_end_the_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let Launch::First(mut first) = start(dir.path(), &LaunchRequest::default()) else { panic!() };
+        first.listen(|_, handled| handled.send(()).unwrap());
+        let _rude: Vec<_> = (0..MAX_CONNECTIONS)
+            .filter_map(|_| {
+                let mut stream = platform::connect_instance(dir.path()).ok()?;
+                stream.write_all(b"{\"urls\":[]}\n").ok()?;
+                Some(stream)
+            })
+            .collect();
+        assert!(hand_over_soon(dir.path()));
+    }
+
+    #[test]
+    fn a_request_has_only_addresses_that_open_and_not_too_many() {
+        let checked = |urls: &[&str]| {
+            let urls = urls.iter().map(ToString::to_string).collect();
+            LaunchRequest { urls, ..Default::default() }.checked().urls
+        };
+        assert_eq!(checked(&["example.com", "javascript:alert(1)", "HTTPS://A.test"]), [
+            "https://example.com/",
+            "https://a.test/"
+        ]);
+        assert_eq!(checked(&["https://a.test/"; 5000]).len(), MAX_ADDRESSES);
     }
 
     #[test]

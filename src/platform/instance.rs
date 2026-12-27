@@ -57,6 +57,9 @@ mod unix {
             self.0.set_read_timeout(Some(limit))?;
             self.0.read(buf)
         }
+
+        /// What was written stays there for the other side, also once this one is closed.
+        pub fn until_read(&mut self, _limit: Duration) {}
     }
 
     impl Read for InstanceStream {
@@ -126,8 +129,7 @@ mod windows_pipe {
         next: File,
     }
 
-    /// One connection. Closing a pipe discards what the other side has not read
-    /// yet, so `flush` waits for it.
+    /// One connection. Closing a pipe discards what the other side has not read yet: see `until_read`.
     pub struct InstanceStream(File);
 
     impl InstanceStream {
@@ -147,6 +149,17 @@ mod windows_pipe {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+
+        /// Waits until the other side has gone, which it does once it has the answer, or for `limit`.
+        pub fn until_read(&mut self, limit: Duration) {
+            let deadline = Instant::now() + limit;
+            // SAFETY: the handle is open while `self` lives, and nothing is written.
+            while unsafe { PeekNamedPipe(HANDLE(self.0.as_raw_handle()), None, 0, None, None, None) }.is_ok()
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 
     impl Read for InstanceStream {
@@ -160,8 +173,10 @@ mod windows_pipe {
             self.0.write(buf)
         }
 
+        /// Nothing waits here: `FlushFileBuffers` would until the other side has read it all, for good
+        /// when it never does.
         fn flush(&mut self) -> io::Result<()> {
-            self.0.sync_all()
+            Ok(())
         }
     }
 

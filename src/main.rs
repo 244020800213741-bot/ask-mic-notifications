@@ -428,7 +428,7 @@ fn main() {
             _ if ending.is_some() => {}
             Event::Opened { urls } => {
                 let urls = urls.into_iter().map(Into::into).collect();
-                let request = LaunchRequest { urls, ..Default::default() };
+                let request = LaunchRequest { urls, ..Default::default() }.checked();
                 open_request(target, &mut profile, &mut windows, &mut primary_window_id, &mut focused_window, request);
             }
             Event::WindowEvent { window_id, event, .. } => match event {
