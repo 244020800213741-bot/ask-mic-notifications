@@ -686,14 +686,13 @@ pub enum IpcMessage {
     ExportPortableConfig,
     /// Save the colours of the custom theme as a file.
     ExportTheme { theme: crate::config::CustomTheme },
-    /// Import portable settings + rules JSON.
-    ImportPortableConfig {
-        json: String,
-    },
+    /// Say what a file with settings would change (`import_preview`). `whole`: everything of a backup, or
+    /// only the customization in it. Nothing changes yet.
+    PreviewImport { json: String, whole: bool },
+    /// The answer to that question, by its number: use the file, or forget it.
+    AnswerImport { number: u64, accept: bool },
     /// Save themes, layout, New Tab page, search engines and shortcuts as a file (see `customization`).
     ExportCustomization,
-    /// Use the customization of a file. The other settings stay.
-    ImportCustomization { json: String },
     /// Themes, layout and toolbar as they came. The rest of the customization stays.
     ResetAppearance,
     /// Load per-site userscript & custom CSS rules.
@@ -932,9 +931,9 @@ impl IpcMessage {
             | Self::ExportBookmarksHtml
             | Self::ImportBookmarksHtml { .. }
             | Self::ExportPortableConfig
-            | Self::ImportPortableConfig { .. }
+            | Self::PreviewImport { .. }
+            | Self::AnswerImport { .. }
             | Self::ExportCustomization
-            | Self::ImportCustomization { .. }
             | Self::ResetAppearance
             | Self::ImportFromBrowser { .. }
             | Self::UndoImportBatch { .. }
@@ -1106,7 +1105,7 @@ pub const IMPORT_LIMIT: usize = 16 * 1024 * 1024;
 /// Whether the message carries a whole file. The command is always its first field.
 pub fn is_import(body: &str) -> bool {
     let start = &body.as_bytes()[..body.len().min(48)];
-    ["importBookmarksHtml", "importPortableConfig", "importCustomization", "vaultImportPasswordsCsv"]
+    ["importBookmarksHtml", "previewImport", "vaultImportPasswordsCsv"]
         .iter()
         .any(|cmd| start.windows(cmd.len()).any(|part| part == cmd.as_bytes()))
 }
@@ -1284,9 +1283,9 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::ImportBookmarksHtml { .. }
                 | M::ExportPortableConfig
                 | M::ExportTheme { .. }
-                | M::ImportPortableConfig { .. }
+                | M::PreviewImport { .. }
+                | M::AnswerImport { .. }
                 | M::ExportCustomization
-                | M::ImportCustomization { .. }
                 | M::ResetAppearance
                 | M::GetUserscripts
                 | M::SaveUserscripts { .. }
@@ -1420,11 +1419,13 @@ mod tests {
 
     #[test]
     fn whole_files_can_be_imported() {
-        let message = |cmd: &str, field: &str, bytes: usize| format!(r#"{{"cmd":"{cmd}","{field}":"{}"}}"#, "x".repeat(bytes));
+        let message = |cmd: &str, field: &str, bytes: usize| {
+            let whole = if cmd == "previewImport" { r#","whole":true"# } else { "" };
+            format!(r#"{{"cmd":"{cmd}"{whole},"{field}":"{}"}}"#, "x".repeat(bytes))
+        };
         let files = [
             ("importBookmarksHtml", "html"),
-            ("importPortableConfig", "json"),
-            ("importCustomization", "json"),
+            ("previewImport", "json"),
             ("vaultImportPasswordsCsv", "csv"),
         ];
         for (cmd, field) in files {
@@ -1438,6 +1439,15 @@ mod tests {
         let other = message("saveNotes", "importBookmarksHtml", 5 * 1024 * 1024);
         assert!(!is_import(&other[..10]) && authorize(Capability::About, &other, None).is_err());
         assert!(!is_import("é".repeat(40).as_str()));
+    }
+
+    /// A file used to change everything as soon as it was chosen.
+    #[test]
+    fn no_command_imports_settings_without_a_question() {
+        for cmd in ["importPortableConfig", "importCustomization"] {
+            let body = format!(r#"{{"cmd":"{cmd}","json":"{{}}"}}"#);
+            assert_eq!(authorize(Capability::Settings, &body, None), Err(Denied::Malformed), "{cmd}");
+        }
     }
 
     #[test]
@@ -1580,9 +1590,9 @@ mod tests {
             r#"{"cmd":"factoryReset","confirm":"RESET"}"#,
             r#"{"cmd":"vaultWipeAll","confirm":"RESET"}"#,
             r#"{"cmd":"vaultExportPasswordsCsv"}"#,
-            r#"{"cmd":"importPortableConfig","json":"{}"}"#,
+            r#"{"cmd":"previewImport","json":"{}","whole":true}"#,
+            r#"{"cmd":"answerImport","number":1,"accept":true}"#,
             r#"{"cmd":"exportPortableConfig"}"#,
-            r#"{"cmd":"importCustomization","json":"{}"}"#,
             r#"{"cmd":"exportCustomization"}"#,
             r#"{"cmd":"resetAppearance"}"#,
             r#"{"cmd":"setAutostart","enabled":true}"#,
@@ -1635,9 +1645,9 @@ mod tests {
             r#"{"cmd":"importBookmarksHtml","html":"<a href='https://a.com'>a</a>"}"#,
             r#"{"cmd":"exportPortableConfig"}"#,
             r##"{"cmd":"exportTheme","theme":{"baseColor":"#101010","surfaceColor":"#202020","accentColor":"#303030"}}"##,
-            r#"{"cmd":"importPortableConfig","json":"{}"}"#,
+            r#"{"cmd":"previewImport","json":"{}","whole":false}"#,
+            r#"{"cmd":"answerImport","number":1,"accept":true}"#,
             r#"{"cmd":"exportCustomization"}"#,
-            r#"{"cmd":"importCustomization","json":"{}"}"#,
             r#"{"cmd":"resetAppearance"}"#,
             r#"{"cmd":"getUserscripts"}"#,
             r#"{"cmd":"saveUserscripts","rules":[]}"#,

@@ -45,6 +45,9 @@ const NONCE_LEN: usize = 12;
 const GCM_TAG_LEN: usize = 16;
 const MASTER_KEY_LEN: usize = 32;
 const CSV_HEADER: &str = "name,url,username,password,note\n";
+/// A column of our own, there only when a password got an apostrophe (see `as_text`). It says in which
+/// rows: a password can have one of its own, and other browsers don't mark theirs.
+const MARKED_PASSWORD: &str = "password_apostrophe";
 
 fn unix_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
@@ -749,10 +752,15 @@ impl Vault {
     // -----------------------------------------------------------------------
 
     /// Export saved passwords in RFC 4180 CSV format compatible with Chrome,
-    /// Edge, Brave, Firefox, and Bitwarden (`name,url,username,password,note`).
-    pub fn export_passwords_csv(&self) -> Result<String, String> {
+    /// Edge, Brave, Firefox, and Bitwarden (`name,url,username,password,note`), and how many passwords
+    /// got an apostrophe in front because a spreadsheet would run them. Our import takes it away again.
+    pub fn export_passwords_csv(&self) -> Result<(String, usize), String> {
         let entries = self.list_passwords()?;
+        let marked = entries.iter().filter(|entry| is_formula(&entry.password)).count();
         let mut out = String::from(CSV_HEADER);
+        if marked > 0 {
+            out.insert_str(CSV_HEADER.len() - 1, &format!(",{MARKED_PASSWORD}"));
+        }
         for entry in entries {
             let name = display_name_for_origin(&entry.origin);
             out.push_str(&csv_escape(&as_text(&name)));
@@ -761,13 +769,20 @@ impl Vault {
             out.push(',');
             out.push_str(&csv_escape(&as_text(&entry.username)));
             out.push(',');
-            // As it is: another browser that imports the file would keep the wrong password.
-            out.push_str(&csv_escape(&entry.password));
+            let mark = is_formula(&entry.password);
+            if mark {
+                out.push_str(&csv_escape(&format!("'{}", entry.password)));
+            } else {
+                out.push_str(&csv_escape(&entry.password));
+            }
             out.push(',');
             out.push_str(&csv_escape(&as_text(&entry.note)));
+            if marked > 0 {
+                out.push_str(if mark { ",yes" } else { "," });
+            }
             out.push('\n');
         }
-        Ok(out)
+        Ok((out, marked))
     }
 
     /// Parse passwords from a Chrome/Edge/Brave/Firefox/Bitwarden CSV string.
@@ -945,6 +960,7 @@ pub fn parse_passwords_csv(csv: &str) -> Option<Vec<PasswordEntry>> {
     let mut name_col: Option<usize> = None;
     let mut note_col: Option<usize> = None;
     let mut type_col: Option<usize> = None;
+    let mut mark_col: Option<usize> = None;
 
     for (idx, col) in header.iter().enumerate() {
         match col.trim().to_ascii_lowercase().as_str() {
@@ -966,6 +982,9 @@ pub fn parse_passwords_csv(csv: &str) -> Option<Vec<PasswordEntry>> {
             "type" => {
                 type_col.get_or_insert(idx);
             }
+            MARKED_PASSWORD => {
+                mark_col.get_or_insert(idx);
+            }
             _ => {}
         }
     }
@@ -986,7 +1005,10 @@ pub fn parse_passwords_csv(csv: &str) -> Option<Vec<PasswordEntry>> {
 
         let raw_url = row.get(url_idx).map(|s| s.trim()).unwrap_or("");
         let username = text(&row, user_col);
-        let password = row.get(pass_idx).cloned().unwrap_or_default();
+        let marked = mark_col.and_then(|i| row.get(i)).is_some_and(|mark| mark.trim().eq_ignore_ascii_case("yes"));
+        let password = row.get(pass_idx).map(String::as_str).unwrap_or_default();
+        // A spreadsheet that saved the file again can have taken the apostrophe for its own.
+        let password = password.strip_prefix('\'').filter(|_| marked).unwrap_or(password).to_string();
         let note = text(&row, note_col);
         let _name = name_col.and_then(|i| row.get(i));
 
@@ -1742,6 +1764,44 @@ mod tests {
     }
 
     #[test]
+    fn passwords_that_look_like_formulas_are_marked_and_come_back() {
+        let dir = tempdir().expect("tempdir");
+        let vault = Vault::open_with_key(&dir.path().join("a.sqlite3"), test_key(0x31)).expect("open");
+        let passwords = [
+            "=CMD|'/C calc'!A0", "+1+cmd|' /C calc'!A0", "-2+3+cmd|x", "@SUM(1+1)*cmd|x", "\t=1", "\r=1", "@P,a\"ss!",
+            "'=CMD|x", "''", "'", "-abc", "+5511", "=", " =1", "plain",
+        ];
+        for (i, password) in passwords.iter().enumerate() {
+            let entry = PasswordEntry {
+                origin: format!("https://site{i}.test"),
+                username: password.to_string(),
+                password: password.to_string(),
+                note: password.to_string(),
+                ..Default::default()
+            };
+            vault.save_password(&entry).expect("save");
+        }
+        let (csv, marked) = vault.export_passwords_csv().expect("export");
+        assert!(csv.starts_with("name,url,username,password,note,password_apostrophe\n"));
+        assert_eq!(marked, 8);
+        for row in parse_rfc4180_records(&csv).iter().skip(1) {
+            for cell in row {
+                assert!(!is_formula(cell), "a spreadsheet would run {cell:?}");
+            }
+        }
+        let again = Vault::open_with_key(&dir.path().join("b.sqlite3"), test_key(0x32)).expect("open");
+        assert_eq!(again.import_passwords_csv(&csv).expect("import"), Some((passwords.len(), 0)));
+        let there = again.list_passwords().expect("list");
+        for password in passwords {
+            let same = |e: &&PasswordEntry| e.password == password && e.username == password && e.note == password;
+            assert_eq!(there.iter().filter(same).count(), 1, "{password:?}");
+        }
+        // Another program doesn't mark anything: there the apostrophe belongs to the password.
+        let foreign = parse_passwords_csv("url,username,password\nhttps://a.test,me,'=CMD|x\n").expect("columns");
+        assert_eq!(foreign[0].password, "'=CMD|x");
+    }
+
+    #[test]
     fn a_csv_without_known_columns_is_not_an_empty_one() {
         assert_eq!(parse_passwords_csv("https://a.test,me,secret\n"), None);
         assert_eq!(parse_passwords_csv(""), None);
@@ -1773,8 +1833,9 @@ mod tests {
             })
             .expect("save simple");
 
-        let csv = vault1.export_passwords_csv().expect("export");
+        let (csv, marked) = vault1.export_passwords_csv().expect("export");
         assert!(csv.starts_with("name,url,username,password,note\n"));
+        assert_eq!(marked, 0);
 
         let vault2 = Vault::open_with_key(&dir.path().join("v2.sqlite3"), test_key(0x32))
             .expect("open v2");
@@ -1843,7 +1904,7 @@ Site,https://brave.com/login,user1,pass1,note1\n";
         assert!(vault.list_contacts().expect("list contacts").is_empty());
         assert!(vault.list_documents().expect("list docs").is_empty());
         assert_eq!(vault.counts(), VaultCounts::default());
-        assert_eq!(vault.export_passwords_csv().expect("export"), CSV_HEADER);
+        assert_eq!(vault.export_passwords_csv().expect("export"), (CSV_HEADER.to_string(), 0));
 
         // Writes are refused with Private Browsing error
         for err in [

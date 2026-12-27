@@ -47,6 +47,7 @@ use crate::downloads::{self, Downloads};
 use crate::energy::{self, PowerStatus};
 use crate::favicons::{self, SharedFavicons};
 use crate::i18n;
+use crate::import_preview;
 use crate::ipc::{self, Capability, HttpsWarningAction, IpcMessage, Shortcut, Source, TabAction};
 use crate::keys::{self, Combo, Pressed};
 use crate::launch::LaunchRequest;
@@ -586,6 +587,8 @@ pub struct Browser {
     downloads_dirty: bool,
     session_dirty: bool,
     titles: titles::TitleSaver,
+    /// A file with settings, until the person answers.
+    import: import_preview::Waiting,
     last_session_save: Instant,
     next_memory_check: Instant,
     updates: Updates,
@@ -1037,6 +1040,7 @@ impl Browser {
             downloads_dirty: false,
             session_dirty: false,
             titles: titles::TitleSaver::default(),
+            import: import_preview::Waiting::default(),
             last_session_save: now,
             next_memory_check: now + memory::CHECK_INTERVAL,
             updates: Updates::default(),
@@ -1967,6 +1971,7 @@ impl Browser {
         self.recent_download_tabs.remove(&id);
         self.pending_aborts.remove(&id);
         self.cards.forget(id);
+        self.import.forget(id);
         if let Some((url, title)) = self.titles.forget(id) {
             self.storage.send(Job::SetTitle { url, title });
         }
@@ -4063,19 +4068,19 @@ impl Browser {
                     self.export_portable_config(id, cap);
                 }
             }
-            IpcMessage::ImportPortableConfig { json } => {
+            IpcMessage::PreviewImport { json, whole } => {
                 if let Some(id) = source_tab {
-                    self.import_portable_config(id, cap, &json);
+                    self.preview_import(id, cap, &json, whole);
+                }
+            }
+            IpcMessage::AnswerImport { number, accept } => {
+                if let Some(id) = source_tab {
+                    self.answer_import(id, cap, number, accept);
                 }
             }
             IpcMessage::ExportCustomization => {
                 if let Some(id) = source_tab {
                     self.export_customization(id, cap);
-                }
-            }
-            IpcMessage::ImportCustomization { json } => {
-                if let Some(id) = source_tab {
-                    self.import_customization(id, cap, &json);
                 }
             }
             IpcMessage::ResetAppearance => {

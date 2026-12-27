@@ -17,6 +17,7 @@ pub mod downloads;
 pub mod energy;
 pub mod favicons;
 pub mod i18n;
+pub mod import_preview;
 pub mod ipc;
 pub mod keys;
 pub mod launch;

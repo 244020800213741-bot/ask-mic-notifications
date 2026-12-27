@@ -403,7 +403,7 @@
 
     if (msg.type === "vaultExportResult") {
       if (msg.ok) {
-        toast(MB.t("settings.autofill.csvExported", { path: msg.path || "" }));
+        toast(MB.t(msg.marked ? "settings.autofill.csvExportedMarked" : "settings.autofill.csvExported", { path: msg.path || "", count: msg.marked || 0 }));
       } else {
         toast(MB.t("settings.migration.exportFailed", { error: msg.error || "" }));
       }

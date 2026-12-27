@@ -217,7 +217,7 @@ fn passwords_survive_a_csv() {
             from.save_password(&entry).unwrap();
             given.push((entry.origin, entry.username, entry.password, entry.note));
         }
-        let csv = from.export_passwords_csv().unwrap();
+        let (csv, _) = from.export_passwords_csv().unwrap();
         to.import_passwords_csv(&csv).unwrap().expect("a file of ours");
         let mut got: Vec<_> =
             to.list_passwords().unwrap().into_iter().map(|e| (e.origin, e.username, e.password, e.note)).collect();

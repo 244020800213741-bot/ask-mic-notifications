@@ -454,7 +454,7 @@
       e.stopPropagation();
       openDialog.close();
     } else if (e.key === "Tab") {
-      var stops = Array.prototype.filter.call(openDialog.root.querySelectorAll("button, input"), function (node) {
+      var stops = Array.prototype.filter.call(openDialog.root.querySelectorAll("button, input, .import-sum"), function (node) {
         return !node.disabled && node.offsetParent !== null;
       });
       if (!stops.length) return e.preventDefault();
@@ -468,8 +468,8 @@
 
   var confirmation = null;
 
-  // opts: title, desc, confirmLabel, onConfirm; optional items (list), and one of
-  // ack (tick a box first) or word (type it first). `safe` marks a harmless action.
+  // opts: title, desc, confirmLabel, onConfirm; optional onCancel, items (list), extra (a node that
+  // scrolls), and one of ack (tick a box first) or word (type it first). `safe` marks a harmless action.
   function confirmAction(opts) {
     mountDialogs();
     confirmation = opts;
@@ -482,6 +482,11 @@
     (opts.items || []).forEach(function (text) { list.appendChild(el("li", "", text)); });
     list.hidden = !list.childNodes.length;
 
+    $("modal-extra").replaceChildren();
+    if (opts.extra) $("modal-extra").appendChild(opts.extra);
+    $("modal-extra").hidden = !opts.extra;
+    $("modal").classList.toggle("wide", !!opts.extra);
+
     $("modal-check-row").hidden = !opts.ack;
     $("modal-ack").checked = false;
     $("modal-ack-label").textContent = opts.ack || "";
@@ -493,7 +498,12 @@
     $("modal-confirm").textContent = opts.confirmLabel;
     $("modal-confirm").className = "btn " + (opts.safe ? "primary" : "confirm");
     updateConfirmButton();
-    showDialog($("modal-backdrop"), $(opts.word ? "modal-type-input" : "modal-cancel"), hideDialog);
+    showDialog($("modal-backdrop"), $(opts.word ? "modal-type-input" : "modal-cancel"), cancelConfirm);
+  }
+
+  function cancelConfirm() {
+    hideDialog();
+    if (confirmation.onCancel) confirmation.onCancel();
   }
 
   function updateConfirmButton() {
@@ -507,12 +517,76 @@
     $("modal-ack").addEventListener("change", updateConfirmButton);
     $("modal-type-input").addEventListener("input", updateConfirmButton);
     onEnter($("modal-type-input"), function () { confirm.click(); });
-    onClick("modal-cancel", hideDialog);
+    onClick("modal-cancel", cancelConfirm);
     confirm.addEventListener("click", function () {
       hideDialog();
       confirmation.onConfirm();
     });
   }
+
+  // The name of a setting, as its row says it. The rows of a section that was not opened yet are in
+  // its template.
+  function nameOf(path) {
+    if (path === "adblock.tier") return MB.t("settings.adblock.listsGroup");
+    var found = null;
+    [document].concat(Array.prototype.map.call(document.querySelectorAll(".section template"), function (t) { return t.content; }))
+      .some(function (root) { return (found = root.querySelector('[data-switch="' + path + '"]')); });
+    return found ? MB.t(found.dataset.label) : path;
+  }
+
+  // A file with settings changes nothing until the person has seen what it would do.
+  handlers.importPreview = function (msg) {
+    function text(key) { return MB.t("settings.importPreview." + key); }
+    var sum = document.createDocumentFragment();
+
+    var counts = el("dl");
+    [["look", msg.look], ["use", msg.use], ["safety", msg.safety]].forEach(function (row) {
+      var line = el("div");
+      line.append(el("dt", "", text(row[0])), el("dd", "", row[1] ? MB.plural("settings.importPreview.changes", row[1]) : text("noChanges")));
+      counts.appendChild(line);
+    });
+    sum.append(el("h4", "", text("counts")), counts);
+
+    if (msg.notes.length || msg.weaker.length) {
+      var notes = el("dl");
+      msg.notes.forEach(function (note) {
+        var line = el("div");
+        var values = el("dd");
+        var none = text(note.what === "downloads" ? "systemFolder" : "none");
+        values.append(el("s", "", note.from || none), " ", el("span", "", note.to || none));
+        line.append(el("dt", "", text(note.what)), values);
+        notes.appendChild(line);
+      });
+      if (msg.weaker.length) {
+        var off = el("div");
+        off.append(el("dt", "", text("weaker")), el("dd", "", msg.weaker.map(nameOf).join(", ")));
+        notes.appendChild(off);
+      }
+      sum.append(el("h4", "", text("attention")), notes);
+    }
+
+    if (msg.scripts.length) {
+      var list = el("ul");
+      msg.scripts.forEach(function (rule) {
+        var kinds = [rule.js && "JavaScript", rule.css && "CSS", rule.here && text("here")].filter(Boolean).join(", ");
+        var line = el("li", "", (rule.name || rule.pattern) + (kinds ? " (" + kinds + ")" : ""));
+        line.appendChild(el("code", "", rule.pattern));
+        list.appendChild(line);
+      });
+      sum.append(el("h4", "", text("scripts")), el("p", "import-warning", text("scriptsWarning")), list);
+    }
+
+    function answer(accept) { MB.send({ cmd: "answerImport", number: msg.number, accept: accept }); }
+    confirmAction({
+      title: text(msg.whole ? "title" : "titleLook"),
+      desc: text("text"),
+      extra: sum,
+      confirmLabel: MB.t("settings.migration.importJson"),
+      safe: true,
+      onConfirm: function () { answer(true); },
+      onCancel: function () { answer(false); },
+    });
+  };
 
   var uninstalling = false;
 
@@ -666,17 +740,9 @@
       else lookStatus(MB.t("settings.migration.exportFailed", { error: msg.error || "" }), true);
     };
     pickFile("look-import", "look-import-file", function (file) {
-      confirmAction({
-        title: MB.t("settings.customization.importTitle"),
-        desc: MB.t("settings.customization.importText"),
-        confirmLabel: MB.t("settings.migration.importJson"),
-        safe: true,
-        onConfirm: function () {
-          MB.readFile(file, function (text) {
-            MB.send({ cmd: "importCustomization", json: text });
-          }, function (error) { handlers.importFailed({ error: error }); });
-        },
-      });
+      MB.readFile(file, function (text) {
+        MB.send({ cmd: "previewImport", json: text, whole: false });
+      }, function (error) { handlers.importFailed({ error: error }); });
     });
     handlers.customizationImported = function (msg) {
       if (!msg.ok) lookStatus(MB.t("settings.customization.none"), true);
@@ -2408,7 +2474,7 @@
     };
     handlers.vaultExportResult = function (msg) {
       toast(msg.ok
-        ? MB.t("settings.autofill.csvExported", { path: msg.path || "" })
+        ? MB.t(msg.marked ? "settings.autofill.csvExportedMarked" : "settings.autofill.csvExported", { path: msg.path || "", count: msg.marked || 0 })
         : MB.t("settings.migration.exportFailed", { error: msg.error || "" }));
     };
     handlers.secretCopied = function (msg) {
@@ -2874,7 +2940,9 @@
         return;
       }
       if (fromFile) {
-        setStatus($("files-status"), MB.t("settings.migration.jsonImported"), "ok");
+        var done = MB.t("settings.migration.jsonImported");
+        if (msg.scripts) done += " " + MB.plural("settings.importPreview.scriptsAdded", msg.scripts);
+        setStatus($("files-status"), done, "ok");
         MB.send({ cmd: "getState" });
         MB.send({ cmd: "getUserscripts" });
         return;
@@ -2909,7 +2977,7 @@
     function importJson(file) {
       MB.readFile(file, function (text) {
         pendingFile = "json";
-        MB.send({ cmd: "importPortableConfig", json: text });
+        MB.send({ cmd: "previewImport", json: text, whole: true });
       }, fileFailed);
     }
     function importAnyFile(file) {

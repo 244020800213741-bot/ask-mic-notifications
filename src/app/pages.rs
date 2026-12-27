@@ -17,6 +17,7 @@ use crate::downloader::{self, DownloadRequest, DownloaderEvent};
 use crate::downloads::{self, DownloadItem};
 use crate::energy;
 use crate::i18n;
+use crate::import_preview;
 use crate::ipc::{self, Capability, ClearRange, IpcMessage, Source};
 use crate::migration::{self, BrowserPreview, DuplicatePolicy, HistoryRange, ImportOptions};
 use crate::platform::{self, ClearKinds};
@@ -1191,8 +1192,8 @@ impl Browser {
         let kind = match msg {
             M::ImportFromBrowser { .. }
             | M::ImportBookmarksHtml { .. }
-            | M::ImportPortableConfig { .. }
-            | M::ImportCustomization { .. } => return self.import_failed(tab, cap, "privateNotice"),
+            | M::PreviewImport { .. }
+            | M::AnswerImport { .. } => return self.import_failed(tab, cap, "privateNotice"),
             M::ClearBrowsingData { .. } => "cleared",
             M::DeleteAllBookmarks { .. } => "bookmarksDeleted",
             M::FactoryReset { .. } => "factoryResetDone",
@@ -1705,32 +1706,50 @@ impl Browser {
         self.send_to_page(tab, cap, &export_result("exportResult", saved));
     }
 
-    pub(super) fn import_portable_config(&mut self, tab: TabId, cap: Capability, raw: &str) {
-        if self.is_private() {
-            return self.import_failed(tab, cap, "privateNotice");
-        }
+    /// Read a file with settings, and tell the page what it would change.
+    pub(super) fn preview_import(&mut self, tab: TabId, cap: Capability, raw: &str, whole: bool) {
         if raw.len() > ipc::IMPORT_LIMIT {
             return self.import_failed(tab, cap, "importTooLarge");
         }
-        match migration::import_portable_json(raw) {
-            Ok((imported_cfg, scripts_val)) => {
-                self.apply_config(imported_cfg);
-                if let Ok(rules) = serde_json::from_value::<Vec<UserScriptRule>>(scripts_val) {
-                    self.save_userscripts(tab, cap, rules);
-                }
-                self.send_to_page(tab, cap, &json!({ "type": "portableImported", "ok": true }));
-                self.send_page_state(tab, cap);
+        let Some(import) = import_preview::read(raw, &self.config, whole) else {
+            if whole {
+                return self.import_failed(tab, cap, "importNotBackup");
             }
-            // The other file that the browser writes.
-            Err(_) if self.use_customization(raw) => {
-                self.send_to_page(tab, cap, &json!({ "type": "portableImported", "ok": true }));
-                self.send_page_state(tab, cap);
-            }
-            Err(e) => {
-                tracing::warn!("settings backup not imported: {e}");
-                self.import_failed(tab, cap, "importNotBackup");
-            }
+            return self.send_to_page(tab, cap, &json!({ "type": "customizationImported", "ok": false }));
+        };
+        let mut answer = import_preview::summary(&self.config, &self.userscripts.rules, &import);
+        answer["type"] = "importPreview".into();
+        answer["whole"] = whole.into();
+        answer["number"] = self.import.ask(tab, whole, import).into();
+        self.send_to_page(tab, cap, &answer);
+    }
+
+    /// The person saw the summary: use the file, or forget it.
+    pub(super) fn answer_import(&mut self, tab: TabId, cap: Capability, number: u64, accept: bool) {
+        let Some((whole, import)) = self.import.answer(tab, number).filter(|_| accept) else { return };
+        let had = self.userscripts.rules.len();
+        let engine = |config: &Config| (config.search.engine, config.search.custom_url.clone());
+        let before = engine(&self.config);
+        // First, so that the page finds its picture.
+        let picture = import.picture.and_then(|url| crate::wallpaper::from_data_url(&url));
+        let new_picture = picture.is_some_and(|picture| {
+            let result = self.paths.wallpaper().save(&picture);
+            result.inspect_err(|e| tracing::warn!("could not keep the New Tab picture: {e}")).is_ok()
+        });
+        self.apply_config(import.config);
+        if new_picture {
+            self.show_wallpaper();
         }
+        if !import.scripts.is_empty() {
+            let rules = import_preview::with_imported(&self.userscripts.rules, import.scripts);
+            self.save_userscripts(tab, cap, rules);
+        }
+        // Somebody else may have made the file: say where the searches go from now on.
+        let engine = (engine(&self.config) != before).then(|| self.config.search.engine_name().into_owned());
+        let kind = if whole { "portableImported" } else { "customizationImported" };
+        let scripts = self.userscripts.rules.len().saturating_sub(had);
+        self.send_to_page(tab, cap, &json!({ "type": kind, "ok": true, "engine": engine, "scripts": scripts }));
+        self.send_page_state(tab, cap);
     }
 
     pub(super) fn export_customization(&self, tab: TabId, cap: Capability) {
@@ -1740,35 +1759,6 @@ impl Browser {
             .map_err(std::io::Error::other)
             .and_then(|json| self.save_export("customization.json", json.as_bytes(), false));
         self.send_to_page(tab, cap, &export_result("customizationExported", saved));
-    }
-
-    pub(super) fn import_customization(&mut self, tab: TabId, cap: Capability, raw: &str) {
-        if raw.len() > ipc::IMPORT_LIMIT {
-            return self.import_failed(tab, cap, "importTooLarge");
-        }
-        let answers = |config: &Config| (config.search.engine, config.search.custom_url.clone());
-        let before = answers(&self.config);
-        let ok = self.use_customization(raw);
-        // Somebody else may have made the file: say where the searches go from now on.
-        let engine = (answers(&self.config) != before).then(|| self.config.search.engine_name().into_owned());
-        self.send_to_page(tab, cap, &json!({ "type": "customizationImported", "ok": ok, "engine": engine }));
-        self.send_page_state(tab, cap);
-    }
-
-    /// False when there is no customization in the file.
-    fn use_customization(&mut self, raw: &str) -> bool {
-        let Some(found) = customization::read(raw, &self.config) else { return false };
-        // First, so that the page finds its picture.
-        let picture = found.picture.and_then(|url| crate::wallpaper::from_data_url(&url));
-        let new_picture = picture.is_some_and(|picture| {
-            let result = self.paths.wallpaper().save(&picture);
-            result.inspect_err(|e| tracing::warn!("could not keep the New Tab picture: {e}")).is_ok()
-        });
-        self.apply_config(found.config);
-        if new_picture {
-            self.show_wallpaper();
-        }
-        true
     }
 
     // ------------------------------------------------------------------
@@ -2062,11 +2052,12 @@ impl Browser {
         if !matches!(cap, Capability::Settings | Capability::Passwords) {
             return;
         }
-        let csv = self.with_vault(Vault::export_passwords_csv);
-        let saved = csv
-            .map_err(std::io::Error::other)
-            .and_then(|csv| self.save_export("passwords.csv", csv.as_bytes(), true));
-        self.send_to_page(tab, cap, &export_result("vaultExportResult", saved));
+        let csv = self.with_vault(Vault::export_passwords_csv).map_err(std::io::Error::other);
+        let marked = csv.as_ref().map_or(0, |(_, marked)| *marked);
+        let saved = csv.and_then(|(csv, _)| self.save_export("passwords.csv", csv.as_bytes(), true));
+        let mut answer = export_result("vaultExportResult", saved);
+        answer["marked"] = marked.into();
+        self.send_to_page(tab, cap, &answer);
     }
 
     pub(super) fn vault_import_passwords_csv(&mut self, tab: TabId, cap: Capability, csv: &str) {

@@ -1479,6 +1479,76 @@ a.kv {
   padding-left: 20px;
 }
 
+/* What a file with settings would change. */
+.modal.wide {
+  width: min(560px, 100%);
+}
+
+.import-sum {
+  max-height: min(46vh, 420px);
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  outline: none;
+}
+
+.import-sum h4 {
+  margin: 0;
+  padding: 12px 12px 4px;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.import-sum dl,
+.import-sum ul {
+  margin: 0;
+  padding: 0 12px 10px;
+  list-style: none;
+}
+
+.import-sum > * + h4 {
+  border-top: 1px solid var(--border);
+}
+
+.import-sum dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 12px;
+  padding: 4px 0;
+}
+
+.import-sum dt {
+  color: var(--text-secondary);
+}
+
+.import-sum dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.import-sum dd s {
+  color: var(--text-muted);
+}
+
+.import-sum li {
+  padding: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+.import-sum code {
+  display: block;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.import-sum .import-warning {
+  margin: 0;
+  padding: 0 12px 6px;
+  color: var(--warning);
+}
+
 .modal-ack {
   display: flex;
   align-items: flex-start;
