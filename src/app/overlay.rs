@@ -73,6 +73,9 @@ pub(super) struct OverlayState {
     first_list: Option<(LogicalRect, serde_json::Value)>,
     /// Latest query typed inside Tab Search.
     tab_search_query: String,
+    /// The bookmark of the bar whose menu opened last, and where: its popover opens there too. None
+    /// for the star, which is about the page on screen.
+    bar_bookmark: Option<(String, f64, f64)>,
     /// Where the suggestion list goes (under the address bar).
     anchor_hint: Option<LogicalRect>,
     /// The panel's data changed while it was open (re-render on flush).
@@ -522,6 +525,7 @@ impl Browser {
         }
         let mut is_new = false;
         if kind == PanelKind::Bookmark {
+            self.overlay.bar_bookmark = None;
             // The star adds the bookmark right away; the popover edits it.
             let Some((url, title)) =
                 self.tabs.active().filter(|t| is_web(&t.url)).map(|t| (t.url.clone(), t.title.clone()))
@@ -577,11 +581,12 @@ impl Browser {
         let active = self.tabs.active()?;
         Some(match kind {
             PanelKind::Bookmark => {
-                let bookmark = self.bookmarks.iter().find(|b| b.url == active.url);
+                let url = self.overlay.bar_bookmark.as_ref().map_or(&active.url, |(url, ..)| url);
+                let bookmark = self.bookmarks.iter().find(|b| b.url == *url);
                 json!({
                     "panel": "bookmark",
                     "appearance": appearance,
-                    "url": active.url,
+                    "url": url,
                     "title": bookmark.map_or(active.title.as_str(), |b| b.title.as_str()),
                     "bookmarked": bookmark.is_some(),
                 })
@@ -767,16 +772,51 @@ impl Browser {
         self.chrome_dirty = true;
     }
 
-    pub(super) fn save_bookmark(&mut self, title: &str) {
+    /// The popover is done with the bookmark of `url`. Only the page on screen can get a new one.
+    pub(super) fn save_bookmark(&mut self, url: &str, title: &str) {
         if self.is_private() {
             return;
         }
-        let Some(url) = self.tabs.active().filter(|t| is_web(&t.url)).map(|t| t.url.clone()) else { return };
         let title = title.trim();
-        if self.bookmark_urls.contains(&url) {
-            self.rename_bookmark(&url, title);
-        } else {
-            self.add_bookmark(&url, if title.is_empty() { &url } else { title });
+        if self.bookmark_urls.contains(url) {
+            self.rename_bookmark(url, title);
+        } else if self.tabs.active().is_some_and(|t| t.url == url && is_web(url)) {
+            self.add_bookmark(url, if title.is_empty() { url } else { title });
+        }
+    }
+
+    /// Menu of a bookmark on the bar. Private windows have no bar.
+    pub(super) fn show_bookmark_menu(&mut self, url: String, x: f64, y: f64) {
+        if self.is_private() || !self.bookmark_urls.contains(&url) {
+            return;
+        }
+        let text = |key| crate::i18n::t(&self.config.language, key);
+        let mut items = Vec::new();
+        if is_web(&url) {
+            items.push(json!({ "label": text("contextMenu.openLinkNewTab"), "action": "openLinkNewTab", "url": url }));
+            items.push(json!({ "label": text("contextMenu.openLinkPrivate"), "action": "openLinkPrivate", "url": url }));
+        }
+        items.push(json!({ "label": text("contextMenu.copyLink"), "action": "copyLink", "url": url }));
+        items.push(json!({ "type": "separator" }));
+        items.push(json!({ "label": text("overlay.bookmarkEdit"), "action": "editBookmark" }));
+        items.push(json!({ "label": text("overlay.remove"), "action": "removeBookmark", "url": url }));
+        self.overlay.bar_bookmark = Some((url, x, y));
+        self.show_context_menu(x, y, json!(items));
+    }
+
+    /// The popover of the star, for the bookmark whose menu was open.
+    pub(super) fn edit_bookmark(&mut self) {
+        let Some((x, y)) =
+            self.overlay.bar_bookmark.as_ref().filter(|(url, ..)| self.bookmark_urls.contains(url)).map(|&(_, x, y)| (x, y))
+        else {
+            return;
+        };
+        let (w, _) = self.views.window_size();
+        let width = panel_width(Panel::Bookmark).min(w - 2.0 * MARGIN);
+        let anchor =
+            LogicalRect { x: x.clamp(MARGIN, (w - width - MARGIN).max(MARGIN)), y: y + 6.0, width, height: 0.0 };
+        if let Some(content) = self.panel_content(PanelKind::Bookmark) {
+            self.show_panel(PanelKind::Bookmark, anchor, content);
         }
     }
 

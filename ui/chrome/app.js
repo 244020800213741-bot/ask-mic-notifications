@@ -787,6 +787,18 @@
       MB.send({ cmd: "newTab", url: b.dataset.url });
     }
   });
+  function openBookmarkMenu(e) {
+    var b = e.target.closest(".bm");
+    if (!b) return;
+    e.preventDefault();
+    var r = b.getBoundingClientRect();
+    MB.send({ cmd: "toolbarContextMenu", bookmark: b.dataset.url, x: r.left, y: r.bottom });
+  }
+  els.bookmarksBar.addEventListener("contextmenu", openBookmarkMenu);
+  // WebKit on Linux sends no "contextmenu" for these keys.
+  els.bookmarksBar.addEventListener("keydown", function (e) {
+    if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) openBookmarkMenu(e);
+  });
 
   function renderProgress() {
     var fill = els.progress;

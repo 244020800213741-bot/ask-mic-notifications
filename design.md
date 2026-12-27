@@ -150,6 +150,8 @@ The progress bar is 2px, accent, at the bottom edge of the top bar, scaled with 
 
 Tab icons show the site's **favicon**; the colored monogram is the fallback while it loads or when a site has none.
 
+A bookmark on the bar has its own menu (right click, or the menu key on the focused bookmark), under it. **Edit bookmark** opens the popover of the star in the same place.
+
 Address bar: `--bg-input` field with a security icon on the left. On the right, small buttons appear only when relevant: **zoom badge** (when not 100%), **shield** (Ad & Tracker Blocker: the icon plus the blocked count in secondary text, `.paused` for a paused site; it is information, not an alert, so it never turns accent) and the **star** (bookmark). Lock is secondary text, the "not secure" icon is `--warning`, and internal pages use the same lock. The New Tab page shows an empty address bar with the placeholder. While typing, the rest of a known address appears in the field as selected text (the system's own selection, no second colour or label): Enter, End, Right or a click take it, any other key types over it, and Backspace or Delete remove only that part and stop completing until the next letter.
 
 ### Internal pages (`ui/pages/`)

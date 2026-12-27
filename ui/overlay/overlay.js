@@ -373,7 +373,7 @@
   function renderBookmark(content) {
     var input = textField(content.title);
     function done() {
-      MB.send({ cmd: "saveBookmark", title: input.value });
+      MB.send({ cmd: "saveBookmark", url: content.url, title: input.value });
       close();
     }
     onEnter(input, done);
@@ -941,6 +941,8 @@
     sleepTab: "moon",
     duplicateTab: "copy",
     bookmarkTab: "star",
+    editBookmark: "edit",
+    removeBookmark: "trash",
     copyUrl: "link",
     copyLink: "link",
     copyImage: "copy",
@@ -1337,7 +1339,7 @@
     // Ignore transient WebView2 focus-handoff blur events right after opening.
     if (Date.now() - openedAt < 300) return;
     if (refs && refs.acted) return; // Rust closes the menu after running the action
-    if (current.panel === "bookmark" && refs) MB.send({ cmd: "saveBookmark", title: refs.input.value });
+    if (current.panel === "bookmark" && refs) MB.send({ cmd: "saveBookmark", url: current.url, title: refs.input.value });
     MB.send({ cmd: "closeOverlay", focus: false }); // Rust answers with ov.hide()
   });
 

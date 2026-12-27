@@ -253,6 +253,9 @@ pub enum IpcMessage {
     ToolbarContextMenu {
         #[serde(default)]
         button: Option<String>,
+        /// The address of the bookmark that was clicked on the bar.
+        #[serde(default)]
+        bookmark: Option<String>,
         x: f64,
         y: f64,
     },
@@ -544,8 +547,9 @@ pub enum IpcMessage {
         forward: bool,
     },
     FindClose,
-    /// Bookmark popover: save (add or rename) the active tab's bookmark.
+    /// Bookmark popover: save (add or rename) a bookmark.
     SaveBookmark {
+        url: String,
         title: String,
     },
     /// Blocker popover: pause or resume the blocker on the active site.
@@ -1265,7 +1269,7 @@ mod tests {
             r#"{"cmd":"getBookmarks"}"#,
             r#"{"cmd":"renameBookmark","url":"https://a.com/","title":"x"}"#,
             r#"{"cmd":"removeBookmark","url":"https://a.com/"}"#,
-            r#"{"cmd":"saveBookmark","title":"x"}"#,
+            r#"{"cmd":"saveBookmark","url":"https://a.test/","title":"x"}"#,
             r#"{"cmd":"getDownloads"}"#,
             r#"{"cmd":"openDownload","id":"s1"}"#,
             r#"{"cmd":"showDownload","id":"d1"}"#,
@@ -1784,6 +1788,7 @@ mod tests {
             r#"{"cmd":"toolbarContextMenu","button":"stats","x":5,"y":5}"#,
             r#"{"cmd":"toolbarContextMenu","button":null,"x":5,"y":5}"#,
             r#"{"cmd":"toolbarContextMenu","x":5,"y":5}"#,
+            r#"{"cmd":"toolbarContextMenu","bookmark":"https://a.test/","x":5,"y":5}"#,
         ] {
             assert!(authorize(Capability::Chrome, ch_cmd, None).is_ok(), "{ch_cmd}");
             assert_eq!(authorize(Capability::Overlay, ch_cmd, None), Err(Denied::NotAllowed), "{ch_cmd}");
@@ -1795,11 +1800,11 @@ mod tests {
         }
         assert_eq!(
             authorize(Capability::Chrome, r#"{"cmd":"toolbarContextMenu","button":"stats","x":12,"y":34}"#, None),
-            Ok(IpcMessage::ToolbarContextMenu { button: Some("stats".to_string()), x: 12.0, y: 34.0 })
+            Ok(IpcMessage::ToolbarContextMenu { button: Some("stats".to_string()), bookmark: None, x: 12.0, y: 34.0 })
         );
         assert_eq!(
             authorize(Capability::Chrome, r#"{"cmd":"toolbarContextMenu","x":12,"y":34}"#, None),
-            Ok(IpcMessage::ToolbarContextMenu { button: None, x: 12.0, y: 34.0 })
+            Ok(IpcMessage::ToolbarContextMenu { button: None, bookmark: None, x: 12.0, y: 34.0 })
         );
     }
 }

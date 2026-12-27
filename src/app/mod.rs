@@ -3187,7 +3187,8 @@ impl Browser {
             IpcMessage::TabContextMenu { id, x, y } => self.show_tab_menu(id, x, y),
             IpcMessage::TabGroupContextMenu { group_id, x, y } => self.show_tab_group_menu(group_id, x, y),
             IpcMessage::NewTabContextMenu { x, y } => self.show_new_tab_menu(x, y),
-            IpcMessage::ToolbarContextMenu { button, x, y } => self.show_toolbar_menu(button.as_deref(), x, y),
+            IpcMessage::ToolbarContextMenu { bookmark: Some(url), x, y, .. } => self.show_bookmark_menu(url, x, y),
+            IpcMessage::ToolbarContextMenu { button, x, y, .. } => self.show_toolbar_menu(button.as_deref(), x, y),
             IpcMessage::ContextMenuAction { action, tab_id, group_id, value, url } => {
                 self.handle_context_menu_action(&action, tab_id, group_id, value, url);
             }
@@ -3296,7 +3297,7 @@ impl Browser {
                     self.views.focus_tab(id);
                 }
             }
-            IpcMessage::SaveBookmark { title } => self.save_bookmark(&title),
+            IpcMessage::SaveBookmark { url, title } => self.save_bookmark(&url, &title),
             IpcMessage::RemoveBookmark { url } => {
                 self.remove_bookmark(&url);
                 if source == Source::Overlay {
@@ -4133,6 +4134,12 @@ impl Browser {
                 {
                     let label = if title.trim().is_empty() { u.clone() } else { title };
                     self.add_bookmark(&u, &label);
+                }
+            }
+            "editBookmark" => self.edit_bookmark(),
+            "removeBookmark" => {
+                if let Some(u) = url {
+                    self.remove_bookmark(&u);
                 }
             }
             "copyUrl" | "copyLink" | "copyImageUrl" => {
