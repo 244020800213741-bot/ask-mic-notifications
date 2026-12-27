@@ -80,7 +80,7 @@ build.rs, build/   compile-time minifier (minify.rs), UI compression, public-suf
 .cargo/config.toml LIBSQLITE3_FLAGS: SQLite without the features the app never uses
 assets/icons/      pure vector UI ship mark (`ship-mark.svg`), immutable Quick Link SVGs (`quicklinks/`), and OS app icons (`.ico`, `.png`)
 packaging/         `check_tag.sh` (a tag must be the version of Cargo.toml), Windows NSIS (runs as the person, `/REMOVE_DATA=1|0`, tested by `test_installer.py`) + portable zip + MSIX for the Microsoft Store (`make_msix.ps1`, `STORE.md`), Linux .desktop/.deb/AppImage, macOS .app/.dmg
-.github/workflows/ ci.yml (cross-OS check/clippy/test/locale parity) + release.yml (tag builds) + store.yml (MSIX for the Microsoft Store) + audit.yml (known vulnerabilities)
+.github/workflows/ ci.yml (Windows and Linux: check/clippy/test/locale parity) + macos.yml (the same steps on macOS, never cancelled by a push) + release.yml (tag builds) + store.yml (MSIX for the Microsoft Store) + audit.yml (known vulnerabilities)
 ui/
   locales/         en.json + pt-BR.json + fr.json + ru.json (100% key parity)
   shared/          tokens.css (18 themes + custom, high contrast + group colors + CSS mask `.ship-mark` + custom sliders/switches), motion.css (compositor-only GPU motion), common.js, newtab.js (what a New Tab shows, shared with the preview), link_preview.js
@@ -166,8 +166,9 @@ ui/
 - Never `git add -A`. Add files by name, and never touch or include `website/`,
   `benchmarks/capture_ui.ps1`, `benchmarks/capture_v10b2.ps1`, downloads used in
   tests, logs or scratch files.
-- After authorisation: push to `main`, wait for `ci.yml` to be green on the 3
-  systems (stop there if it fails), create the annotated SemVer tag, wait for
+- After authorisation: push to `main`, wait for `ci.yml` (Windows, Linux) and
+  `macos.yml` to be green on that commit (stop there if one fails; a macOS run that
+  got no machine is started again until it has run), create the annotated SemVer tag, wait for
   `release.yml`, check every file, and give the release the same title and
   description format as the previous ones (pre-release for Open Sea).
 
