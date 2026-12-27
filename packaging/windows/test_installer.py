@@ -152,7 +152,7 @@ def try_mode(setup, work, everyone):
         # As with administrator rights that Windows had to be asked for: no copy in the temporary folder.
         check(run(f'"{setup}" /S /{mode} /D={folder}') == 0, "installs once more")
         code = run(f'"{folder}\\uninstall.exe" /S /{mode} /REMOVE_DATA=0 /RAISED _?={folder}')
-        check(code == 0 and not left(), f"the uninstaller removes itself from its folder: exit code {code}, {left()}")
+        check(code == 0 and wait_for(lambda: not left()), f"the uninstaller removes itself from its folder: exit code {code}, {left()}")
 
 
 def main():

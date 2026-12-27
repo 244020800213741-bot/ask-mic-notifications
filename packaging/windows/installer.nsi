@@ -381,6 +381,13 @@ Function un.onInit
   SetRegView 64
   ${un.GetParameters} $R0
   ClearErrors
+  ${un.GetOptions} "$R0" "/REST" $R1
+  ${IfNot} ${Errors}
+    SetOutPath "$TEMP"
+    Call un.RemoveFolder
+    Quit
+  ${EndIf}
+  ClearErrors
   ${un.GetOptions} "$R0" "/AllUsers" $R1
   ${IfNot} ${Errors}
     StrCpy $Mode "AllUsers"
@@ -714,24 +721,29 @@ Function un.RemoveData
   Call un.UseMode
 FunctionEnd
 
-; With administrator rights this program runs from its folder and not from a copy (un.onInit). Windows
-; doesn't remove a running program, but lets it be moved: it goes at the next start of the computer, from
-; a folder that only an administrator can put something else in the place of.
-Function un.RemoveItself
-  ClearErrors
-  Delete "$INSTDIR\uninstall.exe"
-  ${If} ${Errors}
-    GetTempFileName $0 "$WINDIR\Temp"
-    Delete "$0"
-    Rename "$INSTDIR\uninstall.exe" "$0"
-    Delete /REBOOTOK "$0"
-    ${If} ${FileExists} "$INSTDIR\uninstall.exe"
-      ; Another drive.
-      Delete /REBOOTOK "$INSTDIR\uninstall.exe"
-      RMDir /REBOOTOK "$INSTDIR"
+; The folder goes when nothing else is in it. What the browser had opened can hold it for a moment.
+Function un.RemoveFolder
+  StrCpy $2 0
+  ${Do}
+    Delete "$INSTDIR\uninstall.exe"
+    RMDir "$INSTDIR"
+    ${IfNot} ${FileExists} "$INSTDIR\uninstall.exe"
+    ${AndIfNot} ${FileExists} "$INSTDIR\*.*"
+      ${ExitDo}
     ${EndIf}
-  ${EndIf}
+    IntOp $2 $2 + 1
+    Sleep 250
+  ${LoopUntil} $2 >= 12
   ClearErrors
+FunctionEnd
+
+; The uninstaller that got administrator rights runs from its own folder and can't remove itself: it keeps
+; its file open. So it is started once more when it ends, without `_?=`: that one makes a copy in a
+; folder that only administrators can write to (NSIS 3.09 or newer), and the copy removes the rest.
+Function un.onUninstSuccess
+  ${If} $EXEDIR == $INSTDIR
+    Exec '"$INSTDIR\uninstall.exe" /S /REST'
+  ${EndIf}
 FunctionEnd
 
 Section "Uninstall"
@@ -747,21 +759,14 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${APP_NAME}\Desinstalar o ${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 
-  ; Remove installed files. The folder goes when nothing else is in it.
+  ; Remove installed files
   Delete "$INSTDIR\${APP_EXE}.old"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\THIRD-PARTY-NOTICES.md"
   Delete "$INSTDIR\gunwale.ico"
-  Call un.RemoveItself
-  StrCpy $2 0
-  ${Do}
-    RMDir "$INSTDIR"
-    ${IfNot} ${FileExists} "$INSTDIR\*.*"
-      ${ExitDo}
-    ${EndIf}
-    IntOp $2 $2 + 1
-    Sleep 250
-  ${LoopUntil} $2 >= 12
+  ${If} $EXEDIR != $INSTDIR
+    Call un.RemoveFolder
+  ${EndIf}
 
   ; Remove only the Default Web Browser registry keys/values written by this installer
   DeleteRegKey SHCTX "Software\Clients\StartMenuInternet\${APP_NAME}"
