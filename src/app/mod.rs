@@ -1653,8 +1653,13 @@ impl Browser {
         if self.tabs.get(id).is_none() {
             return;
         }
+        let ends_window = self.config.tabs.close_window_with_last_tab || self.is_private();
+        if self.tabs.len() == 1 && ends_window && self.downloads.borrow().active_count() > 0 {
+            // The window would take the downloads with it: it stays and shows them.
+            self.open_tab(&InternalPage::Downloads.display_url(), Placement::End);
+        }
         if self.tabs.len() == 1 {
-            if self.config.tabs.close_window_with_last_tab || self.is_private() {
+            if ends_window {
                 self.exit_requested = true;
                 return;
             }

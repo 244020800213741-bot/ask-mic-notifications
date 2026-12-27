@@ -740,7 +740,7 @@ pub struct TabsPrefs {
 impl Default for TabsPrefs {
     fn default() -> Self {
         Self {
-            close_window_with_last_tab: false,
+            close_window_with_last_tab: true,
             placement: NewTabPlacement::End,
             focus_new_tab: true,
             confirm_close_multiple: false,
