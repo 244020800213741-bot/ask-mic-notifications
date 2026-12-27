@@ -367,14 +367,10 @@ fn same_origin(a: &str, b: &str) -> bool {
         && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
-/// The ending of a file that is not whole yet.
-pub const PART_EXTENSION: &str = "gwpart";
-
 /// Where a download is until it is whole.
 pub fn part_path_for(dest: &Path) -> PathBuf {
     let mut os = dest.as_os_str().to_os_string();
-    os.push(".");
-    os.push(PART_EXTENSION);
+    os.push(".gwpart");
     PathBuf::from(os)
 }
 

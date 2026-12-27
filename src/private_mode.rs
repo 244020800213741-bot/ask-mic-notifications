@@ -11,15 +11,13 @@
 //! touching active sibling instances or unrelated files.
 
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::downloader::PART_EXTENSION;
-use crate::owner_only;
 use crate::storage::Store;
 
 /// Waits between the checks that the private profile is really gone.
@@ -112,9 +110,6 @@ pub const PRIVATE_DIR_PREFIX: &str = "gunwale-private-";
 
 /// Marker file locked exclusively while a [`PrivateProfile`] is live.
 const LOCK_FILE: &str = ".lock";
-
-/// The unfinished downloads of a private window.
-const PARTS_FILE: &str = "parts.json";
 
 /// Subdirectory passed to the web engine (`WebContext`) inside a private profile.
 const WEB_DATA_SUBDIR: &str = "web-data";
@@ -241,17 +236,6 @@ impl PrivateProfile {
         &self.dir
     }
 
-    /// Remember the unfinished files of this window. No list of downloads has them, so a start after a
-    /// sudden end finds them here ([`remove_parts`]).
-    pub fn note_parts(&self, parts: &[PathBuf]) {
-        let written = serde_json::to_vec(parts).map_err(io::Error::from).and_then(|text| {
-            owner_only::create_file(&self.dir.join(PARTS_FILE)).and_then(|mut file| file.write_all(&text))
-        });
-        if let Err(e) = written {
-            tracing::warn!("the unfinished files of a private window could not be noted: {e}");
-        }
-    }
-
     /// Best-effort synchronous recursive removal of the profile directory.
     pub fn cleanup(&mut self) {
         if self.cleaned {
@@ -366,26 +350,12 @@ pub fn cleanup_orphaned_profiles_in(base: &Path) -> usize {
         if !is_orphan_profile(pid, &path) {
             continue;
         }
-        remove_parts(&path);
         if fs::remove_dir_all(&path).is_ok() {
             removed += 1;
         }
     }
 
     removed
-}
-
-/// Take away the unfinished files of a private window that was killed. The folder for temporary files can
-/// belong to everybody: only a folder that is closed to others counts, and only names of unfinished files.
-fn remove_parts(dir: &Path) {
-    #[cfg(unix)]
-    if !fs::symlink_metadata(dir).is_ok_and(|meta| std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 == 0) {
-        return;
-    }
-    let parts = fs::read(dir.join(PARTS_FILE)).ok().and_then(|text| serde_json::from_slice::<Vec<PathBuf>>(&text).ok());
-    for part in parts.into_iter().flatten().filter(|part| part.extension().is_some_and(|e| e == PART_EXTENSION)) {
-        let _ = fs::remove_file(part);
-    }
 }
 
 /// Parse `<pid>` from `gunwale-private-<pid>-...`.
@@ -746,36 +716,6 @@ mod tests {
 
         drop(active);
         assert!(!base.path().join(format!("{PRIVATE_DIR_PREFIX}{}-0", std::process::id())).exists());
-    }
-
-    #[test]
-    fn a_killed_private_window_leaves_no_unfinished_download() {
-        let (base, downloads) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let file = |name: &str| {
-            fs::write(downloads.path().join(name), "x").unwrap();
-            downloads.path().join(name)
-        };
-        let (part, whole, other) = (file("a.zip.gwpart"), file("b.zip"), file("c.zip.gwpart"));
-        let mut killed = PrivateProfile::create_in(base.path()).unwrap();
-        killed.note_parts(std::slice::from_ref(&other));
-        // The list of now replaces the one of before. Whatever it says, only unfinished files go.
-        killed.note_parts(&[part.clone(), whole.clone()]);
-        assert_eq!((cleanup_orphaned_profiles_in(base.path()), part.exists()), (0, true), "it is open");
-        // Its folder as the next start finds it: made by another process, and nobody holds the lock.
-        drop(killed.lock.take());
-        let left = base.path().join(format!("{PRIVATE_DIR_PREFIX}{}-1-1700000000", u32::MAX - 1));
-        fs::rename(killed.dir(), &left).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let open_to = |mode| fs::set_permissions(&left, fs::Permissions::from_mode(mode)).unwrap();
-            open_to(0o755);
-            remove_parts(&left);
-            assert!(part.exists(), "a folder that somebody else can have made");
-            open_to(0o700);
-        }
-        assert_eq!(cleanup_orphaned_profiles_in(base.path()), 1);
-        assert_eq!((part.exists(), whole.exists(), other.exists()), (false, true, true));
     }
 
     #[test]
