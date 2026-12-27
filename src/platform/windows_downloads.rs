@@ -224,6 +224,9 @@ fn refuse(offer: &Offer) {
     unsafe {
         let _ = offer.args.SetCancel(true);
         let _ = offer.deferral.Complete();
+        // That answer is lost when the view closes in the same moment, as the tab of a file does. The
+        // engine went on then, and its copy stayed in the folder: for good from a private window.
+        let _ = offer.op.Cancel();
     }
 }
 

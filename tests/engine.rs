@@ -131,6 +131,8 @@ fn failure_hooks(told: Told, report: impl Fn(String) + 'static) -> TabHooks {
 thread_local! {
     /// The downloads that ended, and where their files are.
     static ENDED: RefCell<Vec<(u64, Option<PathBuf>)>> = RefCell::default();
+    /// Where the views that come next put their files.
+    static FOLDER: RefCell<PathBuf> = RefCell::default();
 }
 
 fn engine_of(chrome: &WebView, profile: &Path) -> Engine {
@@ -143,7 +145,7 @@ fn engine_of(chrome: &WebView, profile: &Path) -> Engine {
         unsure: Rc::new(|_| {}),
         by_url: Rc::new(|_| None),
         ask_before_download: Rc::new(|| false),
-        folder: Rc::new(PathBuf::new),
+        folder: Rc::new(|| FOLDER.with_borrow(PathBuf::clone)),
     };
     Engine::new(chrome, &Paths::under(profile), downloads, Rc::new(|| None))
 }
@@ -870,14 +872,16 @@ fn programs(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&
             into.borrow_mut().push(request);
         }
     });
+    let folder = tempfile::tempdir().expect("a folder for files");
+    let dest = folder.path().join("setup (1).exe");
+    FOLDER.set(folder.path().to_path_buf());
     let view = page_with(hooks);
     let ask = |name: &str| {
         view.load_url(&format!("{address}/{name}")).expect("the engine loads it");
         wait_for(Duration::from_secs(10), || !offers.borrow().is_empty());
         offers.borrow_mut().pop().unwrap_or_default()
     };
-    let folder = tempfile::tempdir().expect("a folder for files");
-    let dest = folder.path().join("setup (1).exe");
+    let files = || std::fs::read_dir(folder.path()).map_or(0, |files| files.count());
 
     let request = ask("kept");
     check("a file that a site gives is offered with its name", &request.suggested_name, "setup (1).exe");
@@ -897,8 +901,7 @@ fn programs(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&
     let request = ask("refused");
     request.offer.into_iter().for_each(platform::drop_offer);
     wait_for(Duration::from_millis(700), || false);
-    let files = std::fs::read_dir(folder.path()).map_or(0, |files| files.count());
-    check("what nobody wants is not written", &files.to_string(), "1");
+    check("what nobody wants is not written", &files().to_string(), "1");
 
     view.load_url(&format!("{address}/page")).expect("the engine loads it");
     let click = "document.links.length && document.links[0].click()";
@@ -911,6 +914,14 @@ fn programs(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&
     });
     let refused = offers.borrow_mut().pop().map(|request| (request.url, request.offer));
     check("a link to a file that is gone doesn't stay silent", &format!("{refused:?}"), &format!("{:?}", Some((format!("{address}/kept"), None::<u64>))));
+
+    // A tab that was opened for a file closes in the moment in which our own downloader has it.
+    let request = ask("closed");
+    let offered = request.offer.is_some();
+    request.offer.into_iter().for_each(platform::drop_offer);
+    drop(view);
+    wait_for(Duration::from_secs(2), || false);
+    check("nor when its tab closes at once", &format!("{offered} {}", files()), "true 1");
 }
 
 /// The sidebar opens over a page: the part under it is neither seen nor gets the pointer, and the page
