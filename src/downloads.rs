@@ -269,12 +269,18 @@ pub fn prepare_folder(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Whether a file runs something when it is opened. SmartScreen knows these by their reputation.
+/// Whether a file runs something when it is opened, or brings files that do: programs, scripts, documents
+/// with macros, what Windows opens with a tool of its own, packed files and disk images. SmartScreen knows
+/// these by their reputation.
 pub fn is_program(name: &str) -> bool {
-    const KINDS: [&str; 34] = [
-        "appinstaller", "application", "appx", "appxbundle", "bat", "cmd", "com", "cpl", "dll", "exe", "hta", "img",
-        "iso", "jar", "js", "jse", "lnk", "msc", "msi", "msix", "msixbundle", "msp", "pif", "ps1", "reg", "scf", "scr",
-        "url", "vbe", "vbs", "vhd", "vhdx", "wsf", "wsh",
+    const KINDS: [&str; 80] = [
+        "7z", "ade", "adp", "appinstaller", "application", "appref-ms", "appx", "appxbundle", "bat", "cab", "chm",
+        "cmd", "com", "cpl", "diagcab", "dll", "docm", "dotm", "exe", "gadget", "hlp", "hta", "img", "inf", "ins",
+        "iqy", "iso", "isp", "jar", "jnlp", "js", "jse", "library-ms", "lnk", "mde", "msc", "msi", "msix",
+        "msixbundle", "msp", "mst", "ocx", "pif", "potm", "ppam", "ppkg", "pptm", "ps1", "psm1", "rar", "rdp", "reg",
+        "scf", "scr", "sct", "search-ms", "searchconnector-ms", "settingcontent-ms", "slk", "sys", "theme",
+        "themepack", "udl", "url", "vb", "vbe", "vbs", "vhd", "vhdx", "website", "wim", "ws", "wsf", "wsh", "xbap",
+        "xlam", "xll", "xlsm", "xltm", "zip",
     ];
     let kind = split_ext(name).1.trim_start_matches('.').to_ascii_lowercase();
     KINDS.contains(&kind.as_str())
@@ -293,6 +299,12 @@ pub fn engine_writes(url: &str, name: &str, total: Option<u64>, accelerated: boo
     let from_site = url.starts_with("http://") || url.starts_with("https://");
     let big = total.is_some_and(|total| total >= crate::downloader::MIN_MULTIPART_BYTES);
     !(from_site && accelerated && big) || (checked && is_program(name))
+}
+
+/// Whether a file that is asked for once more, or from a menu, has to come through the engine: ours has no
+/// SmartScreen. `error`: why it failed before. `checked`: SmartScreen looks at what the engine downloads.
+pub fn only_through_engine(name: &str, error: Option<&str>, checked: bool) -> bool {
+    error.is_some_and(|error| error.starts_with(crate::downloader::BLOCKED)) || (checked && is_program(name))
 }
 
 /// Whether the engine has so much of a file already that another start would only take longer.
@@ -839,8 +851,17 @@ mod tests {
     }
 
     #[test]
+    fn what_was_blocked_never_comes_without_a_look() {
+        let blocked = format!("{}7", crate::downloader::BLOCKED);
+        assert!(only_through_engine("a.pdf", Some(&blocked), false), "also when SmartScreen was turned off since");
+        assert!(only_through_engine("a.exe", Some("network error: 1"), true) && only_through_engine("a.exe", None, true));
+        assert!(!only_through_engine("a.exe", Some("network error: 1"), false), "nobody would look at it there either");
+        assert!(!only_through_engine("a.pdf", None, true));
+    }
+
+    #[test]
     fn kinds_of_files() {
-        for name in ["WaveTaskbar (1).exe", "setup.MSI", "a.tar.ps1", "x.lnk"] {
+        for name in ["WaveTaskbar (1).exe", "setup.MSI", "a.tar.ps1", "x.lnk", "a.zip", "a.SettingContent-ms", "b.xlsm"] {
             assert!(is_program(name) && is_no_page(name), "{name}");
         }
         for name in ["report.pdf", "photo.JPG", "a.tar.gz", "notes.txt"] {

@@ -27,7 +27,7 @@ use crate::startup;
 use crate::storage::{
     Answer, ClearSelection, DownloadRecord, DownloadState, ImportBatchSummary, Job, Query, StorageEvent, unix_now,
 };
-use crate::tabs::TabId;
+use crate::tabs::{Placement, TabId};
 use crate::uninstaller::{self, UninstallError};
 use crate::userscripts::UserScriptRule;
 use crate::vault::{ContactProfile, DocumentEntry, OpenError, PasswordEntry, PaymentMethod, Vault, VaultCounts};
@@ -663,7 +663,14 @@ impl Browser {
         let replaces = downloads::is_taken(&dest);
         self.remember_download_request(id, req.clone());
         self.store_start(id);
+        // The site gave the engine nothing: ours would only say why, and never bring a program that
+        // SmartScreen didn't see.
+        let unseen = req.offer.is_none() && downloads::only_through_engine(&req.suggested_name, None, self.checks_files());
         match req.offer {
+            None if unseen => {
+                let error = Some(format!("{}no answer for the engine", downloader::NOT_GIVEN));
+                self.end_download(id, false, false, None, None, error);
+            }
             Some(offer) if engine => self.let_engine_write(id, offer, replaces),
             _ => self.fetch(id, req, dest, replaces),
         }
@@ -1046,7 +1053,26 @@ impl Browser {
         }
     }
 
+    /// Whether SmartScreen looks at what the engine downloads.
+    fn checks_files(&self) -> bool {
+        cfg!(windows) && self.engine_switches.smart_screen
+    }
+
+    /// Ask for a file from a menu, with a question where to save it.
+    pub(super) fn save_from_menu(&mut self, req: PendingDownload) {
+        if downloads::only_through_engine(&req.suggested_name, None, self.checks_files()) {
+            return self.download_in_tab(&req.url);
+        }
+        self.start_save_as_download(req);
+    }
+
+    /// Let the engine ask for a file. The tab closes when the answer is one ([`Self::on_download_requested`]).
+    fn download_in_tab(&mut self, url: &str) {
+        self.open_behind(None, url, Placement::End);
+    }
+
     pub(super) fn retry_download(&mut self, id: &str) {
+        let mut before = None;
         let req = match parse_download_id(id) {
             Some(DownloadRef::Session(n)) => {
                 let model = self.downloads.borrow();
@@ -1056,6 +1082,7 @@ impl Browser {
                 else {
                     return;
                 };
+                before = item.error.clone();
                 self.download_requests.get(&n).cloned().unwrap_or_else(|| PendingDownload {
                     url: item.url.clone(),
                     suggested_name: item.file_name.clone(),
@@ -1082,7 +1109,12 @@ impl Browser {
             }
             None => return,
         };
-        if is_web(&req.url) {
+        if !is_web(&req.url) {
+            return;
+        }
+        if downloads::only_through_engine(&req.suggested_name, before.as_deref(), self.checks_files()) {
+            self.download_in_tab(&req.url);
+        } else {
             self.on_download_requested(req);
         }
     }

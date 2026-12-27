@@ -1325,6 +1325,35 @@ pub const TYPED_TEXT_FILE: Option<&str> = None;
 
 pub fn remember_forms(_view: &WebView, _on: bool) {}
 
+/// Mark a file as coming from the Internet, as other browsers do: Gatekeeper and XProtect then look at a
+/// program before it is opened the first time. The address stays out of it. A mark that the file has
+/// already, from the engine, stays as it is.
+pub fn quarantine(file: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let file = std::ffi::CString::new(file.as_os_str().as_bytes())?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    // Kind (downloaded, not looked at yet), time, program, and an id that only a list of the system needs.
+    let mark = format!("0081;{now:08x};{};", crate::branding::APP_NAME);
+    // SAFETY: both names are C strings, and the size is the one of the text.
+    let done = unsafe {
+        libc::setxattr(
+            file.as_ptr(),
+            QUARANTINE.as_ptr(),
+            mark.as_ptr().cast(),
+            mark.len(),
+            0,
+            libc::XATTR_CREATE | libc::XATTR_NOFOLLOW,
+        )
+    };
+    match std::io::Error::last_os_error() {
+        _ if done == 0 => Ok(()),
+        e if e.raw_os_error() == Some(libc::EEXIST) => Ok(()),
+        e => Err(e),
+    }
+}
+
+const QUARANTINE: &std::ffi::CStr = c"com.apple.quarantine";
+
 /// How much memory the computer still has. The system compresses memory long before it runs out and
 /// says itself when it gets tight: 1 is normal, 2 a warning and 4 critical.
 pub fn memory_pressure() -> Pressure {
@@ -1361,6 +1390,29 @@ mod tests {
         assert_eq!(cleared(cookies), [false, false, false, true, true, true]);
         assert_eq!(cleared(ClearKinds { history: true, forms: true, ..Default::default() }), [false; 6]);
         assert_eq!(cleared(ClearKinds { everything: true, ..Default::default() }), [true; 6]);
+    }
+
+    #[test]
+    fn a_download_is_marked_once() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("instalação.dmg");
+        assert!(quarantine(&file).is_err(), "it is not there");
+        std::fs::write(&file, "x").unwrap();
+        let mark = || {
+            let name = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+            let mut text = [0u8; 200];
+            // SAFETY: C strings, and the size of the buffer.
+            let len = unsafe {
+                libc::getxattr(name.as_ptr(), QUARANTINE.as_ptr(), text.as_mut_ptr().cast(), text.len(), 0, 0)
+            };
+            String::from_utf8(text[..usize::try_from(len).unwrap()].to_vec()).unwrap()
+        };
+        quarantine(&file).unwrap();
+        let first = mark();
+        assert!(first.starts_with("0081;") && first.contains(crate::branding::APP_NAME), "{first}");
+        quarantine(&file).unwrap();
+        assert_eq!(mark(), first);
     }
 
     #[test]

@@ -34,8 +34,9 @@ const LOOK_EVERY: Duration = Duration::from_millis(500);
 const QUIET: Duration = Duration::from_secs(2);
 /// A file that the engine closed, and that hasn't grown for this long, will never be whole.
 const DEAD: Duration = Duration::from_secs(60);
-/// SmartScreen answers in well under a second. After this the person decides; its answer still counts.
-const ASK_AFTER: Duration = Duration::from_secs(4);
+/// SmartScreen answers in well under a second, and later on a slow line. After this the person decides, and
+/// its answer still counts until then: a "Keep" ends the wait for it.
+const ASK_AFTER: Duration = Duration::from_secs(10);
 /// The engine tries a lost connection again at once, five times. We try after these times more, for
 /// a network that is back only then.
 const TRY_AGAIN_AFTER: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];

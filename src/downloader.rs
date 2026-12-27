@@ -664,7 +664,10 @@ fn finalize_part_file(part: &Path, dest: &Path) -> io::Result<()> {
     // The rename keeps the mark, so the file never has its own name without it. FAT32, exFAT and
     // some network drives have no place for one: the download is as good there as before.
     #[cfg(windows)]
-    if let Err(e) = mark_from_internet(part) {
+    let marked = mark_from_internet(part);
+    #[cfg(not(windows))]
+    let marked = crate::platform::quarantine(part);
+    if let Err(e) = marked {
         tracing::warn!("a download could not be marked as coming from the Internet: {e}");
     }
     match crate::config::patiently(|| fs::rename(part, dest)) {

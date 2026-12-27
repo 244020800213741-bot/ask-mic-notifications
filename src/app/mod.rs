@@ -5112,7 +5112,7 @@ impl Browser {
                         suggested = format!("{suggested}.html");
                     }
                     let referer = self.tabs.active().filter(|t| is_web(&t.url)).map(|t| t.url.clone());
-                    self.start_save_as_download(PendingDownload {
+                    self.save_from_menu(PendingDownload {
                         url: target_url,
                         referer,
                         not_a_page: action != "savePageAs" && downloads::is_no_page(&suggested),

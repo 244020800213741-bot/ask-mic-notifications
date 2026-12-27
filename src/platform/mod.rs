@@ -241,6 +241,13 @@ pub fn ending_download() -> Option<u64> {
     None
 }
 
+/// macOS looks at what a marked file is before it opens it the first time. Windows has a mark of its own
+/// (`downloader::mark_from_internet`), and Linux none.
+#[cfg(not(target_os = "macos"))]
+pub fn quarantine(_file: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Only Windows loads files of other programs into this one.
 #[cfg(not(target_os = "windows"))]
 pub fn keep_hooks_out() {}

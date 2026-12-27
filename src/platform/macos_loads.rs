@@ -274,7 +274,11 @@ fn watch_end(download: &WKDownload) {
 }
 
 unsafe extern "C-unwind" fn download_done(delegate: &AnyObject, method: Sel, download: &WKDownload) {
-    ENDING.set(id_of(download));
+    let named = named(download);
+    if let Some(Err(e)) = named.as_ref().map(|(_, file)| super::quarantine(file)) {
+        tracing::warn!("a download could not be marked as coming from the Internet: {e}");
+    }
+    ENDING.set(named.map(|(id, _)| id));
     if let Some(wrys) = WRY_DOWNLOAD_DONE.get() {
         // SAFETY: the arguments that WebKit gave us, on the same thread.
         unsafe { wrys(delegate, method, download) };
@@ -289,7 +293,7 @@ unsafe extern "C-unwind" fn download_failed(
     error: *mut AnyObject,
     data: *mut AnyObject,
 ) {
-    ENDING.set(id_of(download));
+    ENDING.set(named(download).map(|(id, _)| id));
     if let Some(wrys) = WRY_DOWNLOAD_FAILED.get() {
         // SAFETY: the arguments that WebKit gave us, on the same thread.
         unsafe { wrys(delegate, method, download, error, data) };
@@ -297,9 +301,10 @@ unsafe extern "C-unwind" fn download_failed(
     ENDING.set(None);
 }
 
-fn id_of(download: &WKDownload) -> Option<u64> {
+/// The id and the place of a download.
+fn named(download: &WKDownload) -> Option<(u64, PathBuf)> {
     let is_it = |of: &Weak<WKDownload>| of.load().is_some_and(|of| std::ptr::eq(&*of, download));
-    DOWNLOADS.with_borrow(|list| list.iter().find(|d| is_it(&d.download))?.named.as_ref().map(|(id, _)| *id))
+    DOWNLOADS.with_borrow(|list| list.iter().find(|d| is_it(&d.download))?.named.clone())
 }
 
 /// The download whose end wry is telling about right now.
