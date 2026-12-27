@@ -9,7 +9,7 @@
   1.0-b8 &bull; Keel (Open Sea) &middot; MIT &middot; <a href="https://github.com/Hansolox80/gunwale/releases">Releases</a> &middot; <a href="VERSIONING.md">Versioning</a> &middot; <a href="design.md">Design</a>
 </p>
 
-Gunwale is an open-source desktop browser written in Rust (`tao` + `wry`, edition 2024). Instead of bundling Chromium, it uses the web engine already installed on your system (WebView2 on Windows, WebKitGTK 4.1 on Linux, WKWebView on macOS) behind a frameless interface made of plain embedded HTML, CSS, and JavaScript. The Windows release binary is about **5.9 MB** (`lto = "fat"`, stripped, no executable packer) with no Electron, Node.js, React, bundler, telemetry, or background update daemon.
+Gunwale is an open-source desktop browser written in Rust (`tao` + `wry`, edition 2024). Instead of bundling Chromium, it uses the web engine already installed on your system (WebView2 on Windows, WebKitGTK 4.1 on Linux, WKWebView on macOS) behind a frameless interface made of plain embedded HTML, CSS, and JavaScript. The Windows release binary is about **6.5 MB** (`lto = "fat"`, stripped, no executable packer) with no Electron, Node.js, React, bundler, telemetry, or background update daemon.
 
 ![Gunwale New Tab](docs/screenshots/newtab.png)
 
@@ -18,11 +18,12 @@ Gunwale is an open-source desktop browser written in Rust (`tao` + `wry`, editio
 - **Multi-part accelerated Rust downloader (`src/downloader.rs`):** the first answer of the server already brings the file, and byte-range downloads are then split into parallel workers (up to 16 connections, fixed 64 KiB buffer per worker) with dynamic work-stealing, manual redirect resilience (up to 10 hops) for CDNs, same-origin cookie isolation, transparent single-stream fallback, and zero-CPU `Condvar` pause/resume. Includes a native 368 px Downloads popover with open folder, inline search, retry, pause all, clear and double-click **Open when done**.
 - **Open-canvas native error page (`gunwale://error`):** replaces engine built-in error pages completely (zero Edge branding) with a plain explanation, tips you can act on, the engine's error code, real on-demand Rust network diagnostics (internet reachability, DNS resolution, TCP connect latency), and smart ad/tracker click-redirect clean target extraction.
 - **Address bar that completes addresses (`src/autocomplete.rs`):** the first letters of a site you visit often are completed in place from your history and bookmarks, on this computer only. Enter accepts, Backspace gives up, and accents, input methods and pasted text are never interrupted.
+- **Time Machine (`gunwale://timemachine`, `src/timemachine/`):** keeps copies of the pages you visit, only on this computer, so that you can see what changed (text line by line, appearance side by side or under a divider, links and images), read a page offline without its scripts, recover its texts, images and links, and bring back the tabs of another day. It reads a page once, after it settled, and never writes to it: no observers, no hooks. What is typed in forms, sign-in and payment pages, and private windows are never saved. Each part is kept once (SHA-256), compressed, under a limit that you choose (100 MB to 2 GB, 250 MB at first). Three modes: smart, only watched sites, only when you ask.
 - **Local statistics (`gunwale://stats`):** 100% local SQLite dashboard (schema v5) (`Today`, `7d`, `30d`, `All`) with zero chart libraries, zero telemetry, live Rust RAM readout, blocked/visited domain breakdowns, daily activity, time-of-day distribution, and download stats. Private Browsing is never recorded.
 - **Native styled context menus:** rendered in the shared `overlay` view (zero extra WebViews) across tabs, tab groups, web pages, New Tab, and toolbar icons — right-click optional toolbar icons (Downloads, Private Window, Statistics, etc.) to hide or restore them directly from the bar or Settings.
 - **Public AdBlock lists (`src/adblock.rs`):** Peter Lowe's Ad and Tracking Server List, EasyList, EasyPrivacy, uBlock Origin Filters, EasyList Cookie, and Fanboy's Annoyances in 3 selectable sizes (**Compact**, **Balanced**, **Full**). Lazy-loaded binary snapshots keep idle RAM at zero, read in the background and paired with a strict same-site first-party guard, domain-only cosmetic CSS, weekly `ETag`/`304` updates, custom rules, and per-site exceptions. On Linux and macOS, where WebKit takes at most 150,000 rules per list, larger sets are split into several native lists, so none is ignored; on Windows the built-in engine checks each request and has no such limit.
-- **Clean New Tab & deep customization:** a New Tab with only search and quick links, or with patterns, a blurred photo, clock, notes and 4 ready layouts, a **live New Tab preview** inside `Settings → New Tab page`, 18 curated pure-CSS themes (one for light and one for dark, following the system) plus **Custom Theme Studio** (live WCAG contrast check & JSON import/export), an accent colour for any theme, 3 densities, collapsible/resizable **Vertical Sidebar** (`Ctrl+B`) that can open under the pointer, **Tab Groups** with drag-and-drop, **Split View** (`Ctrl+Alt+S`), **Tab Search** (`Ctrl+Shift+A`), **Tab Hover Cards**, **Energy Saver**, opt-in **Page Preloading** (off by default), and live `en` / `pt-BR` / `fr` / `ru` switching (**1,408 keys**, exact parity tested).
-- **Shortcuts, search engines & one file for all of it (`src/keys.rs`, `src/customization.rs`):** 44 commands with keys you can change and a check for conflicts, search engines of your own with a keyword in the address bar (`yt rust`, `gh gunwale`), and export/import of the whole customization as one JSON file without passwords, history or privacy choices.
+- **Clean New Tab & deep customization:** three complete New Tab pages to start from (Zen, Classic, Dashboard), a blank page or a site of yours, with patterns, a blurred photo, clock and notes, a **live New Tab preview** inside `Settings → New Tab page`, 18 curated pure-CSS themes (one for light and one for dark, following the system) plus **Custom Theme Studio** (live WCAG contrast check & JSON import/export), an accent colour for any theme, 3 densities, a **Vertical Sidebar** (`Ctrl+B`) that can stay as icons and open over the page under the pointer, **Tab Groups** with drag-and-drop, **Split View** (`Ctrl+Alt+S`), **Tab Search** (`Ctrl+Shift+A`), **tab cards** with a picture and the memory of the page, **Energy Saver**, opt-in **Page Preloading** (off by default), and live `en` / `pt-BR` / `fr` / `ru` switching (**1,697 keys**, exact parity tested).
+- **Shortcuts, search engines & one file for all of it (`src/keys.rs`, `src/customization.rs`):** 46 commands with keys you can change and a check for conflicts, search engines of your own with a keyword in the address bar (`yt rust`, `gh gunwale`), and export/import of the whole customization as one JSON file without passwords, history or privacy choices.
 - **Links behind the page & their address in a corner:** middle click, `Ctrl`+click and *Open link in new tab* load in the background on the three systems (`Shift` brings the tab to the front), and the address of the link under the pointer shows in a corner, with the host never cut.
 - **Encrypted local vault & smart login popup (`src/vault.rs`, `src/autofill.rs`):** lazy AES-256-GCM vault (key sealed with DPAPI on Windows, kept in the system keyring on Linux, or in a `0600` file on macOS and where there is no keyring) for passwords, payment methods (never stores CVV), addresses, and documents, paired with a top-right save/update and 1-click autofill popup reusing the shared `overlay` view. Strict origin matching never downgrades HTTPS to HTTP; disabled in Private Browsing; CSV import/export and dedicated `gunwale://passwords`.
 - **In-app uninstaller (`src/uninstaller.rs`):** remove Gunwale right from Settings with an explicit choice between **Keep my data** and **Delete all personal data** (Windows NSIS `/REMOVE_DATA=0|1` or detached cleanup helper for portable/Unix). A copy in your own folder installs, updates and uninstalls on Windows without administrator rights.
@@ -296,7 +297,7 @@ The memory comes from the graphics driver, which now loads only for pages that d
 - **Multi-profile Migration v3 (`src/migration.rs`):** auto-detects profiles from Chrome, Edge, Brave, Opera/GX, Vivaldi, Chromium, Arc (Windows), Firefox, LibreWolf, Waterfox, and Zen; scans preview counts; reads temporary read-only copies; preserves nested bookmark folders (`bookmark_folders`), history range (`days30`/`days90`/`all`), Top Sites, and search engines (`Web Data`) with one-click Undo (`import_batch_id`), plus Netscape HTML and JSON backup/restore.
 - **Site Scripts & Styles (`src/userscripts.rs`):** per-domain Custom CSS and isolated JS rules with zero access to browser IPC or tokens and zero RAM cost when empty.
 - **Automatic and one-click updates (`src/updater.rs`, `src/update_install.rs`):** checks GitHub Releases at each start (at most once a day with automatic updates off) using `ETag`/`304`, on the Harbor (Stable) or Open Sea (Beta) channel. **Update and restart** downloads the file for your system, checks its SHA-256, swaps it with a way back and restores tabs, groups and drafts. It works with the Windows installer and portable versions, the Linux AppImage, `.deb` and single binary, and the macOS app. No daemon, no scheduled task.
-- **Internal pages:** `gunwale://newtab`, `gunwale://welcome`, `gunwale://settings` (13 sections), `gunwale://passwords`, `gunwale://stats`, `gunwale://bookmarks`, `gunwale://history`, `gunwale://downloads`, `gunwale://about`, `gunwale://error`, and `gunwale://https-warning`.
+- **Internal pages:** `gunwale://newtab`, `gunwale://welcome`, `gunwale://settings` (14 sections), `gunwale://passwords`, `gunwale://stats`, `gunwale://bookmarks`, `gunwale://history`, `gunwale://downloads`, `gunwale://timemachine`, `gunwale://about`, `gunwale://error`, and `gunwale://https-warning`.
 
 ## Build from source
 
@@ -361,6 +362,7 @@ All global shortcuts work even while a website has focus, and can be changed in 
 | Last session | `session.json` | `~/.config/gunwale/session.json` |
 | Site scripts & styles (created only if used) | `userscripts.json` | `~/.config/gunwale/userscripts.json` |
 | History, bookmarks, folders, downloads, zoom, favicons, local stats | `storage.sqlite3` | `~/.local/share/gunwale/storage.sqlite3` |
+| Time Machine: saved pages and sessions (created with the first one) | `timemachine.sqlite3` | `~/.local/share/gunwale/timemachine.sqlite3` |
 | Encrypted vault (created only when used) | `vault` table / key | OS DPAPI (Windows), system keyring (Linux), or `0600` key file (macOS, Linux without a keyring) |
 | Web profile (cookies, cache) | engine data folder | `~/.local/share/gunwale/web-data` |
 
@@ -384,7 +386,7 @@ Private windows use a temporary folder and never touch the files above. It is de
 ```text
 assets/icons/          Pure-vector ship mark, Quick Link SVGs, and OS app icons (embedded via build.rs)
 packaging/             Windows NSIS (/REMOVE_DATA=1|0) & portable zip, Linux .desktop/.deb/AppImage, macOS .app/.dmg
-.github/workflows/     ci.yml (check/clippy/test/locale parity on Windows and Linux), macos.yml (the same checks on macOS), release.yml, store.yml (Microsoft Store package) and audit.yml (known vulnerabilities)
+.github/workflows/     ci.yml (check/clippy/test/locale parity on Windows and Linux), macos.yml (the same checks on macOS, and a test that opens the packaged app), release.yml, store.yml (Microsoft Store package) and audit.yml (known vulnerabilities)
 src/
   main.rs              Entry point, orphan cleanup, multi-window tao event loop
   branding.rs          Single source of truth for product name, scheme, codename, and repo URLs
@@ -397,6 +399,9 @@ src/
   adblock.rs           Public list tiers (compact/balanced/full), snapshots, cosmetic CSS, ad-redirect extractor
   privacy.rs           Privacy profiles, tracking-parameter stripper, HTTPS-Only, conditional JS shields
   private_mode.rs      Ephemeral Private Browsing profiles & startup orphan cleanup
+  timemachine/         Time Machine: reads a page once, writes it again without scripts, keeps and compares it
+  drawer.rs            The narrow sidebar that opens over the page: when, how far, how fast
+  import_preview.rs    What an imported customization changes, before it is accepted
   stats.rs             100% local SQLite statistics engine (no Private Mode tracking)
   vault.rs             Lazy AES-256-GCM local encrypted vault & CSV import/export
   autofill.rs          Origin-strict autofill & login/signup detector
@@ -416,11 +421,11 @@ src/
   favicons.rs, downloads.rs, zoom.rs, page_scripts.rs, wallpaper.rs, pictures.rs
   platform/            Windows (WebView2/DWM), Linux (WebKitGTK), macOS (WKWebView)
 ui/
-  locales/             en, pt-BR, fr & ru (1,408 keys, exact parity tested)
+  locales/             en, pt-BR, fr & ru (1,697 keys, exact parity tested)
   shared/              tokens.css, motion.css, common.js, newtab.js
   chrome/              Frameless top bar, vertical sidebar, Tab Groups, Split View, clean NTP
   overlay/             Shared overlay: popovers, 368px Downloads popover, native context menus, login popups
-  pages/               settings, stats, error (error.css), passwords, welcome, about, bookmarks, history, downloads, https_warning, notfound
+  pages/               settings, stats, error (error.css), passwords, welcome, about, bookmarks, history, downloads, timemachine, https_warning, notfound
 ```
 
 See [`CLAUDE.md`](CLAUDE.md) and [`design.md`](design.md) for architecture and visual conventions.
@@ -444,7 +449,7 @@ cargo test
 
 Gunwale uses **Harbor** (Stable / *Latest*), **Open Sea** (Beta & RC / *Pre-release*), and future **Storm** (Nightly) channels with nautical codenames backed by SemVer 2.0.0. See [`VERSIONING.md`](VERSIONING.md).
 
-- **Current — `1.0-b8` (Keel, `1.0.0-beta.8`, Open Sea):** editable shortcuts, search keywords, 18 themes, New Tab layouts and one file for the whole customization, links behind the page, no administrator rights on Windows, less memory while minimized, French and Russian, search in Settings, page videos in screen recordings and optional SmartScreen on Windows, automatic updates, addresses completed as you type, every ad-block rule on Linux, build attestations, frameless chrome, multi-part Rust downloader & native Downloads popover, open-canvas `gunwale://error` with on-demand diagnostics, local `gunwale://stats`, native context menus with toolbar hide/restore, public AdBlock list tiers, live 2-column New Tab Mini-Preview, encrypted local vault & smart login popup, in-app uninstaller, Migration v3 with Undo, Custom Theme Studio, Vertical Sidebar, Tab Groups, Split View, and `en` / `pt-BR` / `fr` / `ru`.
+- **Current — `1.0-b8` (Keel, `1.0.0-beta.8`, Open Sea):** the Time Machine, editable shortcuts, search keywords, 18 themes, New Tab layouts and one file for the whole customization, links behind the page, no administrator rights on Windows, less memory while minimized, French and Russian, search in Settings, page videos in screen recordings and optional SmartScreen on Windows, automatic updates, addresses completed as you type, every ad-block rule on Linux, build attestations, frameless chrome, multi-part Rust downloader & native Downloads popover, open-canvas `gunwale://error` with on-demand diagnostics, local `gunwale://stats`, native context menus with toolbar hide/restore, public AdBlock list tiers, live 2-column New Tab Mini-Preview, encrypted local vault & smart login popup, in-app uninstaller, Migration v3 with Undo, Custom Theme Studio, Vertical Sidebar, Tab Groups, Split View, and `en` / `pt-BR` / `fr` / `ru`.
 - **Next:** the Microsoft Store release (submitted) and signed installers, live macOS/Linux benchmark verification, additional community locales, and optional end-to-end encrypted sync.
 
 ## Contributing

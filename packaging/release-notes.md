@@ -8,12 +8,18 @@
 
 ## Highlights
 
+### Time Machine
+- **See what changed in a page:** Gunwale can keep copies of the pages you visit, only on your computer, and compare two of them: the text line by line, the appearance side by side, the links and the images.
+- **Get back what is gone:** read a saved page offline, copy its text, save its images, or export it.
+- **Bring back your tabs:** open the tabs of another day, or only some of them, in a new window.
+- **You decide:** save pages by itself, only the sites you watch, or only when you ask, under a limit of disk space. What you type, sign-in and payment pages and private windows are never saved.
+
 ### Make it yours
 - **Themes:** 18 instead of 10, with one for light and one for dark that follow the system while the browser is open. Pick an accent colour for any theme, or start from one and save up to 30 of your own.
-- **Keyboard shortcuts you can change:** 44 commands in `Settings → Search & shortcuts`, with a warning when two would use the same keys.
+- **Keyboard shortcuts you can change:** 46 commands in `Settings → Search & shortcuts`, with a warning when two would use the same keys.
 - **Search engines with a keyword:** type `yt rust` in the address bar to search YouTube, or add engines of your own.
-- **New Tab page:** patterns, gradients or a photo with blur and dimming; clock, greeting, notes and a summary; four ready layouts; or a blank page or any address instead.
-- **Layout:** three densities, a narrow sidebar that opens under the pointer, more toolbar buttons, corners, interface size and animations.
+- **New Tab page:** patterns, gradients or a photo with blur and dimming; clock, greeting, notes and a summary; three complete pages to start from; or a blank page or any address instead.
+- **Layout:** three densities, a narrow sidebar of icons that opens over the page under the pointer, more toolbar buttons, corners, interface size and animations.
 - **Tabs:** choose what a double click or the wheel does, and whether the browser asks before it closes a window with several tabs.
 - **One file for all of it:** export and import your customization. Passwords, cookies, history and privacy choices are never in it.
 
@@ -124,6 +130,7 @@ Get-FileHash -Algorithm SHA256 .\gunwale-v1.0.0-beta.8-windows-x64-setup.exe
 <!-- pt-BR
 **Gunwale 1.0-b8** fica do seu jeito, dos atalhos de teclado à Nova Aba. No Windows, instala e desinstala sem pedir permissão de administrador. Também corrige mais de cem defeitos.
 
+- **Máquina do Tempo:** guarda cópias das páginas que você visita, só no seu computador, para comparar o que mudou, ler offline e recuperar textos, imagens e sessões de abas.
 - **Personalização:** 18 temas, cor de destaque, densidade, barra lateral que abre com o ponteiro, atalhos que você muda e tudo em um arquivo para levar.
 - **Links em segundo plano:** o botão do meio e `Ctrl`+clique abrem a aba atrás da página, e o endereço do link aparece no canto.
 - **Buscadores com palavra-chave:** digite `yt rust` para buscar no YouTube, ou adicione os seus.
@@ -134,6 +141,7 @@ Get-FileHash -Algorithm SHA256 .\gunwale-v1.0.0-beta.8-windows-x64-setup.exe
 <!-- fr
 **Gunwale 1.0-b8** s’adapte à vos goûts, des raccourcis clavier à la page Nouvel onglet. Sous Windows, il s’installe et se désinstalle sans droits d’administrateur. Cette version corrige aussi plus de cent défauts.
 
+- **Machine à remonter le temps :** garde des copies des pages visitées, seulement sur votre ordinateur, pour voir ce qui a changé, les lire hors ligne et retrouver textes, images et sessions.
 - **Personnalisation :** 18 thèmes, couleur d’accent, densité, barre latérale qui s’ouvre sous le pointeur, raccourcis modifiables et un fichier pour tout emporter.
 - **Liens en arrière-plan :** le bouton du milieu et `Ctrl`+clic ouvrent l’onglet derrière la page, et l’adresse du lien s’affiche dans un coin.
 - **Moteurs de recherche avec mot-clé :** tapez `yt rust` pour chercher sur YouTube, ou ajoutez les vôtres.
@@ -144,6 +152,7 @@ Get-FileHash -Algorithm SHA256 .\gunwale-v1.0.0-beta.8-windows-x64-setup.exe
 <!-- ru
 **Gunwale 1.0-b8** настраивается на ваш вкус: от сочетаний клавиш до новой вкладки. В Windows он устанавливается и удаляется без прав администратора. Исправлено больше ста ошибок.
 
+- **Машина времени:** хранит копии посещённых страниц только на вашем компьютере: можно увидеть, что изменилось, читать без интернета и вернуть тексты, картинки и вкладки.
 - **Настройка внешнего вида:** 18 тем, цвет акцента, плотность, боковая панель под указателем, свои сочетания клавиш и один файл со всеми настройками.
 - **Ссылки в фоне:** средняя кнопка и `Ctrl`+щелчок открывают вкладку за страницей, а адрес ссылки виден в углу.
 - **Поиск по ключевому слову:** введите `yt rust`, чтобы искать на YouTube, или добавьте свои системы.

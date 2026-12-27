@@ -26,7 +26,7 @@ A lightweight, open-source (MIT) desktop web browser written in Rust named **Gun
 ```
 src/
   main.rs          entry point: logging, config, orphan cleanup, multi-window tao event loop -> Browser
-  keys.rs          keyboard shortcuts: 44 commands, their usual keys on each system, the person's changes, what is refused
+  keys.rs          keyboard shortcuts: 46 commands, their usual keys on each system, the person's changes, what is refused
   launch.rs        command line (addresses, `--private`, `--help`, `--version`) and single instance per profile: lock file + hand-over to the running copy
   lib.rs           module list (everything is testable as a library)
   autofill.rs      autofill preferences, strict origin matching (no HTTPS->HTTP downgrade), smart login/signup form detector
@@ -37,11 +37,16 @@ src/
     mod.rs         IPC, events, zero-idle-CPU timers, tab/webview/split lifecycle, HTTPS-Only, error recovery, login popups, stats recorder
     overlay.rs     shared overlay panels (suggestions, find, bookmark, privacy shield, downloads, tab search, hover card, native context menus, login save/autofill popups — zero extra WebView)
     pages.rs       internal pages (settings, welcome, passwords, stats, error, history, bookmarks, downloads, about), vault, migration, uninstaller
+    timemachine.rs when a page is read for the Time Machine, its page, panel, sessions, and what it answers
+    windows.rs     the normal windows of one profile: what they share, and what they tell each other
     updates.rs     the update a person sees: check, card state, automatic updates (when a restart may happen), "Update and restart", restart once every window is closed
     render.rs      state snapshots sent to the top bar (tabs, groups, split, sidebar, NTP/Private NTP, energy/update pills, password key indicator, window controls)
   config.rs        config.json + session.json (serde, 18 themes + custom, settings version 2, one unreadable value costs only itself, ColorMode, WebFonts, ToolbarButtons.stats, clean NTP default hide_customize_trigger=true, energy/preload/autofill/startup/downloads accel prefs)
   customization.rs the whole customization as one JSON file (`PARTS`), and back: never passwords, history or privacy choices
   dialogs.rs       pure rule for repeated page messages (alert, confirm, prompt): when to offer to stop them
+  drawer.rs        the narrow sidebar that opens over the page: when, how far and how fast
+  import_preview.rs what a file with settings would change, shown before the person accepts it
+  timemachine/     copies of pages: `capture.js` (reads once), `page.rs` + `css.rs` (writes the page again), `store.rs` (its SQLite file), `diff.rs`, `report.rs`, `library.rs` (its thread), `address.rs` (what is never saved), `ask.rs` (what its page may ask)
   downloader.rs    multi-part parallel HTTP Range download engine (no probe: the first `GET` with `Range: bytes=0-` is worker 0, work-stealing, manual CDN redirects, same-origin cookie isolation, fixed 64 KB buffers, pause/resume/cancel, transparent fallback)
   energy.rs        Energy Saver policy (what each system says about battery and charger, the four modes, sleep cap, UI motion suppression)
   pictures.rs      picture of a page: the tab card and "save a picture"
@@ -57,7 +62,7 @@ src/
   public_suffix.rs registrable-domain lookup over a compact table built from filters/public_suffixes.txt
   protocol.rs      internal scheme: embedded minified assets, CSP, immutable vector SVG & Quick Link assets, favicon/wallpaper routes, error/stats/welcome/https-warning
   ipc.rs           typed messages (camelCase) + capability-based authorisation (incl. ErrorPageAction, Stats, TabGroupContextMenu, NewTabContextMenu, ToolbarContextMenu, ContextMenuAction, ToggleOpenWhenDone, RetryDownload, OpenDownloadsFolder, PauseAllDownloads, LoginEvent, PasswordPrompt, UninstallApp)
-  i18n.rs          partitioned, compressed locale loading (`en`, `pt-BR`, `fr`, `ru`; only the language in use stays in memory), live locale metadata, 100% key-parity tests of every file (1,408 keys), {app} placeholder
+  i18n.rs          partitioned, compressed locale loading (`en`, `pt-BR`, `fr`, `ru`; only the language in use stays in memory), live locale metadata, 100% key-parity tests of every file (1,697 keys), {app} placeholder
   adblock.rs       ContentFilter trait + `adblock` engine (public list tiers compact/balanced/full, `balanced` is written `standard` in the settings: Peter Lowe, EasyList, EasyPrivacy, uBlock Filters, EasyList Cookie, Fanboy Annoyances; same-site guard, MBAB/MBAC snapshots, cosmetic CSS, ad-redirect clean target extractor, ETag updater)
   privacy.rs       lightweight privacy suite: presets, site exceptions, URL tracking stripper, HTTPS-Only, conditional JS shields
   private_mode.rs  ephemeral Private Browsing profiles, StoragePolicy guard, startup orphan cleanup
@@ -75,7 +80,7 @@ src/
   wallpaper.rs     the picture of the New Tab page: turned upright, made small, blurred once
   zoom.rs          per-domain zoom levels
   page_scripts.rs  on-demand scripts (find, scroll, block probe) + reply parsers
-  platform/        ALL OS-specific code (Windows WebView2 native errors/downloads/context menus/F6, Linux WebKitGTK, macOS WKWebView, `instance.rs` Unix socket / named pipe, `keyring.rs` Linux Secret Service, `update.rs` what an update needs from the system, `elevation.rs` starts again without administrator rights on Windows, `package.rs` profile folder and start with Windows of the Store package, `linux_extension.c` WebKit extension: request headers, selected text, folder inputs, `linux_chooser.rs` file dialogs, `linux_engine_end.rs` waits for the engine at exit, `linux_egl.c`/`linux_egl.rs` loads Mesa only when a page draws with it, `linux_copy.rs` / `platform::copy_secret` copied passwords, `macos_menu.rs` menu bar, `macos_loads.rs` load failures and ends of downloads of WKWebView)
+  platform/        ALL OS-specific code (Windows WebView2 native errors/downloads/context menus/F6, Linux WebKitGTK, macOS WKWebView, `instance.rs` Unix socket / named pipe, `keyring.rs` Linux Secret Service, `update.rs` what an update needs from the system, `elevation.rs` starts again without administrator rights on Windows, `package.rs` profile folder and start with Windows of the Store package, `linux_extension.c` WebKit extension: request headers, selected text, folder inputs, `linux_chooser.rs` file dialogs, `linux_engine_end.rs` waits for the engine at exit, `linux_egl.c`/`linux_egl.rs` loads Mesa only when a page draws with it, `linux_copy.rs` / `platform::copy_secret` copied passwords, `windows_edge.rs` line and shadow of the open sidebar, `macos_menu.rs` menu bar, `macos_loads.rs` load failures and ends of downloads of WKWebView)
 build.rs, build/   compile-time minifier (minify.rs), UI compression, public-suffix table (suffix_hash.rs), Windows icon
 .cargo/config.toml LIBSQLITE3_FLAGS: SQLite without the features the app never uses
 assets/icons/      pure vector UI ship mark (`ship-mark.svg`), immutable Quick Link SVGs (`quicklinks/`), and OS app icons (`.ico`, `.png`)
@@ -86,12 +91,12 @@ ui/
   shared/          tokens.css (18 themes + custom, high contrast + group colors + CSS mask `.ship-mark` + custom sliders/switches), motion.css (compositor-only GPU motion), common.js, newtab.js (what a New Tab shows, shared with the preview), link_preview.js
   chrome/          frameless top bar, vertical sidebar (`Ctrl+B`), redesigned Tab Groups with drag-and-drop, Split View, window controls (`− □ ×`), clean NTP + hover-reveal drawer
   overlay/         shared child view for popovers (368px Downloads popover w/ search, more menu & double-click open-when-done), native styled context menus (tabs/groups/web/NTP/toolbar), and top-right login save/autofill popups (0 extra WebViews)
-  pages/           pages.css (shared) + settings.css / stats.css / welcome.css / error.css (page-only); settings (13 sections + search in `settings_search.js` + sticky 2-col Live NTP Mini-Preview + in-app uninstaller modal) / stats / error (open canvas + diagnostics) / passwords / welcome / about / notfound / https_warning / history / bookmarks / downloads
+  pages/           pages.css (shared) + settings.css / stats.css / welcome.css / error.css (page-only); settings (14 sections + search in `settings_search.js` + sticky 2-col Live NTP Mini-Preview + in-app uninstaller modal) / stats / error (open canvas + diagnostics) / passwords / welcome / about / notfound / https_warning / history / bookmarks / downloads / timemachine (`timemachine_compare.js`: what two snapshots have different)
 ```
 
 ### Window model
 
-- One window. A **top-bar web view** (`scheme://chrome`) at `y = 0`, height from
+- Usually one window (a session of the Time Machine can open in another: `app/windows.rs`). A **top-bar web view** (`scheme://chrome`) at `y = 0`, height from
   `Appearance::chrome_height()` (Standard / Compact x Comfortable / Compact).
   `ui/chrome/styles.css` uses the exact same heights; keep them in sync.
 - One **web view per awake tab** at `y = chrome_height`, filling the rest. Only
@@ -379,6 +384,27 @@ Windows 11). Linux: `libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev`.
 - **Double clicks.** A button in a row that acts goes through `MB.single` or `L.removeButton`: the second click landed on the next row.
 - **Releases.** `check_tag.sh` stops a tag that isn't the version. The tools of the AppImage are fixed by version and SHA-256.
 - **Tests.** `any_text.rs` feeds odd text to every parser, `ui_texts.rs` finds texts that are asked for and don't exist, `themes.rs` checks contrast, `link_preview.rs` the address in the corner. `benchmarks/tabs_bench.py` measures tabs on Linux and macOS.
+
+### Second half of beta.8
+
+- **Disk.** What looked like 18 to 20 MB/s is YouTube saving 47 MB for offline use (Service Worker) at the first visit of a profile; Edge writes the same. Windows counts the pipe between a page and the graphics process as I/O of a process too: 2 to 5 MB/s with a busy page, and no disk. Look at `EBWebView` file by file before blaming the browser. What was ours: a page that changes its title wrote SQLite 188 times a second, `session.json` was written without a change, statistics every 15 s (now 60).
+- **The open sidebar** (`drawer.rs`). The page keeps its size: the top bar has drawn the whole sidebar under it and the part of the page over it is cut away (`SetWindowRgn`), a little more with each picture. A layered child window needs the `supportedOS` line of the manifest.
+- **The card of a tab.** The memory is the private bytes of the process of the page, `shared` when it has more than one tab. Pictures are 320 x 180, at most 1 MB for all of them, and only in memory.
+- **New Tab presets and themes.** `newtab.js` compares the settings with each preset, so a card is marked by itself. `data-shown-for` hides what doesn't apply. `MB.THEME_PREVIEW` draws the small browsers of Settings and of the welcome page.
+- **Windows of sites.** `window.open` only takes websites and `about:blank`; the title starts with the host. Rights are of the view and not of the address. A port or a user name makes an address a website.
+- **An imported file** changes nothing until the person has seen `import_preview` and says yes. Scripts come in turned off.
+- **The helper of an update** takes `--apply-update <plan> <program>` and reads only the plan of this profile. Without the third word the browser just opens: `test_installer.py` waited for it for an hour. A step of the CI that starts a program needs a limit of time.
+- **Several normal windows.** They share `WebContext`, the engine object and the storage. `session.json` has the first window as before and the others in `windows`, so an older version still reads it. What one changes goes to the others as `News`. Only the one that `leads()` looks for updates. A window that closes while others stay doesn't come back; the last one does, and so do all of them after an update or a sudden end. Tags of the storage start at `number << 32`, or a window would take the answers of another.
+
+### Time Machine
+
+- **It only reads.** `capture.js` runs once, in a world of its own that the page can't see, 4 s after the page settled and when nobody writes or scrolls (at most 20 s later). No observer, no hook, no script at the start of a page. 12 to 70 ms on 8 real sites.
+- **Files** come from the engine (`page_files`): `Page.getResourceContent` on Windows, MHTML on Linux, a web archive on macOS. Chromium holds them back for a page that isn't on the screen, without an answer or an error: `Page.setWebLifecycleState` first. It also forgets some pictures that it still shows; a snapshot that a person asked for loads up to 24 of them again, an automatic one never uses the network. After 8 s the snapshot is written with what came.
+- **What the page looked like.** `checkVisibility()` is false for `display: contents`, although its children show (all pictures of the BBC). Rules of linked sheets name attributes that the script can't know: `typeof`, `rel`, `data-*` and `aria-*` stay. Pictures can be named in a variable of the `style` attribute (g1).
+- **Never saved:** private windows, pages with a visible password or card field, addresses of sign-in and payment pages, the person's list, and values of fields. Keys in addresses go (`address::clean`).
+- **The saved page** is served from `/view/<id>` with its own CSP (`sandbox allow-same-origin`, no scripts, nothing from the network) in a frame. Links there have `data-to`: the page opens them.
+- **One file, one thread.** `timemachine.sqlite3` doesn't exist before the first snapshot. All of it runs on the thread of `library.rs`, which gives way to the others (`platform::give_way`) and ends when nothing is asked. A part (SHA-256) is kept once. `secure_delete` is on, and clearing removes the file.
+- **Comparing with the page now** always loads it again in a muted tab behind, which closes by itself: an open tab can be hours old.
 
 ## Microsoft Store package
 
