@@ -166,24 +166,103 @@ fn app_page() -> String {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
     let address = format!("http://{}/one", listener.local_addr().expect("its address"));
+    let answer = |mut stream: std::net::TcpStream| {
+        let mut asked = [0; 4096];
+        let read = stream.read(&mut asked).unwrap_or_default();
+        let asked = String::from_utf8_lossy(&asked[..read]);
+        let (kind, page) = match asked.split(' ').nth(1) {
+            Some("/s.css") => ("text/css", "h1 { color: rgb(1, 2, 3) }"),
+            Some("/p.svg") => ("image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'><circle r='9'/></svg>"),
+            _ => ("text/html", SAVED_PAGE),
+        };
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            page.len()
+        );
+    };
     std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let mut asked = [0; 4096];
-            let read = stream.read(&mut asked).unwrap_or_default();
-            let asked = String::from_utf8_lossy(&asked[..read]);
-            let (kind, page) = match asked.split(' ').nth(1) {
-                Some("/s.css") => ("text/css", "h1 { color: rgb(1, 2, 3) }"),
-                Some("/p.svg") => ("image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'><circle r='9'/></svg>"),
-                _ => ("text/html", SAVED_PAGE),
-            };
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
-                page.len()
-            );
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || answer(stream));
         }
     });
     address
+}
+
+/// Why the first page of [`later_script`] didn't open on macOS: the same with one thing less each time,
+/// as the server and the view see it.
+#[cfg(target_os = "macos")]
+fn first_load(host: &WebViewHost, window: &Window, context: &mut WebContext, engine: &Engine, options: EngineOptions) {
+    use std::io::{Read, Write};
+    for (name, script, picture, asks, threads) in [
+        ("as in the step", true, true, true, false),
+        ("without the new script", false, true, true, false),
+        ("without the picture", true, false, true, false),
+        ("nobody asks", true, true, false, false),
+        ("only the address", false, false, false, false),
+        ("a thread for each connection", true, true, true, true),
+    ] {
+        let start = Instant::now();
+        let notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let into = std::sync::Arc::clone(&notes);
+        let say = move |text: String| into.lock().expect("the notes").push(format!("{} {text}", start.elapsed().as_millis()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let address = format!("http://{}/one", listener.local_addr().expect("its address"));
+        let heard = say.clone();
+        std::thread::spawn(move || {
+            for (n, mut stream) in listener.incoming().flatten().enumerate() {
+                heard(format!("connection {n}"));
+                let heard = heard.clone();
+                let mut answer = move || {
+                    let mut asked = [0; 4096];
+                    let read = stream.read(&mut asked).map(|read| String::from_utf8_lossy(&asked[..read]).chars().take(12).collect::<String>());
+                    heard(format!("connection {n} asks {read:?}"));
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 4\r\nConnection: close\r\n\r\npage");
+                };
+                if threads {
+                    std::thread::spawn(answer);
+                } else {
+                    answer();
+                }
+            }
+        });
+        let (tell, loaded) = std::sync::mpsc::channel();
+        let (seen, decided) = (say.clone(), say.clone());
+        let builder = WebViewBuilder::new_with_web_context(context)
+            .with_html(PAGE)
+            .with_navigation_handler(move |url| {
+                decided(format!("may load {url}"));
+                true
+            })
+            .with_on_page_load_handler(move |event, url| {
+                let ends = matches!(event, wry::PageLoadEvent::Finished);
+                seen(format!("{} {url}", if ends { "finished" } else { "started" }));
+                if ends {
+                    tell.send(()).unwrap_or_default();
+                }
+            });
+        let page = host.build(window, platform::configure_builder(builder, options)).expect("the page of a tab");
+        let failed = say.clone();
+        engine.attach_tab(&page, failure_hooks(Told::default(), failed));
+        wait_for(Duration::from_secs(5), || loaded.try_recv().is_ok());
+        if picture {
+            let (tell, told) = std::sync::mpsc::channel();
+            platform::take_picture(&page, false, Box::new(move |_| tell.send(()).unwrap_or_default()));
+            wait_for(Duration::from_secs(5), || told.try_recv().is_ok());
+        }
+        if script {
+            platform::run_at_start(&page, "document.later = 1");
+        }
+        say("load".to_string());
+        page.load_url(&address).expect("the engine loads it");
+        wait_for(Duration::from_secs(5), || {
+            if asks {
+                let _ = page.evaluate_script_with_callback("document.readyState", |_| {});
+            }
+            loaded.try_recv().is_ok()
+        });
+        println!("engine: first load, {name}: {}", notes.lock().expect("the notes").join(", "));
+    }
 }
 
 fn main() {
@@ -247,7 +326,7 @@ fn main() {
         );
         failed
     };
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(if cfg!(target_os = "macos") { 120 } else { 60 });
     let mut over = false;
     event_loop.run(move |event, target, flow| {
         let _alive = &profile;
@@ -292,6 +371,8 @@ fn main() {
                     drawer(&window, &page, &mut check);
                     later_script(&page, &mut check);
                     drop(page);
+                    #[cfg(target_os = "macos")]
+                    first_load(&host, &window, &mut context, &engine, options);
                     ads(|hooks| page_of_a_tab(&engine, &host, &window, &mut context, options, hooks), &mut check);
                     #[cfg(windows)]
                     programs(|hooks| page_of_a_tab(&engine, &host, &window, &mut context, options, hooks), &mut check);
