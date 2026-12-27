@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use url::Url;
 
+use crate::outside::{self, is_local};
 use crate::storage::{Job, StorageHandle};
 
 /// Edge of stored raster icons: 64 px = 32 px at 2x / 16 px at 4x.
@@ -219,18 +220,6 @@ pub fn choose_icon_url(page_url: &str, declared: &str) -> Option<String> {
         return Some(icon.to_string());
     }
     page.join("/favicon.ico").ok().map(|u| u.to_string())
-}
-
-fn is_local(url: &Url) -> bool {
-    url.host_str().is_some_and(crate::navigation::is_local_host)
-}
-
-/// Where a redirect leads, unless a site on the Internet sends us into the local network, or from a
-/// secure address to one that isn't.
-fn next_address(from: &Url, location: &str) -> Option<Url> {
-    let to = from.join(location.trim()).ok()?;
-    let is_as_safe = to.scheme() == "https" || to.scheme() == "http" && from.scheme() == "http";
-    (is_as_safe && (is_local(from) || !is_local(&to))).then_some(to)
 }
 
 // ---------------------------------------------------------------------------
@@ -453,7 +442,8 @@ impl Recent {
 pub fn spawn_fetcher(storage: StorageHandle) -> Fetcher {
     let (tx, rx) = mpsc::channel::<(String, String)>();
     let spawned = std::thread::Builder::new().name("favicons".into()).spawn(move || {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let guard = outside::Guard::default();
+        let config = ureq::Agent::config_builder()
             .tls_config(
                 ureq::tls::TlsConfig::builder()
                     .provider(ureq::tls::TlsProvider::NativeTls)
@@ -465,13 +455,14 @@ pub fn spawn_fetcher(storage: StorageHandle) -> Fetcher {
             .max_redirects(0)
             .http_status_as_error(true)
             .user_agent("Mozilla/5.0 (favicon)")
-            .build()
-            .into();
+            .build();
+        let agent = guard.agent(config);
         let mut recent = Recent::default();
         for (origin, url) in rx {
             if recent.is_waiting(&origin, &url, Instant::now()) {
                 continue;
             }
+            guard.ask_for(&origin);
             let icon = download(&agent, &url).and_then(|(ct, body)| process(&ct, &body)).or_else(|| {
                 // Fall back to /favicon.ico when the declared icon failed.
                 let fallback = Url::parse(&origin).ok()?.join("/favicon.ico").ok()?.to_string();
@@ -504,7 +495,7 @@ fn download(agent: &ureq::Agent, url: &str) -> Option<(String, Vec<u8>)> {
         let mut res = agent.get(url.as_str()).call().ok()?;
         let header = |name| res.headers().get(name).and_then(|v| v.to_str().ok());
         if res.status().is_redirection() {
-            url = next_address(&url, header("location")?)?;
+            url = outside::redirect(&url, header("location")?)?;
             continue;
         }
         let ct = header("content-type").unwrap_or("").to_string();
@@ -678,21 +669,6 @@ mod tests {
             Some("https://cdn.example.com/i.png"),
             "nobody on the way sees which page it is for"
         );
-    }
-
-    #[test]
-    fn a_redirect_cannot_lead_an_icon_into_the_local_network() {
-        let next = |from: &str, to: &str| next_address(&Url::parse(from).unwrap(), to).map(String::from);
-        let (site, lan) = ("https://example.com/i.png", "http://192.168.1.1/");
-        assert_eq!(next(site, "/icons/i.png").as_deref(), Some("https://example.com/icons/i.png"));
-        assert_eq!(next(site, "https://cdn.test/i.png").as_deref(), Some("https://cdn.test/i.png"));
-        assert_eq!(next("http://example.com/i.png", site).as_deref(), Some(site));
-        assert_eq!(next("http://example.com/", "http://example.com/i.png").as_deref(), Some("http://example.com/i.png"));
-        assert_eq!(next(lan, "/i.png").as_deref(), Some("http://192.168.1.1/i.png"));
-        for to in ["http://192.168.1.1/reboot", "https://localhost/", "http://[::1]/", "file:///etc/passwd", "http://example.com/i.png"] {
-            assert_eq!(next(site, to), None, "{to}");
-        }
-        assert_eq!(next("http://example.com/", "http://10.0.0.1/"), None);
     }
 
     #[test]

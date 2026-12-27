@@ -5,11 +5,15 @@ use std::time::Duration;
 
 use gtk::{gdk, gdk_pixbuf, gio, glib};
 use image::RgbaImage;
+use url::Url;
 use webkit2gtk::{CookieManagerExt, SettingsExt, WebContextExt, WebViewExt};
 use wry::{WebView, WebViewExtUnix};
 
+use crate::outside;
+
 /// Largest image file downloaded for a copy.
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
 
 /// Let the engine draw an image our decoders don't know (SVG, AVIF) or only the page can reach
 /// (`blob:`). Runs out of reach of the page's own scripts.
@@ -82,10 +86,9 @@ pub fn close_page_menu() {}
 async fn find_image(view: &webkit2gtk::WebView, url: &str, page: &str) -> Option<RgbaImage> {
     let file = if url.starts_with("http") {
         let cookies = cookies_for(view, url).await;
-        let referer = crate::privacy::referrer_for_navigation(page, url, true);
         let agent = WebViewExt::settings(view).and_then(|s| s.user_agent()).map(String::from).unwrap_or_default();
-        let url = url.to_string();
-        gio::spawn_blocking(move || fetch(&url, &agent, referer.as_deref(), &cookies)).await.ok().flatten()
+        let (url, page) = (url.to_string(), page.to_string());
+        gio::spawn_blocking(move || fetch(&url, &agent, &page, &cookies)).await.ok().flatten()
     } else {
         crate::favicons::decode_data_url(url)
     };
@@ -105,29 +108,41 @@ async fn cookies_for(view: &webkit2gtk::WebView, url: &str) -> String {
     pairs.collect::<Vec<_>>().join("; ")
 }
 
-/// The content type and the bytes of the image file.
-fn fetch(url: &str, agent: &str, referer: Option<&str>, cookies: &str) -> Option<(String, Vec<u8>)> {
+/// The content type and the bytes of the image file. Redirects are followed here, one by one: the cookies
+/// are only for the site that they came from, and the local network is only for its own pages.
+fn fetch(url: &str, agent: &str, page: &str, cookies: &str) -> Option<(String, Vec<u8>)> {
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
-    let http: ureq::Agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_global(Some(Duration::from_secs(20)))
         .user_agent(agent)
-        .build()
-        .into();
-    let mut request = http.get(url).header("Accept", "image/png,image/webp,image/*;q=0.8,*/*;q=0.5");
-    if let Some(referer) = referer {
-        request = request.header("Referer", referer);
+        .max_redirects(0)
+        .build();
+    let http = outside::Guard::new(page).agent(config);
+    let first = Url::parse(url).ok()?;
+    let mut url = first.clone();
+    for _ in 0..=MAX_REDIRECTS {
+        let mut request = http.get(url.as_str()).header("Accept", "image/png,image/webp,image/*;q=0.8,*/*;q=0.5");
+        if let Some(referer) = crate::privacy::referrer_for_navigation(page, url.as_str(), true) {
+            request = request.header("Referer", referer);
+        }
+        if !cookies.is_empty() && url.origin() == first.origin() {
+            request = request.header("Cookie", cookies);
+        }
+        let mut answer = request.call().map_err(|e| tracing::debug!("image to copy: {e}")).ok()?;
+        let header = |name| answer.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        if answer.status().is_redirection() {
+            url = outside::redirect(&url, &header("location"))?;
+            continue;
+        }
+        let mime = header("content-type");
+        let bytes = answer.body_mut().with_config().limit(MAX_BYTES).read_to_vec().ok()?;
+        return Some((mime, bytes));
     }
-    if !cookies.is_empty() {
-        request = request.header("Cookie", cookies);
-    }
-    let mut answer = request.call().map_err(|e| tracing::debug!("image to copy: {e}")).ok()?;
-    let mime = answer.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-    let bytes = answer.body_mut().with_config().limit(MAX_BYTES).read_to_vec().ok()?;
-    Some((mime, bytes))
+    None
 }
 
 fn decode(bytes: &[u8]) -> Option<RgbaImage> {
@@ -184,11 +199,13 @@ mod tests {
             client.write_all(&body).unwrap();
             String::from_utf8_lossy(&buffer[..read]).to_lowercase()
         });
-        let (mime, bytes) = fetch(&url, "Agent/1", Some("https://a.example/"), "sid=1; b=2").unwrap();
+        assert!(fetch(&url, "Agent/1", "https://203.0.113.1/", "sid=1").is_none(), "a site of the Internet");
+        let page = url.replace("/pic", "/page");
+        let (mime, bytes) = fetch(&url, "Agent/1", &page, "sid=1; b=2").unwrap();
         assert_eq!((mime.as_str(), &bytes), ("image/png", &png));
         assert_eq!(decode(&bytes).map(|i| i.dimensions()), Some((3, 2)));
         let request = request.join().unwrap();
-        for header in ["cookie: sid=1; b=2", "referer: https://a.example/", "user-agent: agent/1"] {
+        for header in ["cookie: sid=1; b=2", &format!("referer: {page}"), "user-agent: agent/1"] {
             assert!(request.contains(header), "{header} in {request}");
         }
         assert!(decode(b"<svg/>").is_none());

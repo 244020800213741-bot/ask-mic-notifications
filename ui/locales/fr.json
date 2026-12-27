@@ -1242,6 +1242,7 @@
     "reasonConnection": "La connexion a été perdue.",
     "reasonNoAnswer": "Le serveur n’a pas répondu.",
     "reasonNotGiven": "Le site n’a pas donné le fichier.",
+    "reasonUnsafe": "Le téléchargement menait à une adresse non sécurisée.",
     "reasonPage": "Le site a envoyé une page au lieu du fichier. Téléchargez-le de nouveau depuis le site.",
     "reasonBlocked": "Le fichier a été bloqué, car il peut être dangereux.",
     "reasonTaken": "Un autre programme a retenu ou supprimé le fichier. C’était peut-être l’antivirus.",

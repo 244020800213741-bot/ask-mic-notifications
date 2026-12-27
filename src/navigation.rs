@@ -404,23 +404,51 @@ fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
 /// `localhost`, loopback, private and link-local addresses get `http://`.
 pub fn is_local_host(host: &str) -> bool {
     let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    // `localhost.` is the same name, written to its end.
+    let h = h.strip_suffix('.').unwrap_or(&h);
     if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") {
         return true;
     }
-    match h.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => is_local_v4(v4),
-        Ok(IpAddr::V6(v6)) => is_local_v6(v6),
-        Err(_) => false,
+    h.parse().is_ok_and(is_local_ip)
+}
+
+/// Whether an address is of this computer or its network, and not of the Internet.
+pub fn is_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_local_v4(v4),
+        IpAddr::V6(v6) => inner_v4(v6).map_or_else(|| is_local_v6(v6), is_local_v4),
     }
 }
 
 fn is_local_v4(ip: Ipv4Addr) -> bool {
-    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+    let [a, b, ..] = ip.octets();
+    // 0.x, 100.64.x to 100.127.x (shared by the customers of a provider, and by VPNs), and all from 224 on:
+    // multicast, reserved and broadcast.
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || a == 0 || (a == 100 && b & 0xc0 == 64) || a >= 224
 }
 
 fn is_local_v6(ip: Ipv6Addr) -> bool {
     let first = ip.segments()[0];
-    ip.is_loopback() || ip.is_unspecified() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+    // This computer, unique local, link and site local, multicast, and a translator of the own network.
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || (first & 0xfe00) == 0xfc00
+        || (first & 0xff80) == 0xfe80
+        || (first & 0xff00) == 0xff00
+        || ip.segments()[..3] == [0x64, 0xff9b, 1]
+}
+
+/// The older address that a newer one only wraps: `::ffff:127.0.0.1`, `::127.0.0.1`, the one of a translator
+/// (`64:ff9b::7f00:1`) and of 6to4 (`2002:7f00:1::`).
+fn inner_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let from = |high: u16, low: u16| Ipv4Addr::from((u32::from(high) << 16) | u32::from(low));
+    match ip.segments() {
+        [0, 0, 0, 0, 0, 0, 0, 0 | 1] => None,
+        [0, 0, 0, 0, 0, 0 | 0xffff, high, low] | [0x64, 0xff9b, 0, 0, 0, 0, high, low] | [0x2002, high, low, ..] => {
+            Some(from(high, low))
+        }
+        _ => None,
+    }
 }
 
 fn is_plausible_hostname_label(label: &str) -> bool {
@@ -664,6 +692,24 @@ mod tests {
         assert_eq!(url("Example.COM/path?q=1").as_deref(), Some("https://example.com/path?q=1"));
         assert_eq!(url("sub.domain.co.uk").as_deref(), Some("https://sub.domain.co.uk/"));
         assert_eq!(url("example.com:8443").as_deref(), Some("https://example.com:8443/"));
+    }
+
+    #[test]
+    fn addresses_of_the_local_network() {
+        for local in [
+            "localhost.", "a.localhost", "router.local.", "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254",
+            "0.0.0.0", "0.1.2.3", "100.64.0.1", "100.127.255.255", "224.0.0.1", "255.255.255.255", "[::1]", "[::]",
+            "[fd00::1]", "[fe80::1]", "[fec0::1]", "[ff02::1]", "[::ffff:127.0.0.1]", "[::ffff:c0a8:101]", "[::127.0.0.1]",
+            "[64:ff9b::7f00:1]", "[64:ff9b:1::1]", "[2002:7f00:1::]",
+        ] {
+            assert!(is_local_host(local), "{local}");
+        }
+        for other in [
+            "example.com", "localhost.example.com", "local", "8.8.8.8", "100.63.0.1", "100.128.0.1", "172.32.0.1", "223.255.255.1",
+            "[2606:4700::1111]", "[::ffff:8.8.8.8]", "[64:ff9b::808:808]", "[2002:808:808::1]",
+        ] {
+            assert!(!is_local_host(other), "{other}");
+        }
     }
 
     #[test]

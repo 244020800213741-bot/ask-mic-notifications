@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use crate::config::DownloadAccelConnections;
 use crate::downloads::{is_taken, unique_path};
 use crate::i18n;
+use crate::outside::{self, UNSAFE};
 
 /// Default minimum file size before enabling parallel multi-part segments (2 MiB).
 pub const MIN_MULTIPART_BYTES: u64 = 2 * 1024 * 1024;
@@ -354,6 +355,7 @@ pub fn reason_text(language: &str, error: &str) -> String {
         PAGE_INSTEAD => "downloads.reasonPage",
         _ if error.starts_with(TAKEN) => "downloads.reasonTaken",
         _ if error.starts_with(BLOCKED) => "downloads.reasonBlocked",
+        _ if error.contains(UNSAFE) => "downloads.reasonUnsafe",
         _ if error.starts_with(NOT_GIVEN) => "downloads.reasonNotGiven",
         _ if error.starts_with(NO_ANSWER) => "downloads.reasonNoAnswer",
         _ => "downloads.reasonConnection",
@@ -377,8 +379,9 @@ pub fn part_path_for(dest: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn build_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+/// `from`: where the download began.
+fn build_agent(from: &str) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::NativeTls)
@@ -392,8 +395,8 @@ fn build_agent() -> ureq::Agent {
         .timeout_per_read(Some(Duration::from_secs(60)))
         .max_redirects(0)
         .http_status_as_error(false)
-        .build()
-        .into()
+        .build();
+    outside::Guard::new(from).agent(config)
 }
 
 fn default_user_agent() -> String {
@@ -449,13 +452,9 @@ fn call_following_redirects(
             else {
                 return Ok((current_url, res));
             };
-            let next = url::Url::parse(&current_url)
-                .and_then(|base| base.join(loc))
-                .map_err(|e| format!("invalid redirect URL: {e}"))?;
-            if !matches!(next.scheme(), "http" | "https") {
-                return Err(format!("unsupported redirect scheme: {}", next.scheme()));
-            }
-            current_url = next.into();
+            let base = url::Url::parse(&current_url).map_err(|e| format!("invalid redirect URL: {e}"))?;
+            let next = outside::redirect(&base, loc);
+            current_url = next.ok_or_else(|| format!("{UNSAFE}a redirect leads there"))?.into();
             continue;
         }
         return Ok((current_url, res));
@@ -824,7 +823,7 @@ fn run_download(
 ) {
     let mut total = None;
     let mut dest = request.dest_path.clone();
-    let agent = build_agent();
+    let agent = build_agent(&request.url);
     let opened = open_download(&agent, &request);
     if let Some(size) = request.offered {
         let page = request.not_a_page && opened.answer.as_ref().is_some_and(is_page);
@@ -1076,7 +1075,7 @@ fn multipart_worker(
             return;
         }
     };
-    let agent = build_agent();
+    let agent = build_agent(&request.url);
     let mut buf = vec![0u8; WORKER_BUF_BYTES];
 
     loop {
@@ -1896,7 +1895,7 @@ mod tests {
 
     #[test]
     fn a_download_can_take_as_long_as_it_needs() {
-        let agent = build_agent();
+        let agent = build_agent("");
         let limits = agent.config().timeouts();
         assert_eq!((limits.global, limits.per_call, limits.recv_body), (None, None, None));
     }
@@ -1915,6 +1914,8 @@ mod tests {
         for error in ["HTTP status 404", "unexpected range HTTP status 404"] {
             assert!(say(error).contains("404") && !say(error).contains("HTTP"), "{error}");
         }
+        let unsafe_address = say(&format!("other: {UNSAFE}in the local network"));
+        assert!(unsafe_address != lost && !unsafe_address.contains(UNSAFE), "{unsafe_address}");
         let error = format!("{NO_FOLDER}D:\\Fotos: 2026");
         for lang in ["en", "pt-BR", "fr", "ru"] {
             let text = reason_text(lang, &error);
@@ -2227,7 +2228,7 @@ mod tests {
             DownloadAccelConnections::Four,
         );
         req.cookies = Some("session=secret".into());
-        let agent = build_agent();
+        let agent = build_agent("");
         let same = apply_common_headers(agent.get("http://127.0.0.1:8080/next"), &req, "http://127.0.0.1:8080/next")
             .headers_ref()
             .and_then(|h| h.get("cookie"))

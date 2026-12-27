@@ -224,7 +224,7 @@ pub fn prefetch_document(url: &str, cache: &mut PrefetchCache, timeout: Duration
     let timeout = if timeout.is_zero() { Duration::from_millis(1) } else { timeout };
 
     let start = Instant::now();
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::NativeTls)
@@ -236,8 +236,8 @@ pub fn prefetch_document(url: &str, cache: &mut PrefetchCache, timeout: Duration
         .max_redirects(3)
         .http_status_as_error(false)
         .user_agent("Gunwale-Preload/1.0")
-        .build()
-        .into();
+        .build();
+    let agent = crate::outside::Guard::new(trimmed).agent(config);
 
     let mut res = agent
         .get(trimmed)
