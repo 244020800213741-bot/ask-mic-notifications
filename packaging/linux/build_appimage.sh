@@ -122,15 +122,7 @@ install -m 0644 "${SCRIPT_DIR}/gunwale.desktop" "${APPDIR}/gunwale.desktop"
 install -m 0644 "${REPO_ROOT}/assets/icons/gunwale-256.png" "${APPDIR}/gunwale.png"
 ln -sf "gunwale.png" "${APPDIR}/.DirIcon"
 
-cat > "${APPDIR}/AppRun" <<'EOF'
-#!/usr/bin/env sh
-set -eu
-HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-export PATH="${HERE}/usr/bin:${PATH}"
-export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-exec "${HERE}/usr/bin/gunwale" "$@"
-EOF
-chmod 0755 "${APPDIR}/AppRun"
+install -m 0755 "${SCRIPT_DIR}/AppRun" "${APPDIR}/AppRun"
 
 # The tool, and the runtime that becomes the first part of the AppImage. Always the same files: the
 # checksums are those of the releases on GitHub.

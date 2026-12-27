@@ -1,62 +1,96 @@
 #!/usr/bin/env bash
-# Opens an AppImage as a person would, on a fresh Arch-based system (in a container, as root).
+# Opens an AppImage as a person would, on a fresh system (in a container, as root).
 #
 # Usage: try_appimage.sh FILE.AppImage OUT_DIR
 #
-# Each start says what the program wrote and, with the engine there, whether a page was drawn: the
-# page itself asks for /drawn once it is on the screen.
+# Without the web engine it has to say what to install, in the language of the person. That command is
+# run here, and then the program has to start. On Arch and its relatives a page is opened too: the page
+# itself asks for /drawn once it is on the screen.
 
 set -uo pipefail
 
 FILE="$1"
 OUT="$2"
 TRY="$(mktemp -d)"
+FAILED=0
 chmod 755 "${TRY}"
 say() { printf '\n=== %s\n' "$*"; }
-
-grep PRETTY_NAME /etc/os-release
-pacman -Syu --noconfirm >"${OUT}/pacman.log" 2>&1 || tail -n 20 "${OUT}/pacman.log"
-pacman -S --noconfirm --needed xorg-server-xvfb imagemagick dbus python ttf-dejavu >>"${OUT}/pacman.log" 2>&1 \
-  || tail -n 20 "${OUT}/pacman.log"
-useradd -m person 2>/dev/null
-install -m 0755 "${FILE}" "${TRY}/Gunwale.AppImage"
-chown -R person "${TRY}"
-
-installed() {
-  for p in webkit2gtk-4.1 gtk3 libsoup3 glib-networking gst-plugins-good gst-libav fuse2 fuse3 bubblewrap; do
-    printf '%s ' "$(pacman -Q "$p" 2>/dev/null || echo "($p: no)")"
-  done
-  echo
+# check NAME COMMAND...
+check() {
+  local name="$1"
+  shift
+  if "$@"; then echo "ok - ${name}"; else echo "FAILED - ${name}"; FAILED=1; fi
 }
 
-# as_person SECONDS NAME COMMAND...: the end of what it wrote, and how it ended.
-as_person() {
-  local limit="$1" name="$2"
-  shift 2
-  runuser -u person -- env HOME=/home/person XDG_RUNTIME_DIR="${TRY}" DISPLAY="${DISPLAY:-}" \
-    timeout --kill-after=5 "${limit}" "$@" >"${OUT}/${name}.log" 2>&1
-  echo "${name}: ended with $? after at most ${limit} s"
-  tail -n 25 "${OUT}/${name}.log" | cut -c1-300
+grep PRETTY_NAME /etc/os-release
+ldd --version 2>&1 | head -n 1
+useradd -m person 2>/dev/null
+install -m 0755 "${FILE}" "${TRY}/Gunwale.AppImage"
+(cd "${TRY}" && ./Gunwale.AppImage --appimage-extract >/dev/null 2>&1)
+chmod -R a+rX "${TRY}"
+RUN="${TRY}/squashfs-root/AppRun"
+
+# On Arch, where the rest of the test runs.
+install_packages() {
+  pacman -Syu --noconfirm --needed "$@" >>"${OUT}/packages.log" 2>&1 || { tail -n 20 "${OUT}/packages.log"; return 1; }
 }
 
 say "Without the engine"
-installed
-"${TRY}/Gunwale.AppImage" --appimage-version 2>&1 | head -n 3
-as_person 20 bare "${TRY}/Gunwale.AppImage" --version
-as_person 40 bare-extracted env APPIMAGE_EXTRACT_AND_RUN=1 "${TRY}/Gunwale.AppImage" --version
+"${RUN}" --version >"${OUT}/bare.log" 2>&1
+CODE=$?
+cat "${OUT}/bare.log"
+check "it ends at once, as a program that can't start (${CODE})" test "${CODE}" = 127
+if grep -q GLIBC_ "${OUT}/bare.log"; then
+  echo "result: this system is too old for the file"
+  exit "${FAILED}"
+fi
+for language in en_US pt_BR fr_FR ru_RU; do LANG="${language}.UTF-8" "${RUN}" 2>&1 | head -n 1; done | tee "${OUT}/languages.log"
+check "in four languages" test "$(sort -u "${OUT}/languages.log" | wc -l)" = 4
+COMMAND="$(sed -n 's/^    sudo //p' "${OUT}/bare.log")"
+check "it says what to run" test -n "${COMMAND}"
 
-say "What the program asks from the system"
-(cd "${TRY}" && runuser -u person -- ./Gunwale.AppImage --appimage-extract >/dev/null 2>&1)
-ldd "${TRY}/squashfs-root/usr/bin/gunwale" 2>&1 | grep -i "not found" | sort -u
+if command -v pacman >/dev/null; then
+  install_packages xorg-server-xvfb xorg-xmessage imagemagick dbus python ttf-dejavu
+  Xvfb :99 -screen 0 1280x860x24 >/dev/null 2>&1 &
+  sleep 2
+  export DISPLAY=:99
 
-say "With the engine"
-pacman -S --noconfirm --needed webkit2gtk-4.1 >>"${OUT}/pacman.log" 2>&1 || tail -n 20 "${OUT}/pacman.log"
-installed
-ldd "${TRY}/squashfs-root/usr/bin/gunwale" 2>&1 | grep -i "not found" | sort -u
-as_person 20 version env APPIMAGE_EXTRACT_AND_RUN=1 "${TRY}/Gunwale.AppImage" --version
+  # window TOOL DESKTOP: what a person sees who opens the file with a click.
+  window() {
+    runuser -u person -- env HOME=/home/person XDG_RUNTIME_DIR="${TRY}" XDG_CURRENT_DESKTOP="$2" \
+      dbus-run-session -- sh -c '"$0"; sleep 9' "${RUN}" >"${OUT}/window-$1.log" 2>&1 &
+    sleep 7
+    import -window root "${OUT}/window-$1.png"
+    check "a window says it ($1)" pgrep -x "$1"
+    pkill -x "$1"
+    wait $!
+  }
+  say "Without the engine, opened with a click"
+  chown person "${TRY}"
+  window xmessage none
+  if grep -q cachyos /etc/os-release; then
+    install_packages kdialog && window kdialog KDE
+  else
+    install_packages zenity && window zenity GNOME
+  fi
+fi
+
+say "With what the message says: ${COMMAND}"
+case "${COMMAND}" in
+  pacman*) TRIED="pacman -Sy >/dev/null; ${COMMAND} --noconfirm" ;;
+  zypper*) TRIED="zypper --non-interactive ${COMMAND#zypper }" ;;
+  apt*) TRIED="apt-get update; DEBIAN_FRONTEND=noninteractive ${COMMAND} -y" ;;
+  *) TRIED="${COMMAND} -y" ;;
+esac
+check "the command works" sh -c "{ ${TRIED}; } >>'${OUT}/packages.log' 2>&1 || { tail -n 15 '${OUT}/packages.log'; false; }"
+"${RUN}" --version 2>&1 | tee "${OUT}/version.log"
+check "the program starts" grep -qiE '^gunwale.* [0-9]+\.' "${OUT}/version.log"
+echo "The look at the libraries takes:"
+time (LC_ALL=C ldd "${TRY}/squashfs-root/usr/bin/gunwale" >/dev/null)
+if ! command -v pacman >/dev/null; then exit "${FAILED}"; fi
 
 cat >"${TRY}/server.py" <<'PY'
-import http.server, sys
+import http.server
 PAGE = b"""<!doctype html><title>Sail</title><body style="margin:0;background:#ff00ff"><h1>Sail</h1>
 <script>requestAnimationFrame(() => requestAnimationFrame(() => fetch('/drawn')))</script>"""
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -66,10 +100,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, form, *args): print(self.path, self.headers.get("User-Agent"), flush=True)
 http.server.ThreadingHTTPServer(("127.0.0.1", 8000), Handler).serve_forever()
 PY
-python3 "${TRY}/server.py" >"${OUT}/server.log" 2>&1 &
-Xvfb :99 -screen 0 1280x860x24 >/dev/null 2>&1 &
-export DISPLAY=:99
-sleep 2
+python3 "${TRY}/server.py" >>"${OUT}/server.log" 2>&1 &
 
 # open_page NAME ADDRESS COMMAND...
 open_page() {
@@ -81,21 +112,33 @@ open_page() {
   chown -R person "${profile}"
   : >"${OUT}/server.log"
   (sleep 25; import -window root "${OUT}/${name}.png") &
-  as_person 32 "${name}" env MB_PROFILE_DIR="${profile}" RUST_LOG=gunwale=info "$@" "${TRY}/Gunwale.AppImage" "${address}"
+  runuser -u person -- env HOME=/home/person XDG_RUNTIME_DIR="${TRY}" DISPLAY="${DISPLAY}" MB_PROFILE_DIR="${profile}" \
+    RUST_LOG=gunwale=info "$@" timeout --kill-after=5 32 "${TRY}/Gunwale.AppImage" "${address}" >"${OUT}/${name}.log" 2>&1
   wait $! 2>/dev/null
-  echo "${name}: the server was asked for: $(cut -d' ' -f1 "${OUT}/server.log" | sort | uniq -c | tr -s ' \n' ' ')"
-  head -n 1 "${OUT}/server.log"
+  tail -n 12 "${OUT}/${name}.log" | cut -c1-300
   python3 - "${profile}" <<'PY'
 import glob, sqlite3, sys
 for path in glob.glob(sys.argv[1] + "/**/storage.sqlite3", recursive=True):
     print("history:", sqlite3.connect(path).execute("SELECT url, title FROM history").fetchall())
 PY
 }
+drawn() { grep -q '^/drawn' "${OUT}/server.log"; }
 
 say "A page of this computer, mounted (as a double click does)"
+if ! command -v fusermount3 >/dev/null && ! command -v fusermount >/dev/null; then
+  echo "Without fusermount:"
+  open_page mounted-without-fuse http://127.0.0.1:8000/page
+  install_packages fuse3
+  echo "With fuse3:"
+fi
 open_page mounted http://127.0.0.1:8000/page
+check "the page is drawn" drawn
 say "The same, extracted"
 open_page extracted http://127.0.0.1:8000/page APPIMAGE_EXTRACT_AND_RUN=1
+check "the page is drawn" drawn
 say "A page with HTTPS"
-open_page https https://example.com/ APPIMAGE_EXTRACT_AND_RUN=1
-exit 0
+open_page https https://example.com/ APPIMAGE_EXTRACT_AND_RUN=1 | tee "${OUT}/https.txt"
+check "it is in the history with its title" grep -q "Example Domain" "${OUT}/https.txt"
+say "What the engine calls the way around a broken graphics driver"
+grep -aoh 'WEBKIT_[A-Z_]*DMABUF[A-Z_]*' /usr/lib/libwebkit2gtk-4.1.so.0 | sort -u
+exit "${FAILED}"

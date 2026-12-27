@@ -1,10 +1,10 @@
 name: AppImage on other systems
 
-# Opens an AppImage on Arch and on CachyOS, with and without the engine that it needs from the system.
-# The one of the last release first: that is what people have.
+# Opens the AppImage of this commit on fresh systems: without the web engine it has to say what to
+# install, and that command has to be the right one.
 on:
   push:
-    branches: ["feat/**"]
+    branches: [main, "feat/**"]
     paths:
       - ".github/workflows/appimage.yml"
       - "packaging/linux/**"
@@ -17,8 +17,49 @@ permissions:
   contents: read
 
 jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev pkg-config file
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: appimage
+
+      # The program of a release, made faster: what it needs from the system is the same.
+      - name: Build the AppImage
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release
+          echo "The newest version of the C library that it asks for:"
+          objdump -T target/release/gunwale | grep -oE 'GLIBC_[0-9.]+.*' | sort -V | tail -n 6
+          bash packaging/linux/build_appimage.sh --out-dir out
+          mv out/*.AppImage out/Gunwale.AppImage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage
+          path: out/Gunwale.AppImage
+          retention-days: 3
+
   open:
     name: ${{ matrix.name }}
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -27,26 +68,27 @@ jobs:
         include:
           - { name: Arch, image: "archlinux:latest" }
           - { name: CachyOS, image: "cachyos/cachyos:latest" }
+          - { name: Fedora, image: "fedora:latest" }
+          - { name: openSUSE, image: "opensuse/tumbleweed:latest" }
+          - { name: Debian, image: "debian:stable" }
+          - { name: Debian 12, image: "debian:12" }
+          - { name: Ubuntu 24.04, image: "ubuntu:24.04" }
+          - { name: Ubuntu 22.04, image: "ubuntu:22.04" }
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Get the AppImage of the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p out
-          gh release download v1.0.0-beta.7.1 --pattern '*.AppImage' --dir out
-          mv out/*.AppImage out/release.AppImage
-          chmod +x out/release.AppImage
-          sudo modprobe fuse || true
-          ls -la /dev/fuse out
+      - uses: actions/download-artifact@v4
+        with:
+          name: appimage
+          path: out
 
       # With all rights, so that a limit of the container can't pass for a fault of the program.
       - name: Open it
         run: |
+          sudo modprobe fuse || true
           docker run --rm --privileged --device /dev/fuse -v "$PWD:/work" ${{ matrix.image }} \
-            bash /work/packaging/linux/try_appimage.sh /work/out/release.AppImage /work/out
+            bash /work/packaging/linux/try_appimage.sh /work/out/Gunwale.AppImage /work/out
 
       - name: Keep the pictures and the logs
         if: always()

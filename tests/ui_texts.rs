@@ -92,3 +92,23 @@ fn every_text_that_is_asked_for_exists() {
     assert!(seen > 1_000, "{seen}");
     assert!(missing.is_empty(), "{missing:#?}");
 }
+
+/// The files of the packages have texts of their own, and a new language is easily forgotten there.
+#[test]
+fn the_packages_speak_each_language() {
+    let read = |file: &str| fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging").join(file)).unwrap();
+    let (entry, start, app) = (read("linux/gunwale.desktop"), read("linux/AppRun"), read("macos/build_app.sh"));
+    for (code, _) in i18n::available_languages() {
+        assert!(app.contains(&format!("\nusage_texts {code} \"")), "{code}: build_app.sh");
+        if code != i18n::DEFAULT_LANGUAGE {
+            let short = code.split('-').next().unwrap_or(code);
+            assert!(start.contains(&format!("\n  {short}*)\n")), "{code}: AppRun");
+            assert!(entry.contains(&format!("\nComment[{}]=", code.replace('-', "_"))), "{code}: gunwale.desktop");
+        }
+    }
+    // Each language of the start script has every text.
+    let languages = i18n::available_languages().len();
+    for text in ["title", "engine", "with_command", "with_any", "missing", "old"] {
+        assert_eq!(start.matches(&format!("\n    {text}=\"")).count(), languages, "{text}");
+    }
+}
