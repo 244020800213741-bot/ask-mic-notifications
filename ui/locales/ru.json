@@ -1208,6 +1208,7 @@
     "stateInProgress": "Скачивание…",
     "stateWaiting": "Ожидание сервера…",
     "stateChecking": "Проверка файла…",
+    "elsewhere": "Скачивается в другом окне",
     "statePaused": "Приостановлено",
     "stateCompleted": "Готово",
     "stateFailed": "Ошибка",

@@ -148,6 +148,8 @@
         return MB.t("downloads.stateFailed");
       case "cancelled":
         return MB.t("downloads.stateCancelled");
+      case "elsewhere":
+        return MB.t("downloads.elsewhere");
       default:
         return "";
     }

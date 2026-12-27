@@ -77,6 +77,8 @@ pub enum News {
     Zoom { host: String, level: f64 },
     /// The browsing data was cleared.
     ForgetVisits,
+    /// The stored list of downloads changed. `cleared`: what is over left it.
+    Downloads { cleared: bool },
 }
 
 impl Browser {
@@ -137,6 +139,7 @@ impl Browser {
                 }
             }
             News::ForgetVisits => self.forget_visits(),
+            News::Downloads { cleared } => self.read_downloads_again(cleared),
         }
     }
 

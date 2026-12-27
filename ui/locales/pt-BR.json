@@ -1208,6 +1208,7 @@
     "stateInProgress": "Baixando…",
     "stateWaiting": "Aguardando o servidor…",
     "stateChecking": "Verificando o arquivo…",
+    "elsewhere": "Baixando em outra janela",
     "statePaused": "Pausado",
     "stateCompleted": "Concluído",
     "stateFailed": "Falhou",

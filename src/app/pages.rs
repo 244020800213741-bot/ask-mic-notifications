@@ -24,7 +24,9 @@ use crate::migration::{self, BrowserPreview, DuplicatePolicy, HistoryRange, Impo
 use crate::platform::{self, ClearKinds};
 use crate::protocol::{self, InternalPage};
 use crate::startup;
-use crate::storage::{Answer, ClearSelection, DownloadRecord, DownloadState, ImportBatchSummary, Job, StorageEvent, unix_now};
+use crate::storage::{
+    Answer, ClearSelection, DownloadRecord, DownloadState, ImportBatchSummary, Job, Query, StorageEvent, unix_now,
+};
 use crate::tabs::TabId;
 use crate::uninstaller::{self, UninstallError};
 use crate::userscripts::UserScriptRule;
@@ -54,12 +56,13 @@ pub(super) fn download_json(item: &DownloadItem, language: &str) -> serde_json::
     })
 }
 
+/// A download of the stored list. One that runs does so in another window: this one shows its own.
 pub(super) fn record_json(record: &DownloadRecord) -> serde_json::Value {
     json!({
         "id": format!("d{}", record.id),
         "fileName": record.file_name,
         "url": record.url,
-        "state": record.state,
+        "state": if record.state == DownloadState::InProgress { "elsewhere" } else { record.state.as_str() },
         "received": record.received,
         "total": record.total,
         "startedAt": record.started_at,
@@ -462,13 +465,13 @@ impl Browser {
                 if let Some(item) =
                     model.get(local).filter(|d| !matches!(d.state, DownloadState::InProgress | DownloadState::Paused))
                 {
-                    self.storage.send(finish_job(id, item));
+                    self.store_download(finish_job(id, item));
                 }
             }
             Answer::BookmarksChanged => {
                 if !self.is_private() {
-                    self.query(QueryTarget::BookmarkCache, crate::storage::Query::Bookmarks { text: String::new() });
-                    self.query(QueryTarget::BookmarkCache, crate::storage::Query::BookmarkFolders);
+                    self.query(QueryTarget::BookmarkCache, Query::Bookmarks { text: String::new() });
+                    self.query(QueryTarget::BookmarkCache, Query::BookmarkFolders);
                     for tab in self.tabs_showing(InternalPage::Bookmarks) {
                         self.send_to_page(tab, Capability::Bookmarks, &json!({ "type": "bookmarksChanged" }));
                     }
@@ -666,16 +669,7 @@ impl Browser {
         // file that appears later was never part of that question.
         let replaces = downloads::is_taken(&dest);
         self.remember_download_request(id, req.clone());
-        if self.storage_policy.allows_download_history_write()
-            && let Some(item) = self.downloads.borrow().get(id)
-        {
-            self.storage.send(Job::AddDownload {
-                local: id,
-                url: item.url.clone(),
-                path: item.path.display().to_string(),
-                file_name: item.file_name.clone(),
-            });
-        }
+        self.store_start(id);
         match req.offer {
             Some(offer) if engine => self.let_engine_write(id, offer, replaces),
             _ => self.fetch(id, req, dest, replaces),
@@ -771,17 +765,7 @@ impl Browser {
     pub(super) fn on_download(&mut self, notice: DownloadNotice) {
         match notice {
             DownloadNotice::Started(id) => {
-                // Private mode downloads the file to disk but NEVER writes to storage.sqlite3.
-                if self.storage_policy.allows_download_history_write()
-                    && let Some(item) = self.downloads.borrow().get(id)
-                {
-                    self.storage.send(Job::AddDownload {
-                        local: id,
-                        url: item.url.clone(),
-                        path: item.path.display().to_string(),
-                        file_name: item.file_name.clone(),
-                    });
-                }
+                self.store_start(id);
                 self.notify_download_started();
             }
             DownloadNotice::Progress(id) => {
@@ -986,25 +970,80 @@ impl Browser {
         self.chrome_dirty = true;
     }
 
-    /// The window closes. The engine may have a whole file whose end it didn't tell: that one stays.
-    pub(super) fn end_engine_downloads(&mut self) {
-        let running = |d: &&DownloadItem| matches!(d.state, DownloadState::InProgress | DownloadState::Paused);
-        let ids: Vec<u64> = self.downloads.borrow().items().iter().filter(running).map(|d| d.id).collect();
+    /// The window closes, and what runs in it ends. The engine may have a whole file whose end it didn't
+    /// tell: that one stays.
+    pub(super) fn end_downloads(&mut self) {
+        for ctrl in self.active_downloads.values() {
+            ctrl.cancel();
+        }
+        self.active_downloads.clear();
+        self.offered.clear();
+        let ids: Vec<u64> =
+            self.downloads.borrow().items().iter().filter(|d| downloads::is_running(d)).map(|d| d.id).collect();
         self.views.end_downloads();
         for id in ids {
-            if self.downloads.borrow().get(id).is_some_and(|d| !running(&d)) {
-                self.store_end(id);
+            self.views.engine().cancel_download(id);
+            {
+                // Nobody would tell the end later, and the other windows would show it as one that runs. When
+                // its file could not be removed, the next start does that, but only for one without an end.
+                let mut model = self.downloads.borrow_mut();
+                let gone = |d: &DownloadItem| !downloads::is_taken(&downloader::part_path_for(&d.path));
+                if model.get(id).is_some_and(|d| downloads::is_running(d) && gone(d)) {
+                    model.finish(id, false, None);
+                }
             }
+            self.store_end(id);
+        }
+        self.downloads.borrow().release_names();
+    }
+
+    /// The stored list changes, which the other windows show too.
+    fn store_download(&self, job: Job) {
+        self.storage.send(job);
+        self.tell_windows(News::Downloads { cleared: false });
+    }
+
+    /// The stored list gets a download that starts. A private window has no list.
+    fn store_start(&self, id: u64) {
+        if self.storage_policy.allows_download_history_write()
+            && let Some(item) = self.downloads.borrow().get(id)
+        {
+            self.store_download(Job::AddDownload {
+                local: id,
+                url: item.url.clone(),
+                path: item.path.display().to_string(),
+                file_name: item.file_name.clone(),
+            });
         }
     }
 
     /// The stored list learns how a download ended.
     fn store_end(&self, id: u64) {
         if self.storage_policy.allows_download_history_write()
-            && let Some(item) = self.downloads.borrow().get(id)
+            && let Some(item) = self.downloads.borrow().get(id).filter(|d| !downloads::is_running(d))
             && let Some(db) = item.db_id
         {
-            self.storage.send(finish_job(db, item));
+            self.store_download(finish_job(db, item));
+        }
+    }
+
+    /// Another window started or ended a download, or took some off the list.
+    pub(super) fn read_downloads_again(&mut self, cleared: bool) {
+        if cleared {
+            self.downloads.borrow_mut().clear_finished();
+            self.prune_download_requests();
+            self.downloads_dirty = true;
+            self.chrome_dirty = true;
+        }
+        let tabs = self.tabs_showing(InternalPage::Downloads);
+        let panel = self.overlay.panel == Some(super::overlay::PanelKind::Downloads);
+        if tabs.is_empty() && !panel {
+            // The panel reads it when it opens.
+            self.stored_downloads.clear();
+        }
+        let shown = tabs.into_iter().map(|tab| QueryTarget::Page(tab, Capability::Downloads));
+        for target in shown.chain(panel.then_some(QueryTarget::DownloadsPopover)) {
+            self.query(target, Query::Downloads { limit: DOWNLOADS_PAGE });
         }
     }
 
@@ -1124,12 +1163,12 @@ impl Browser {
                 if let Some(db) = db {
                     // The same download can also be in the list read from disk: it must not come back from there.
                     self.stored_downloads.retain(|r| r.id != db);
-                    self.storage.send(Job::RemoveDownload { id: db });
+                    self.store_download(Job::RemoveDownload { id: db });
                 }
             }
             Some(DownloadRef::Stored(n)) => {
                 self.stored_downloads.retain(|r| r.id != n);
-                self.storage.send(Job::RemoveDownload { id: n });
+                self.store_download(Job::RemoveDownload { id: n });
             }
             None => return,
         }
@@ -1144,6 +1183,7 @@ impl Browser {
         if self.storage_policy.allows_download_history_write() {
             let tag = self.new_tag(QueryTarget::Startup);
             self.storage.send(Job::Clear { tag, what: ClearSelection { downloads: true, ..ClearSelection::default() } });
+            self.tell_windows(News::Downloads { cleared: true });
         }
         for tab in self.tabs_showing(InternalPage::Downloads) {
             self.send_downloads_page(tab, Capability::Downloads);
@@ -1221,6 +1261,7 @@ impl Browser {
             self.prune_download_requests();
             self.stored_downloads.retain(|r| r.state == DownloadState::InProgress);
             self.downloads_dirty = true;
+            self.tell_windows(News::Downloads { cleared: true });
         }
         if clear_favicons {
             self.favicon_keys.clear();
@@ -1360,6 +1401,7 @@ impl Browser {
         self.apply_config(Config::default());
         self.forget_visits();
         self.tell_windows(News::ForgetVisits);
+        self.tell_windows(News::Downloads { cleared: true });
         self.tell_windows(News::Scripts(Vec::new()));
         for file in [self.paths.session_file(), self.paths.config_file()] {
             let _ = std::fs::remove_file(crate::config::set_aside(&file));
@@ -1517,7 +1559,7 @@ impl Browser {
             self.send_to_page(tab, cap, &json!({ "type": "latestImportBatch", "batch": null }));
             return;
         }
-        self.query(QueryTarget::Page(tab, cap), crate::storage::Query::LatestImportBatch);
+        self.query(QueryTarget::Page(tab, cap), Query::LatestImportBatch);
     }
 
     pub(super) fn get_bookmark_folders(&mut self, tab: TabId, cap: Capability) {
@@ -1525,7 +1567,7 @@ impl Browser {
             self.send_to_page(tab, cap, &json!({ "type": "bookmarkFolders", "folders": [] }));
             return;
         }
-        self.query(QueryTarget::Page(tab, cap), crate::storage::Query::BookmarkFolders);
+        self.query(QueryTarget::Page(tab, cap), Query::BookmarkFolders);
     }
 
     pub(super) fn create_bookmark_folder(&mut self, name: &str, parent_id: Option<i64>, is_toolbar: bool) {

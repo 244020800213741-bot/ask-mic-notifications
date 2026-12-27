@@ -26,6 +26,11 @@
     return item.state === "unsure";
   }
 
+  // It runs in another window, which has its buttons.
+  function isElsewhere(item) {
+    return item.state === "elsewhere";
+  }
+
   function matches(item) {
     if (!text) return true;
     var q = text.toLowerCase();
@@ -48,6 +53,8 @@
         return [MB.t("downloads.stateFailed"), "", ""];
       case "unsure":
         return [L.formatBytes(item.received), "", ""];
+      case "elsewhere":
+        return [MB.t("downloads.elsewhere"), "", ""];
       default:
         return [MB.t("downloads.stateCancelled"), "", ""];
     }
@@ -81,6 +88,7 @@
   function actions(item, id) {
     var box = el("span", "row-actions file-actions");
     var add = function (icon, key, cmd) { box.appendChild(L.iconButton(icon, key, sender(cmd, id))); };
+    if (isElsewhere(item)) return box;
     if (item.state === "inProgress" && item.canPause) add("pause", "downloads.pause", "pauseDownload");
     if (item.state === "paused") add("play", "downloads.resume", "resumeDownload");
     if (isActive(item)) {
@@ -165,7 +173,7 @@
   }
 
   function updateClear() {
-    clearList.hidden = !items.some(function (d) { return !isActive(d) && !isUnsure(d); });
+    clearList.hidden = !items.some(function (d) { return !isActive(d) && !isUnsure(d) && !isElsewhere(d); });
   }
 
   function render() {

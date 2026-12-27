@@ -5743,13 +5743,7 @@ impl Browser {
         if let Some((_, secret)) = self.pending_clipboard_clear.take() {
             platform::clear_copied_text(&self.views.window, &secret);
         }
-        for ctrl in self.active_downloads.values() {
-            ctrl.cancel();
-        }
-        self.active_downloads.clear();
-        self.offered.clear();
-        self.end_engine_downloads();
-        self.downloads.borrow().release_names();
+        self.end_downloads();
         self.cards.clear();
         let now = Instant::now();
         self.record_energy_elapsed(now);

@@ -1208,6 +1208,7 @@
     "stateInProgress": "Downloading…",
     "stateWaiting": "Waiting for the server…",
     "stateChecking": "Checking the file…",
+    "elsewhere": "Downloading in another window",
     "statePaused": "Paused",
     "stateCompleted": "Done",
     "stateFailed": "Failed",

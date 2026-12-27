@@ -552,6 +552,11 @@
     return item.state === "unsure";
   }
 
+  // It runs in another window, which has its buttons.
+  function isElsewhere(item) {
+    return item.state === "elsewhere";
+  }
+
   // The search field and the options are strips under the header: one at a
   // time, pushing the list down instead of covering it.
   function toggleStrip(name) {
@@ -738,7 +743,7 @@
       row.node.addEventListener("dblclick", function (e) {
         if (!e.target.closest("button")) openFile();
       });
-    } else {
+    } else if (!isElsewhere(item)) {
       facts.appendChild(button("link-btn", MB.t("overlay.downloadsRetry"), command("retryDownload")));
     }
 
@@ -767,7 +772,7 @@
     }
     if (active) {
       actions.appendChild(iconButton("close", "overlay.cancel", command("cancelDownload")));
-    } else if (!isUnsure(item)) {
+    } else if (!isUnsure(item) && !isElsewhere(item)) {
       actions.appendChild(iconButton("close", "overlay.downloadsRemove", MB.single(command("removeDownload"))));
     }
 
@@ -790,6 +795,7 @@
       var reason = item.state === "failed" && typeof item.error === "string" ? item.error.trim() : "";
       var text = item.state === "completed" ? L.formatBytes(item.total || item.received)
         : item.state === "cancelled" ? MB.t("downloads.stateCancelled")
+        : isElsewhere(item) ? MB.t("downloads.elsewhere")
         : reason ? MB.t("downloads.failedReason", { reason: reason })
         : MB.t("downloads.stateFailed");
       setText(row.size, text);
