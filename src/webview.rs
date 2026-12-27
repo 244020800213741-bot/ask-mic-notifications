@@ -19,7 +19,7 @@
 //! privileged commands (see `ipc.rs`). Website tabs get native hooks plus a
 //! sealed keyboard-shortcut channel that requires a per-tab secret.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -40,18 +40,21 @@ use crate::loads::LoadSeq;
 use crate::app::{ScriptKind, UserEvent};
 use crate::branding::PROTOCOL_SCHEME;
 use crate::config::Paths;
+use crate::drawer;
 use crate::favicons::SharedFavicons;
 use crate::i18n;
 use crate::ipc::Source;
+use crate::navigation;
 use crate::platform::{
-    self, ClearKinds, DownloadHooks, Engine, EngineOptions, EngineSwitches, NativeFilterFn, PrivacyRequestPolicy, TabHooks, TabSignal,
+    self, ClearKinds, DownloadHooks, Engine, EngineOptions, EngineSwitches, Gesture, NativeFilterFn, PrivacyRequestPolicy, TabHooks, TabSignal,
     WebViewHost, WindowThemeColors,
 };
-use crate::protocol::{self, InternalPage};
-use crate::storage::{Job, StorageHandle};
+use crate::protocol::{self, InternalPage, SavedPage};
+use crate::storage::{Job, StorageHandle, unix_now};
 use crate::tabs::{SplitOrientation, SplitView, TabId};
+use crate::timemachine::library::Handle;
+use crate::timemachine::store::from_hex;
 
-const SHORTCUTS_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/min/ui/shared/shortcuts.js"));
 const WINDOW_ICON_PNG: &[u8] = include_bytes!("../assets/icons/gunwale-48.png");
 
 /// How long to wait for the engine of a copy that just closed, and between two tries.
@@ -92,9 +95,13 @@ pub struct Layout {
     pub chrome_height: u32,
     pub sidebar_side: SidebarSide,
     pub sidebar_width: u32,
+    /// How much the narrow sidebar is open over the page (see `drawer`), in physical pixels.
+    pub drawer: u32,
     pub fullscreen: bool,
     /// The top bar fills the window (New Tab page).
     pub expanded: bool,
+    /// It still does, over the page that replaces the New Tab page.
+    pub covered: bool,
 }
 
 impl Layout {
@@ -108,6 +115,22 @@ impl Layout {
             0
         } else {
             self.sidebar_width
+        }
+    }
+
+    /// Where the page starts, in physical pixels: `side` is the sidebar.
+    fn content_x(&self, side: u32) -> i32 {
+        if self.sidebar_side == SidebarSide::Left { side as i32 } else { 0 }
+    }
+
+    /// The part of the window that the open sidebar takes from the pages, from left to right.
+    fn drawer_span(&self, window: u32, side: u32) -> (i32, i32) {
+        let (window, side, drawer) = (window as i32, side as i32, self.drawer as i32);
+        match self.sidebar_side {
+            _ if side == 0 || drawer == 0 => (0, 0),
+            SidebarSide::Left => (side, (side + drawer).min(window)),
+            SidebarSide::Right => ((window - side - drawer).max(0), window - side),
+            SidebarSide::None => (0, 0),
         }
     }
 }
@@ -156,8 +179,18 @@ impl ViewId {
     }
 }
 
+/// The tab of a page. It can lose its page while that is still on the screen (`Views::hand_over`).
+pub type Owner = Rc<Cell<TabId>>;
+
+/// The owner of a page that outlives its tab.
+const NO_TAB: TabId = TabId::MAX;
+
 struct TabView {
     id: ViewId,
+    /// The tab that the page belongs to, for everything that it tells.
+    owner: Owner,
+    /// Before the view: it ends first.
+    _address: platform::AddressWatch,
     view: WebView,
     token: String,
     kind: ViewKind,
@@ -165,7 +198,26 @@ struct TabView {
     /// Whether the engine draws it, and where: asking again costs a call to another process.
     shown: Cell<bool>,
     bounds: Cell<Rect>,
+    /// What is left out of it under the open sidebar.
+    cut: Cell<platform::Cut>,
+    /// Whether it has [`crate::video_ads::script`].
+    has_video_script: bool,
+    gestures: Rc<Gestures>,
 }
+
+/// What a minimized window does, where the engine doesn't see it by itself
+/// (`platform::DRAWS_WHEN_MINIMIZED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resting {
+    No,
+    /// Nothing is drawn since then.
+    Since(Instant),
+    /// It gave its memory back too.
+    Deeply,
+}
+
+/// A window that is minimized for a shorter time comes back with everything at hand.
+const REST_DEEPLY_AFTER: Duration = Duration::from_secs(30);
 
 /// Move a view that is not already there.
 fn place(view: &WebView, last: &Cell<Rect>, bounds: Rect) {
@@ -198,29 +250,39 @@ struct Overlay {
     covered: bool,
 }
 
-type WallpaperSlot = Arc<RwLock<Option<(String, Vec<u8>)>>>;
+/// The file with the picture of the New Tab page.
+type WallpaperSlot = Arc<RwLock<Option<PathBuf>>>;
 
 pub struct Views {
     // Field order matters for drop order: web views first, then the engine
     // state, context, host and finally the window.
     tabs: HashMap<TabId, TabView>,
+    /// Pages whose tab is gone, while the engine still writes a file that came from them: it says
+    /// nothing more about it once the view ends.
+    parked: Vec<WebView>,
     split: Option<SplitView>,
     overlay: Option<Overlay>,
     chrome: WebView,
     engine: Engine,
-    context: WebContext,
+    /// Of every normal window.
+    context: Rc<RefCell<WebContext>>,
     host: WebViewHost,
     pub window: Window,
     window_id: WindowId,
     proxy: EventLoopProxy<UserEvent>,
     switches: EngineSwitches,
     is_private: bool,
-    dark_theme: bool,
+    /// What pages are told about light and dark.
+    dark_pages: bool,
+    /// See [`EngineOptions::remember_forms`].
+    remember_forms: bool,
     bg_rgba: (u8, u8, u8, u8),
     language: Arc<RwLock<String>>,
     wallpaper: WallpaperSlot,
     favicons: SharedFavicons,
     storage: StorageHandle,
+    /// Has the saved pages. `None` in a private window.
+    time_machine: Option<Handle>,
     downloads: DownloadHooks,
     /// Whether this window refuses permission requests; the open pages read it too.
     refuse_permissions: Arc<AtomicBool>,
@@ -229,9 +291,16 @@ pub struct Views {
     /// When to give back the memory that a view (or the start of the window) left behind.
     tidy_at: Option<Instant>,
     chrome_bounds: Cell<Rect>,
+    /// The part of the window that the open sidebar covers, from left to right.
+    drawer: Cell<(i32, i32)>,
+    /// The line and the shadow where it ends, while it is open.
+    drawer_edge: RefCell<Option<platform::DrawerEdge>>,
+    text_color: (u8, u8, u8),
     chrome_shown: bool,
+    /// Whether the top bar covers the window with the New Tab page.
+    shows_new_tab: bool,
     /// The engine was told to draw nothing, because the window is minimized.
-    resting: bool,
+    resting: Resting,
     /// Size and scale of the window when the views were placed.
     placed_in: Option<(PhysicalSize<u32>, f64)>,
 }
@@ -284,38 +353,121 @@ const DRAWN_SCRIPT: &str = r#"
   document.addEventListener("visibilitychange", drawn, true);
   drawn();"#;
 
-/// Part of [`shortcut_script`] where the program doesn't see the clicks, keys and scrolling of a page
-/// (`platform::SEES_INPUT`): the page tells, at most once a second and only `until` that time (Unix
-/// milliseconds). After it no update restarts the browser by itself any more.
+/// Part of [`shortcut_script`] where the engine asks for the tab of a link without saying how it was
+/// clicked (`platform::TELLS_LINK_CLICKS`). A click with the keyboard comes here too.
+const LINK_CLICK_SCRIPT: &str = r#"
+  function clicked(e) {
+    if (!e.isTrusted || !(e.button === 1 || (e.button === 0 && e.ctrlKey))) return;
+    send('{"cmd":"linkClicked","token":"' + TOKEN + '","shift":' + !!e.shiftKey + '}');
+  }
+  window.addEventListener("click", clicked, true);
+  window.addEventListener("auxclick", clicked, true);"#;
+
+/// Part of [`shortcut_script`] where the program doesn't see the clicks and keys of a page
+/// (`platform::SEES_INPUT`): the page tells, at most once in [`TOLD_EVERY`]. Scrolling counts only
+/// `until` that time (Unix milliseconds): after it no update restarts the browser by itself any more.
+///
+/// A page isn't told of a click in one of its frames, nor of the pointer over a frame of another site,
+/// only that the frame gets the focus. That counts too: a click on Google's button, which is a frame,
+/// lets the page around it open the window to sign in. When a script gives a frame the focus it doesn't
+/// count: no microtask runs then between two listeners, as one does when no script is at work. (A frame
+/// of another site that takes the focus itself looks like a click.) The next click in a frame moves no
+/// focus, so the pointer that comes back to it counts, where the page sees it.
 fn used_script(until: u64) -> String {
     format!(
         r#"
-  var now = Date.now, off = window.removeEventListener.bind(window), told = 0;
-  var types = ["pointerdown", "keydown", "wheel"], how = {{ capture: true, passive: true }};
+  var now = Date.now, on = window.addEventListener.bind(window), off = window.removeEventListener.bind(window);
+  var told = 0, how = {{ capture: true, passive: true }};
   function used(e) {{
     var at = now();
-    if (at > {until}) {{
-      for (var i = 0; i < 3; i++) off(types[i], used, how);
-    }} else if (e.isTrusted && at - told >= 1000) {{
+    if (e.isTrusted && at - told >= {every}) {{
       told = at;
       send('{{"cmd":"pageUsed","token":"' + TOKEN + '"}}');
     }}
   }}
-  for (var i = 0; i < 3; i++) window.addEventListener(types[i], used, how);"#
+  function scrolled(e) {{
+    if (now() < {until}) used(e); else off("wheel", scrolled, how);
+  }}
+  var soon = window.queueMicrotask.bind(window), byScript = false, inside = null;
+  function focusedFrame() {{
+    var into = document.activeElement;
+    while (into && into.shadowRoot && into.shadowRoot.activeElement) into = into.shadowRoot.activeElement;
+    return into && into.tagName === "IFRAME" ? into : null;
+  }}
+  function left(e) {{
+    inside = byScript ? null : focusedFrame();
+    if (inside) used(e);
+  }}
+  function over(e) {{
+    if (inside && e.composedPath()[0] === inside && focusedFrame() === inside) used(e);
+  }}
+  on("pointerdown", used, how);
+  on("keydown", used, how);
+  on("click", used, how);
+  on("blur", function () {{ byScript = true; soon(function () {{ byScript = false; }}); }}, how);
+  on("blur", left, how);
+  on("pointerover", over, how);
+  if (now() < {until}) on("wheel", scrolled, how);"#,
+        every = TOLD_EVERY.as_millis()
     )
+}
+
+const TOLD_EVERY: Duration = Duration::from_secs(4);
+/// How long Chromium lets a page open a window after a click or a key.
+const GESTURE_LASTS: Duration = Duration::from_secs(5);
+
+/// The engine takes the scripts that we run in a page for a gesture of the person, so a page that had
+/// just loaded could open windows by itself.
+#[derive(Default)]
+struct Gestures {
+    script: Cell<Option<Instant>>,
+    input: Cell<Option<Instant>>,
+}
+
+impl Gestures {
+    /// Whether the only gesture that a page can have now is a script of ours.
+    fn are_ours(&self) -> bool {
+        let since = |at: &Cell<Option<Instant>>| at.get().map_or(Duration::MAX, |at| at.elapsed());
+        since(&self.script) < GESTURE_LASTS && since(&self.input) > GESTURE_LASTS + TOLD_EVERY
+    }
 }
 
 fn unix_millis() -> u64 {
     std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Initialization script for website tabs: installs the shortcut listener
-/// with the tab's token sealed in a closure. It captures the native message
-/// function at document start, so later page scripts cannot intercept the
-/// token, and it ignores synthetic (untrusted) key events. Escape is reported
-/// without being swallowed (pages use it too). Popup windows (which have an
-/// opener) get no shortcuts. `used_until`: see [`used_script`]; nothing is added once it is over.
+/// What a view does when its page asks for a new tab.
+fn new_tab_handler(
+    proxy: EventLoopProxy<UserEvent>,
+    window: tao::window::WindowId,
+    opener: Owner,
+) -> impl Fn(String, wry::NewWindowFeatures) -> NewWindowResponse + 'static {
+    move |url, _| {
+        let click = platform::link_click_now();
+        let _ = proxy.send_event(UserEvent::NewWindowRequested { window, opener: opener.get(), url, click });
+        NewWindowResponse::Deny
+    }
+}
+
+/// Initialization script for the pages of tabs, with the tab's token sealed in a closure. It captures
+/// the native message function at document start, so later page scripts cannot intercept the
+/// token, and it ignores synthetic (untrusted) key events. It tells when Escape is pressed, which
+/// pages use too; the other shortcuts never reach a page (`crate::keys`). Popup windows (which have an
+/// opener) get nothing. `used_until`: see [`used_script`].
+/// The first key that writes in a field is told too, once for each page and without the key: the Memory
+/// Saver has to know that there may be something to lose.
+/// Where the engine doesn't say how a link was clicked, the page does ([`LINK_CLICK_SCRIPT`]).
 fn shortcut_script(token: &str, used_until: u64) -> String {
+    page_script(
+        token,
+        if platform::TELLS_LINK_CLICKS { "" } else { LINK_CLICK_SCRIPT },
+        if platform::SHOWS_BEFORE_DRAWING { DRAWN_SCRIPT } else { "" },
+        &if platform::SEES_INPUT { String::new() } else { used_script(used_until) },
+    )
+}
+
+/// The parts of [`shortcut_script`] share one closure, and so their names.
+fn page_script(token: &str, clicks: &str, drawn: &str, used: &str) -> String {
     format!(
         r#"(function () {{
   "use strict";
@@ -331,21 +483,22 @@ fn shortcut_script(token: &str, used_until: u64) -> String {
     }}
   }} catch (_) {{}}
   if (!send) return;
-  var isMac = /Mac/.test(navigator.platform || "");
-{SHORTCUTS_JS}
+  var typed = false;
+  function writes(e) {{
+    var t = e.composedPath()[0], key = e.key || "";
+    if (key.length === 1 ? (e.ctrlKey || e.metaKey) && !e.altKey && !/v/i.test(key) : key !== "Process") return false;
+    return t.isContentEditable || t.tagName === "TEXTAREA" || t.tagName === "INPUT";
+  }}
   window.addEventListener("keydown", function (e) {{
     if (!e.isTrusted) return;
-    var action = mbResolveShortcut(e, isMac);
-    if (!action) return;
-    if (action !== "escape") {{
-      e.preventDefault();
-      e.stopImmediatePropagation();
+    if (e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey) {{
+      send('{{"cmd":"shortcut","action":"escape","token":"' + TOKEN + '"}}');
+    }} else if (!typed && writes(e)) {{
+      typed = true;
+      send('{{"cmd":"pageTyped","token":"' + TOKEN + '"}}');
     }}
-    send('{{"cmd":"shortcut","action":"' + action + '","token":"' + TOKEN + '"}}');
-  }}, true);{drawn}{used}
-}})();"#,
-        drawn = if platform::SHOWS_BEFORE_DRAWING { DRAWN_SCRIPT } else { "" },
-        used = if used_until > unix_millis() { used_script(used_until) } else { String::new() }
+  }}, true);{clicks}{drawn}{used}
+}})();"#
     )
 }
 
@@ -365,8 +518,10 @@ impl Views {
         language: &str,
         favicons: SharedFavicons,
         storage: StorageHandle,
+        time_machine: Option<Handle>,
         downloads: DownloadHooks,
         filter_rules: NativeFilterFn,
+        beside: Option<&Self>,
     ) -> Result<Self, ViewError> {
         let bg_rgba = (theme_colors.bg.0, theme_colors.bg.1, theme_colors.bg.2, 255);
         let mut wb = WindowBuilder::new()
@@ -396,16 +551,23 @@ impl Views {
             window.set_maximized(true);
         }
         let host = WebViewHost::new(&window);
-        let mut context = WebContext::new(Some(web_data_dir));
-        let language = Arc::new(RwLock::new(language.to_string()));
-        let wallpaper: WallpaperSlot = Arc::new(RwLock::new(None));
+        // A window of the same profile uses the engine that runs already.
+        let (context, language, wallpaper) = match beside {
+            Some(other) => (Rc::clone(&other.context), Arc::clone(&other.language), Arc::clone(&other.wallpaper)),
+            None => (
+                Rc::new(RefCell::new(WebContext::new(Some(web_data_dir)))),
+                Arc::new(RwLock::new(language.to_string())),
+                WallpaperSlot::default(),
+            ),
+        };
 
         let chrome = {
             let options = EngineOptions {
                 switches,
                 is_chrome: true,
                 is_private,
-                dark_theme: theme_colors.dark,
+                dark_pages: theme_colors.dark_pages,
+                remember_forms: true,
                 block_third_party_cookies: false,
                 block_webgl: false,
                 webrtc_ip_protection: false,
@@ -416,6 +578,7 @@ impl Views {
             let give_up = Instant::now() + PROFILE_BUSY_LIMIT;
             loop {
                 let ipc_proxy = proxy.clone();
+                let mut context = context.borrow_mut();
                 let register = !context.is_custom_protocol_registered(PROTOCOL_SCHEME);
                 let builder = WebViewBuilder::new_with_web_context(&mut context);
                 let builder = with_protocol(
@@ -425,6 +588,7 @@ impl Views {
                     register,
                     &favicons,
                     &storage,
+                    &time_machine,
                 )
                     .with_url(InternalPage::Chrome.load_url())
                     .with_bounds(chrome_rect(&window, layout))
@@ -443,7 +607,10 @@ impl Views {
                     // The top bar never navigates anywhere else.
                     .with_navigation_handler(|url| protocol::page_of(&url) == Some(InternalPage::Chrome))
                     .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
-                let builder = platform::configure_builder(builder, options);
+                let mut builder = platform::configure_builder(builder, options);
+                if let Some(other) = beside {
+                    builder = platform::share_engine(builder, &other.chrome);
+                }
                 match host.build(&window, builder) {
                     Err(e) if platform::is_profile_busy(&e) && Instant::now() < give_up => {
                         tracing::info!("the profile is still in use; trying again");
@@ -460,9 +627,11 @@ impl Views {
                 let _ = sig_proxy.send_event(UserEvent::WindowSignal { window: window_id, signal });
             }));
         }
+        engine.watch_keys(&chrome);
 
         let views = Self {
             tabs: HashMap::new(),
+            parked: Vec::new(),
             split: None,
             overlay: None,
             chrome,
@@ -474,19 +643,25 @@ impl Views {
             proxy,
             switches,
             is_private,
-            dark_theme: theme_colors.dark,
+            dark_pages: theme_colors.dark_pages,
+            remember_forms: true,
             bg_rgba,
             language,
             wallpaper,
             favicons,
             storage,
+            time_machine,
             downloads,
             refuse_permissions: Arc::new(AtomicBool::new(true)),
             used_until: 0,
             tidy_at: Some(Instant::now() + TIDY_AFTER_START),
             chrome_bounds: Cell::default(),
+            drawer: Cell::default(),
+            drawer_edge: RefCell::default(),
+            text_color: WindowThemeColors::default().text,
             chrome_shown: true,
-            resting: false,
+            shows_new_tab: layout.expanded,
+            resting: Resting::No,
             placed_in: None,
         };
         // The New Tab page asks for a wallpaper.
@@ -504,11 +679,17 @@ impl Views {
     }
 
     pub fn set_window_theme(&mut self, colors: WindowThemeColors) {
-        self.dark_theme = colors.dark;
+        self.dark_pages = colors.dark_pages;
+        self.text_color = colors.text;
         self.bg_rgba = (colors.bg.0, colors.bg.1, colors.bg.2, 255);
         self.window.set_theme(Some(if colors.dark { Theme::Dark } else { Theme::Light }));
         platform::apply_window_theme(&self.window, colors);
-        platform::set_page_theme(&self.chrome, colors.dark);
+        platform::set_page_theme(&self.chrome, colors.dark_pages);
+        if platform::PAGE_THEME_PER_VIEW {
+            for t in self.tabs.values().filter(|t| t.kind == ViewKind::Web) {
+                platform::set_page_theme(&t.view, colors.dark_pages);
+            }
+        }
     }
 
     /// Interface text in the language in use at the time of the call.
@@ -523,9 +704,9 @@ impl Views {
         }
     }
 
-    pub fn set_wallpaper(&self, data: Option<(String, Vec<u8>)>) {
+    pub fn set_wallpaper(&self, file: Option<PathBuf>) {
         if let Ok(mut guard) = self.wallpaper.write() {
-            *guard = data;
+            *guard = file;
         }
     }
 
@@ -563,6 +744,19 @@ impl Views {
         self.engine.set_privacy_policy(policy);
     }
 
+    /// The person changed the ad blocker: the next pages of the open views follow it.
+    pub fn change_video_ads(&mut self, script: &str, change: &str) {
+        for tab in self.tabs.values_mut().filter(|tab| tab.kind == ViewKind::Web) {
+            if !tab.has_video_script && !script.is_empty() {
+                platform::run_at_start(&tab.view, script);
+                tab.has_video_script = true;
+            }
+            if tab.has_video_script {
+                platform::run_at_start(&tab.view, change);
+            }
+        }
+    }
+
     pub fn chrome(&self) -> &WebView {
         &self.chrome
     }
@@ -578,6 +772,11 @@ impl Views {
 
     pub fn view(&self, id: TabId) -> Option<&WebView> {
         self.tabs.get(&id).map(|t| &t.view)
+    }
+
+    /// The tabs that are awake, with what their views show.
+    pub fn awake(&self) -> impl Iterator<Item = (TabId, ViewKind)> + '_ {
+        self.tabs.iter().map(|(id, tab)| (*id, tab.kind))
     }
 
     pub fn kind(&self, id: TabId) -> Option<ViewKind> {
@@ -633,13 +832,14 @@ impl Views {
     #[allow(clippy::too_many_arguments)]
     pub fn create_tab_view(
         &mut self,
-        id: TabId,
+        owner: Owner,
         display_url: &str,
         visible: bool,
         layout: Layout,
         hooks: TabHooks,
         privacy_opts: TabPrivacyOptions,
         privacy_script: &str,
+        video_script: &str,
         inject_login_detector: bool,
     ) -> Result<(), ViewError> {
         let kind = ViewKind::for_url(display_url);
@@ -650,7 +850,8 @@ impl Views {
             switches: self.switches,
             is_chrome: false,
             is_private: self.is_private,
-            dark_theme: self.dark_theme,
+            dark_pages: self.dark_pages,
+            remember_forms: self.remember_forms,
             block_third_party_cookies: privacy_opts.block_third_party_cookies,
             block_webgl: privacy_opts.block_webgl,
             webrtc_ip_protection: privacy_opts.webrtc_ip_protection,
@@ -660,16 +861,20 @@ impl Views {
         let load_url = protocol::to_load_url(display_url);
         let window_id = self.window_id;
 
-        let ipc_proxy = self.proxy.clone();
-        let title_proxy = self.proxy.clone();
-        let load_proxy = self.proxy.clone();
-        let nav_proxy = self.proxy.clone();
+        let gestures = Rc::<Gestures>::default();
+        let (seen, page_used) = (Rc::clone(&gestures), format!(r#"{{"cmd":"pageUsed","token":"{token}"}}"#));
+        let (ipc_proxy, ipc_owner) = (self.proxy.clone(), Rc::clone(&owner));
+        let (title_proxy, title_owner) = (self.proxy.clone(), Rc::clone(&owner));
+        let (load_proxy, load_owner, fresh) = (self.proxy.clone(), Rc::clone(&owner), Rc::clone(&gestures));
+        let (nav_proxy, nav_owner) = (self.proxy.clone(), Rc::clone(&owner));
 
         // Websites get nothing from it, and WebView2 would answer every address that starts with
         // `https://<scheme>.` with it, real websites too.
         let register =
-            kind == ViewKind::Internal && !self.context.is_custom_protocol_registered(PROTOCOL_SCHEME);
-        let builder = WebViewBuilder::new_with_web_context(&mut self.context);
+            kind == ViewKind::Internal && !self.context.borrow().is_custom_protocol_registered(PROTOCOL_SCHEME);
+        let context = Rc::clone(&self.context);
+        let mut context = context.borrow_mut();
+        let builder = WebViewBuilder::new_with_web_context(&mut context);
         // External websites use the standard white canvas (#FFFFFF) so pages
         // without an explicit body background-color never become unreadable on dark chrome.
         let view_bg = if kind == ViewKind::Web { (255, 255, 255, 255) } else { self.bg_rgba };
@@ -680,6 +885,7 @@ impl Views {
             register,
             &self.favicons,
             &self.storage,
+            &self.time_machine,
         )
             .with_url(load_url)
             .with_bounds(bounds)
@@ -688,20 +894,29 @@ impl Views {
             .with_background_color(view_bg)
             .with_clipboard(true)
             .with_ipc_handler(move |req| {
+                if *req.body() == page_used {
+                    seen.input.set(Some(Instant::now()));
+                }
                 let _ = ipc_proxy.send_event(UserEvent::Ipc {
                     window: window_id,
-                    source: Source::Tab(id),
+                    source: Source::Tab(ipc_owner.get()),
                     url: req.uri().to_string(),
                     body: req.into_body(),
                 });
             })
             .with_document_title_changed_handler(move |title| {
-                let changed = UserEvent::TitleChanged { window: window_id, tab: id, view: view_id, title };
+                let tab = title_owner.get();
+                let changed = UserEvent::TitleChanged { window: window_id, tab, view: view_id, title };
                 let _ = title_proxy.send_event(changed);
             })
             .with_on_page_load_handler(move |event, url| {
                 let finished = matches!(event, PageLoadEvent::Finished);
-                let load = UserEvent::PageLoad { window: window_id, tab: id, view: view_id, finished, url };
+                if !finished {
+                    // The click that led here was for the page before.
+                    fresh.input.set(None);
+                }
+                let tab = load_owner.get();
+                let load = UserEvent::PageLoad { window: window_id, tab, view: view_id, finished, url };
                 let _ = load_proxy.send_event(load);
             });
 
@@ -710,29 +925,15 @@ impl Views {
                 let builder = builder
                     .with_devtools(cfg!(debug_assertions))
                     .with_initialization_script_for_main_only(shortcuts, true)
-                    .with_navigation_handler(move |url| {
-                        // Internal views only ever show internal pages; anything
-                        // else (a link to a website, the New Tab page) moves the
-                        // tab to a fresh view of the right kind.
-                        if protocol::loads_in_internal_view(&url) || url == "about:blank" {
-                            return true;
-                        }
-                        let _ = nav_proxy.send_event(UserEvent::CrossNavigate { window: window_id, tab: id, url });
-                        false
-                    })
-                    .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
+                    .with_new_window_req_handler(new_tab_handler(self.proxy.clone(), window_id, Rc::clone(&owner)));
                 platform::relate_to_chrome(builder, &self.chrome)
             }
             ViewKind::Web => {
-                let window_proxy = self.proxy.clone();
-                let mut builder = builder
-                    .with_devtools(true)
-                    .with_initialization_script_for_main_only(shortcuts, true)
-                    // Websites can never navigate to our internal pages.
-                    .with_navigation_handler(|url| !protocol::is_internal(&url));
-                // Performance rule: inject zero bytes when privacy script is empty.
-                if !privacy_script.is_empty() {
-                    builder = builder.with_initialization_script(privacy_script);
+                let mut builder =
+                    builder.with_devtools(true).with_initialization_script_for_main_only(shortcuts, true);
+                // Performance rule: inject zero bytes when a script is empty. In frames too.
+                for script in [privacy_script, video_script].into_iter().filter(|script| !script.is_empty()) {
+                    builder = builder.with_initialization_script(script);
                 }
                 if !self.is_private && inject_login_detector {
                     let login_js = crate::autofill::build_login_detector_script(&crate::ipc::login_token(&token));
@@ -742,19 +943,29 @@ impl Views {
                 }
                 if !platform::NATIVE_POPUPS {
                     let signal = Rc::clone(&hooks.signal);
+                    let new_tab = new_tab_handler(self.proxy.clone(), window_id, Rc::clone(&owner));
+                    let gestures = Rc::clone(&gestures);
                     builder = builder.with_new_window_req_handler(move |url, features| {
+                        let refused = match platform::gesture_for(&url) {
+                            Gesture::Seen => false,
+                            Gesture::InPage => gestures.are_ours(),
+                            Gesture::None => true,
+                        };
+                        if refused {
+                            signal(TabSignal::WindowRefused(url));
+                            return NewWindowResponse::Deny;
+                        }
                         // A sized window.open() (sign-in popups) keeps a real
-                        // popup with window.opener; everything else is a tab.
-                        if features.size.is_some() && cfg!(target_os = "windows") {
+                        // popup with window.opener; everything else is a tab. WebView2 writes the
+                        // address of the page above it, which no page can change.
+                        if features.size.is_some()
+                            && cfg!(target_os = "windows")
+                            && navigation::may_open_window(&url)
+                        {
                             signal(TabSignal::PopupOpened);
                             return NewWindowResponse::Allow;
                         }
-                        let _ = window_proxy.send_event(UserEvent::NewWindowRequested {
-                            window: window_id,
-                            opener: id,
-                            url,
-                        });
-                        NewWindowResponse::Deny
+                        new_tab(url, features)
                     });
                 }
                 if !platform::NATIVE_PERMISSIONS {
@@ -766,18 +977,52 @@ impl Views {
                 builder
             }
         };
+        let may_load: Rc<dyn Fn(&str) -> bool> = match kind {
+            // Internal views only ever show internal pages; anything else (a link to a website, the
+            // New Tab page) moves the tab to a fresh view of the right kind.
+            ViewKind::Internal => Rc::new(move |url| {
+                if protocol::loads_in_internal_view(url) || url == "about:blank" {
+                    return true;
+                }
+                let url = url.to_string();
+                let _ = nav_proxy.send_event(UserEvent::CrossNavigate { window: window_id, tab: nav_owner.get(), url });
+                false
+            }),
+            // Websites can never navigate to our internal pages.
+            ViewKind::Web => Rc::new(|url| !protocol::is_internal(url)),
+        };
+        if !platform::NATIVE_NAVIGATION {
+            let may_load = Rc::clone(&may_load);
+            builder = builder.with_navigation_handler(move |url| may_load(&url));
+        }
         let builder = platform::share_engine(builder, &self.chrome);
         let builder = platform::configure_builder(builder, options);
         let view = self.host.build(&self.window, builder)?;
+        platform::decide_navigation(&view, may_load, Rc::clone(&hooks.signal));
         platform::attach_file_inputs(&view, Rc::clone(&hooks.text));
         let loads = ViewLoads(hooks.loads.clone());
+        let address = platform::watch_address(&view, Rc::clone(&hooks.signal));
+        self.engine.watch_keys(&view);
         match kind {
             ViewKind::Web => self.engine.attach_tab(&view, hooks),
             ViewKind::Internal => self.engine.attach_menu(&view, hooks.signal),
         }
         self.tabs.insert(
-            id,
-            TabView { id: view_id, view, token, kind, loads, shown: Cell::new(visible), bounds: Cell::new(bounds) },
+            owner.get(),
+            TabView {
+                id: view_id,
+                owner,
+                _address: address,
+                view,
+                token,
+                kind,
+                loads,
+                shown: Cell::new(visible),
+                cut: Cell::default(),
+                bounds: Cell::new(bounds),
+                has_video_script: !video_script.is_empty(),
+                gestures,
+            },
         );
         if let Some(o) = &mut self.overlay {
             o.covered = true;
@@ -796,16 +1041,48 @@ impl Views {
     }
 
     fn remove_tab_view(&mut self, id: TabId, end: fn(WebView)) -> bool {
-        let view = self.tabs.remove(&id).map(|t| t.view);
+        let view = self.tabs.remove(&id);
         let removed = view.is_some();
-        if let Some(view) = view {
-            end(view);
+        if let Some(TabView { owner, view, .. }) = view {
+            if platform::has_downloads(&view) {
+                owner.set(NO_TAB);
+                platform::set_background(&view, true, false);
+                if let Err(e) = view.set_visible(false).and_then(|()| view.load_url("about:blank")) {
+                    tracing::warn!("a page could not be put away for its download: {e}");
+                }
+                self.parked.push(view);
+            } else {
+                end(view);
+            }
             self.tidy_at = Some(Instant::now() + TIDY_AFTER_CLOSE);
         }
         if removed && self.tabs.capacity() > self.tabs.len().saturating_mul(4) + 16 {
             self.tabs.shrink_to_fit();
         }
         removed
+    }
+
+    /// Let the parked pages go whose files are whole.
+    pub fn release_parked(&mut self) {
+        let before = self.parked.len();
+        self.parked.retain(platform::has_downloads);
+        if self.parked.len() != before {
+            self.tidy_at = Some(Instant::now() + TIDY_AFTER_CLOSE);
+        }
+    }
+
+    /// The window closes: what the engine still writes for its pages ends.
+    pub fn end_downloads(&mut self) {
+        self.tabs.values().map(|t| &t.view).chain(&self.parked).for_each(platform::end_downloads);
+        self.parked.clear();
+    }
+
+    /// The page of a tab goes to another id, with all that it still tells: the tab gets another view.
+    pub fn hand_over(&mut self, id: TabId, to: TabId) -> bool {
+        let Some(view) = self.tabs.remove(&id) else { return false };
+        view.owner.set(to);
+        self.tabs.insert(to, view);
+        true
     }
 
     /// The browser is about to load something else: failures reported until then are old news.
@@ -831,24 +1108,53 @@ impl Views {
         }
     }
 
+    /// Whether the view of a tab is out of sight already.
+    pub fn is_put_away(&self, id: TabId) -> bool {
+        self.tabs.get(&id).is_some_and(|t| !t.shown.get())
+    }
+
     /// Stop drawing while the window is minimized, and go on when it is back. The views keep their
     /// size: ones that shrink to nothing with the window are drawn from the start again, and the
     /// window stays empty meanwhile. Returns whether the window is minimized.
     pub fn rest_while_minimized(&mut self) -> bool {
         let minimized = platform::DRAWS_WHEN_MINIMIZED && self.window.is_minimized();
-        if self.resting != minimized {
-            self.resting = minimized;
-            let tabs = self.tabs.values().filter(|t| t.shown.get()).map(|t| &t.view);
+        if minimized != (self.resting != Resting::No) {
+            if self.resting == Resting::Deeply {
+                self.shown_views(|_| true).for_each(|view| platform::set_background(view, false, false));
+            }
+            self.resting = if minimized { Resting::Since(Instant::now()) } else { Resting::No };
             let overlay = self.overlay.iter().filter(|o| o.visible).map(|o| &o.view);
-            for view in tabs.chain(self.chrome_shown.then_some(&self.chrome)).chain(overlay) {
+            let chrome = self.chrome_shown.then_some(&self.chrome);
+            let tabs = self.tabs.values().filter(|t| t.shown.get()).map(|t| &t.view);
+            for view in tabs.chain(chrome).chain(overlay) {
                 platform::set_drawn(view, !minimized);
             }
         }
         minimized
     }
 
+    /// The tabs on screen that `which` accepts, and the top bar.
+    fn shown_views(&self, which: impl Fn(TabId) -> bool) -> impl Iterator<Item = &WebView> {
+        let tabs = self.tabs.iter().filter(move |(id, t)| t.shown.get() && which(**id)).map(|(_, t)| &t.view);
+        tabs.chain([&self.chrome])
+    }
+
+    /// Give memory back once the window has been minimized for a while. Pages go on working, and one
+    /// that is `busy` (it plays or loads) isn't touched. Returns when to ask again.
+    pub fn rest_deeply(&mut self, now: Instant, busy: impl Fn(TabId) -> bool) -> Option<Instant> {
+        let Resting::Since(since) = self.resting else { return None };
+        if now < since + REST_DEEPLY_AFTER {
+            return Some(since + REST_DEEPLY_AFTER);
+        }
+        self.shown_views(|id| !busy(id)).for_each(|view| platform::set_background(view, true, false));
+        self.resting = Resting::Deeply;
+        platform::trim_working_set();
+        None
+    }
+
     /// Make the engine draw a tab that was hidden, and maybe suspended.
     fn wake(&self, id: TabId, t: &TabView) {
+        self.cut(t);
         if t.shown.get() {
             return;
         }
@@ -859,11 +1165,72 @@ impl Views {
         }
     }
 
-    /// Show a tab under the `leaving` ones. Its place has to be right before it shows: raising the
-    /// others afterwards lets it flash.
-    pub fn show_tab_under(&self, id: TabId, leaving: &[TabId]) {
+    /// Leave out what the open sidebar covers of a page.
+    fn cut(&self, t: &TabView) {
+        let (position, size) = (t.bounds.get().position.to_physical::<i32>(1.0), t.bounds.get().size.to_physical::<u32>(1.0));
+        let (left, right) = drawer::covered(position.x, size.width, self.drawer.get());
+        let cut = if left + right == 0 {
+            platform::Cut::default()
+        } else {
+            platform::Cut { left, right, width: size.width, height: size.height }
+        };
+        if t.cut.replace(cut) != cut {
+            platform::cut(&t.view, cut);
+        }
+    }
+
+    /// The sidebar opens or closes over the pages, a little with each picture.
+    pub fn slide_drawer(&self, layout: Layout) {
+        let (w, _, _, side) = physical_layout(&self.window, layout);
+        let span = layout.drawer_span(w, side);
+        if self.drawer.replace(span) == span {
+            return;
+        }
+        self.tabs.values().filter(|t| t.shown.get()).for_each(|t| self.cut(t));
+        self.draw_edge(layout);
+    }
+
+    /// Put the edge of the open sidebar where it is now. The New Tab page draws it itself.
+    fn draw_edge(&self, layout: Layout) {
+        let (from, to) = self.drawer.get();
+        let mut edge = self.drawer_edge.borrow_mut();
+        if from == to || layout.expanded {
+            *edge = None;
+            return;
+        }
+        let (_, h, top, _) = physical_layout(&self.window, layout);
+        let left = layout.sidebar_side == SidebarSide::Left;
+        if edge.is_none() {
+            let look = drawer::EdgeLook {
+                left,
+                height: h.saturating_sub(top).max(1),
+                scale: self.window.scale_factor(),
+                line: self.text_color,
+            };
+            *edge = platform::DrawerEdge::new(&self.window, &look);
+        }
+        if let Some(edge) = &*edge {
+            edge.place(if left { to } else { from }, top as i32);
+            if let Some(o) = self.overlay.as_ref().filter(|o| o.visible) {
+                platform::raise(&o.view);
+            }
+        }
+    }
+
+    /// Whether the New Tab page is on the screen.
+    pub fn shows_new_tab(&self) -> bool {
+        self.shows_new_tab && self.chrome_shown
+    }
+
+    /// Show a tab under the `leaving` ones, or under the New Tab page. Its place has to be right before
+    /// it shows: raising the others afterwards lets it flash.
+    pub fn show_tab_under(&self, id: TabId, leaving: &[TabId], under_new_tab: bool) {
         let Some(t) = self.tabs.get(&id) else { return };
-        self.stack(leaving, Some(&t.view));
+        if under_new_tab {
+            platform::place_under(&t.view, &self.chrome);
+        } else {
+            self.stack(leaving, Some(&t.view));
+        }
         self.wake(id, t);
         platform::focus_view(&t.view);
     }
@@ -951,8 +1318,11 @@ impl Views {
         });
     }
 
-    pub fn tab_memory_mb(&self, id: TabId) -> Option<f32> {
-        self.tabs.get(&id).and_then(|t| platform::tab_memory_mb(&t.view))
+    /// Asks what the process of a tab takes. False when the tab has no page of its own.
+    pub fn tab_memory(&self, id: TabId, done: platform::MemoryDone) -> bool {
+        let Some(tab) = self.tabs.get(&id) else { return false };
+        platform::tab_memory(&tab.view, tab.kind != ViewKind::Web, done);
+        true
     }
 
     pub fn pick_folder(&self, initial: Option<&std::path::Path>) -> Option<PathBuf> {
@@ -982,6 +1352,7 @@ impl Views {
             }
         }
         place(&self.chrome, &self.chrome_bounds, chrome_rect(&self.window, layout));
+        self.shows_new_tab = layout.expanded || layout.covered;
         let show_chrome = layout.expanded || !layout.fullscreen;
         if self.chrome_shown != show_chrome && self.chrome.set_visible(show_chrome).is_ok() {
             self.chrome_shown = show_chrome;
@@ -1009,6 +1380,12 @@ impl Views {
                 place(&t.view, &t.bounds, rect);
             }
         }
+        let (w, _, _, side) = physical_layout(&self.window, layout);
+        self.drawer.set(layout.drawer_span(w, side));
+        self.tabs.values().filter(|t| t.shown.get()).for_each(|t| self.cut(t));
+        // Its height is another one after a change of the window.
+        self.drawer_edge.take();
+        self.draw_edge(layout);
         if platform::CAN_RAISE
             && let Some(o) = &self.overlay
             && o.visible
@@ -1045,9 +1422,9 @@ impl Views {
     }
 
     pub fn eval_tab(&self, id: TabId, js: &str) {
-        if let Some(t) = self.tabs.get(&id)
-            && let Err(e) = t.view.evaluate_script(js)
-        {
+        let Some(t) = self.tabs.get(&id) else { return };
+        t.gestures.script.set(Some(Instant::now()));
+        if let Err(e) = t.view.evaluate_script(js) {
             tracing::warn!("tab {id} script failed: {e}");
         }
     }
@@ -1056,6 +1433,7 @@ impl Views {
     /// `UserEvent::Script`. Returns false if the tab has no view.
     pub fn eval_tab_with_result(&self, id: TabId, js: &str, kind: ScriptKind) -> bool {
         let Some(t) = self.tabs.get(&id) else { return false };
+        t.gestures.script.set(Some(Instant::now()));
         let proxy = self.proxy.clone();
         let window_id = self.window_id;
         let result = t.view.evaluate_script_with_callback(js, move |result| {
@@ -1099,7 +1477,14 @@ impl Views {
         }
     }
 
-    /// Clear engine data (cache and/or cookies). `done` may run on any thread.
+    /// Whether the engine keeps what is typed in the forms of websites.
+    pub fn set_remember_forms(&mut self, on: bool) {
+        if std::mem::replace(&mut self.remember_forms, on) != on {
+            platform::remember_forms(&self.chrome, on);
+        }
+    }
+
+    /// Clear what the engine keeps. `done` may run on any thread.
     pub fn clear_data(&self, kinds: ClearKinds, done: Box<dyn FnOnce(bool) + Send>) {
         self.engine.clear_data(&self.chrome, kinds, done);
     }
@@ -1132,7 +1517,8 @@ impl Views {
             switches: self.switches,
             is_chrome: true,
             is_private: self.is_private,
-            dark_theme: self.dark_theme,
+            dark_pages: self.dark_pages,
+            remember_forms: self.remember_forms,
             block_third_party_cookies: false,
             block_webgl: false,
             webrtc_ip_protection: false,
@@ -1140,8 +1526,10 @@ impl Views {
         };
         let ipc_proxy = self.proxy.clone();
         let window_id = self.window_id;
-        let register = !self.context.is_custom_protocol_registered(PROTOCOL_SCHEME);
-        let builder = WebViewBuilder::new_with_web_context(&mut self.context);
+        let context = Rc::clone(&self.context);
+        let mut context = context.borrow_mut();
+        let register = !context.is_custom_protocol_registered(PROTOCOL_SCHEME);
+        let builder = WebViewBuilder::new_with_web_context(&mut context);
         let builder = with_protocol(
             builder,
             Arc::clone(&self.language),
@@ -1149,6 +1537,7 @@ impl Views {
             register,
             &self.favicons,
             &self.storage,
+            &self.time_machine,
         )
             .with_url(InternalPage::Overlay.load_url())
             .with_bounds(Rect {
@@ -1175,6 +1564,7 @@ impl Views {
         let builder = platform::share_engine(builder, &self.chrome);
         let builder = platform::configure_builder(builder, options);
         let view = self.host.build(&self.window, builder)?;
+        self.engine.watch_keys(&view);
         self.overlay = Some(Overlay { view, bounds: Cell::default(), visible: false, hidden_since: Instant::now(), used: open, covered: false });
         Ok(true)
     }
@@ -1262,8 +1652,8 @@ impl Views {
 
 /// Register the internal scheme unless the shared context already has it
 /// (WebKitGTK registers schemes per context; other engines per view).
-/// Favicons are served from memory or read from the database on the storage
-/// thread, so the UI thread never waits for disk.
+/// Favicons are served from memory or read from the database, and the New Tab
+/// picture from its file, on the storage thread: the UI thread never waits for disk.
 fn with_protocol<'a>(
     builder: WebViewBuilder<'a>,
     language: Arc<RwLock<String>>,
@@ -1271,12 +1661,14 @@ fn with_protocol<'a>(
     register: bool,
     favicons: &SharedFavicons,
     storage: &StorageHandle,
+    time_machine: &Option<Handle>,
 ) -> WebViewBuilder<'a> {
     if !register {
         return builder;
     }
     let favicons = favicons.clone();
     let storage = storage.clone();
+    let time_machine = time_machine.clone();
     builder.with_asynchronous_custom_protocol(PROTOCOL_SCHEME.to_string(), move |_id, request, responder| {
         let uri = request.uri().to_string();
         if let Some(key) = protocol::favicon_key_of(&uri) {
@@ -1291,8 +1683,27 @@ fn with_protocol<'a>(
             return;
         }
         if protocol::is_wallpaper_url(&uri) {
-            let data = wallpaper.read().ok().and_then(|g| g.clone());
-            responder.respond(protocol::wallpaper_response(data));
+            match wallpaper.read().ok().and_then(|g| g.clone()) {
+                Some(path) => storage.send(Job::ReadFile {
+                    path,
+                    respond: Box::new(move |file| responder.respond(protocol::wallpaper_response(file))),
+                }),
+                None => responder.respond(protocol::wallpaper_response(None)),
+            }
+            return;
+        }
+        if let Some(wanted) = protocol::saved_page_of(&uri) {
+            let Some(library) = &time_machine else { return responder.respond(protocol::saved_page_response(None)) };
+            library.run(move |library| {
+                let found = library.ask(|store| match &wanted {
+                    SavedPage::View(id) => {
+                        store.used(*id, unix_now())?;
+                        store.html(*id).map(|page| Some((protocol::SAVED_PAGE.to_string(), page.into_bytes())))
+                    }
+                    SavedPage::File(name) => from_hex(name).map_or(Ok(None), |hash| store.file(&hash)),
+                });
+                responder.respond(protocol::saved_page_response(found));
+            });
             return;
         }
         let lang = language.read().map(|g| g.clone()).unwrap_or_else(|_| "en".to_string());
@@ -1308,7 +1719,7 @@ fn permission_answer(refuse: Arc<AtomicBool>) -> impl Fn(PermissionKind) -> Perm
     }
 }
 
-/// wry's portable download handlers (Windows, macOS).
+/// wry's portable download handlers (macOS).
 fn with_portable_downloads<'a>(
     builder: WebViewBuilder<'a>,
     hooks: &DownloadHooks,
@@ -1320,7 +1731,8 @@ fn with_portable_downloads<'a>(
         .with_download_started_handler(move |url, path| {
             let suggested = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             match (start.start)(&url, &suggested) {
-                Some((_, dest)) => {
+                Some((id, dest)) => {
+                    platform::name_download(&url, id, dest.clone());
                     *path = dest;
                     signal(TabSignal::BecameDownload);
                     true
@@ -1329,7 +1741,7 @@ fn with_portable_downloads<'a>(
             }
         })
         .with_download_completed_handler(move |url, path, success| {
-            if let Some(id) = (done.by_url)(&url) {
+            if let Some(id) = platform::ending_download().or_else(|| (done.by_url)(&url)) {
                 (done.finish)(id, success, path);
             }
         })
@@ -1353,15 +1765,14 @@ fn physical_layout(window: &Window, layout: Layout) -> (u32, u32, u32, u32) {
 
 fn chrome_rect(window: &Window, layout: Layout) -> Rect {
     let (w, h, top, side) = physical_layout(window, layout);
-    let height = if layout.expanded || side > 0 { h } else { top.max(1) };
+    let height = if layout.expanded || layout.covered || side > 0 { h } else { top.max(1) };
     Rect { position: PhysicalPosition::new(0, 0).into(), size: PhysicalSize::new(w, height).into() }
 }
 
 fn content_rect(window: &Window, layout: Layout) -> Rect {
     let (w, h, top, side) = physical_layout(window, layout);
-    let x = if layout.sidebar_side == SidebarSide::Left { side } else { 0 };
     Rect {
-        position: PhysicalPosition::new(x as i32, top as i32).into(),
+        position: PhysicalPosition::new(layout.content_x(side), top as i32).into(),
         size: PhysicalSize::new((w - side).max(1), (h - top).max(1)).into(),
     }
 }
@@ -1382,7 +1793,7 @@ fn split_ratio_at(pos: f64, start: u32, length: u32, gap: u32) -> f32 {
 fn split_rects(window: &Window, layout: Layout, sv: SplitView) -> (Rect, Rect) {
     let (w, h, top, side) = physical_layout(window, layout);
     let gap = split_gap(window);
-    let x0 = if layout.sidebar_side == SidebarSide::Left { side } else { 0 };
+    let x0 = layout.content_x(side);
     let cw = (w - side).max(2);
     let ch = (h - top).max(2);
     let ratio = f64::from(sv.ratio.clamp(0.25, 0.75));
@@ -1392,9 +1803,9 @@ fn split_rects(window: &Window, layout: Layout, sv: SplitView) -> (Rect, Rect) {
             let w1 = ((f64::from(avail) * ratio).round() as u32).clamp(1, avail.saturating_sub(1).max(1));
             let w2 = avail.saturating_sub(w1).max(1);
             (
-                Rect { position: PhysicalPosition::new(x0 as i32, top as i32).into(), size: PhysicalSize::new(w1, ch).into() },
+                Rect { position: PhysicalPosition::new(x0, top as i32).into(), size: PhysicalSize::new(w1, ch).into() },
                 Rect {
-                    position: PhysicalPosition::new((x0 + w1 + gap) as i32, top as i32).into(),
+                    position: PhysicalPosition::new(x0 + (w1 + gap) as i32, top as i32).into(),
                     size: PhysicalSize::new(w2, ch).into(),
                 },
             )
@@ -1404,9 +1815,9 @@ fn split_rects(window: &Window, layout: Layout, sv: SplitView) -> (Rect, Rect) {
             let h1 = ((f64::from(avail) * ratio).round() as u32).clamp(1, avail.saturating_sub(1).max(1));
             let h2 = avail.saturating_sub(h1).max(1);
             (
-                Rect { position: PhysicalPosition::new(x0 as i32, top as i32).into(), size: PhysicalSize::new(cw, h1).into() },
+                Rect { position: PhysicalPosition::new(x0, top as i32).into(), size: PhysicalSize::new(cw, h1).into() },
                 Rect {
-                    position: PhysicalPosition::new(x0 as i32, (top + h1 + gap) as i32).into(),
+                    position: PhysicalPosition::new(x0, (top + h1 + gap) as i32).into(),
                     size: PhysicalSize::new(cw, h2).into(),
                 },
             )
@@ -1440,6 +1851,28 @@ mod tests {
     }
 
     #[test]
+    fn the_page_keeps_its_place_under_the_open_sidebar() {
+        let layout = |sidebar_side, drawer| Layout {
+            chrome_height: 44,
+            sidebar_side,
+            sidebar_width: 48,
+            drawer,
+            fullscreen: false,
+            expanded: false,
+            covered: false,
+        };
+        for drawer in [0, 60, 176] {
+            assert_eq!(layout(SidebarSide::Left, drawer).content_x(48), 48);
+            assert_eq!(layout(SidebarSide::Right, drawer).content_x(48), 0);
+        }
+        assert_eq!(layout(SidebarSide::Left, 176).drawer_span(1000, 48), (48, 224));
+        assert_eq!(layout(SidebarSide::Right, 176).drawer_span(1000, 48), (776, 952));
+        assert_eq!(layout(SidebarSide::Left, 0).drawer_span(1000, 48), (0, 0));
+        assert_eq!(layout(SidebarSide::Left, 176).drawer_span(1000, 0), (0, 0), "full screen has no sidebar");
+        assert_eq!(layout(SidebarSide::Right, 176).drawer_span(150, 48), (0, 102), "a very narrow window");
+    }
+
+    #[test]
     fn tokens_are_unique_hex() {
         let a = new_token();
         let b = new_token();
@@ -1449,16 +1882,71 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_script_embeds_token_and_table() {
+    fn shortcut_script_embeds_the_token() {
         let s = shortcut_script("abc123", 0);
         assert!(s.contains("\"abc123\""));
-        assert!(s.contains("function mbResolveShortcut"));
         assert!(s.contains("isTrusted"));
         assert!(s.contains("window.opener"), "popups get no shortcuts");
-        // Nothing listens for clicks once no update may restart the browser by itself.
-        for (until, tells) in [(0, false), (unix_millis() - 1, false), (unix_millis() + 60_000, true)] {
-            assert_eq!(shortcut_script("abc123", until).contains("pageUsed"), tells, "{until}");
+        assert_eq!(s.contains("pageUsed"), !platform::SEES_INPUT);
+        assert_eq!(s.contains(r#""IFRAME""#), !platform::SEES_INPUT, "a click in a frame can open a window of the page");
+    }
+
+    /// With all of its parts, whatever this system needs: a name that two of them used made every click
+    /// in a frame go unnoticed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_click_in_a_frame_is_told_and_a_focus_by_script_is_not() {
+        use javascriptcore::{Context, ContextExt, ExceptionExt};
+        const PAGE: &str = r#"
+            var listeners = {}, waiting = [], sent = [], frame = { tagName: "IFRAME" }, body = { tagName: "BODY" };
+            var document = { activeElement: body, visibilityState: "visible", addEventListener: function () {} };
+            var window = {
+              addEventListener: function (kind, run) { (listeners[kind] = listeners[kind] || []).push(run); },
+              removeEventListener: function () {},
+              requestAnimationFrame: function () { if (!arguments.length) throw new TypeError("no callback"); },
+              queueMicrotask: function (run) { waiting.push(run); },
+              webkit: { messageHandlers: { ipc: { postMessage: function (text) { sent.push(JSON.parse(text).cmd); } } } }
+            };
+            function rest() { waiting.splice(0).forEach(function (run) { run(); }); }
+            // Between two listeners the engine runs what waits, unless a script of the page is at work.
+            function fire(kind, target, byScript) {
+              var e = { type: kind, isTrusted: true, composedPath: function () { return [target]; } };
+              (listeners[kind] || []).forEach(function (run) { run(e); if (!byScript) rest(); });
+              rest();
+              return sent.splice(0).join(" ");
+            }"#;
+        const TEST: &str = r#"
+            var said = [];
+            document.activeElement = frame;
+            said.push(fire("blur", window, true), fire("pointerover", frame, false));
+            document.activeElement = body;
+            said.push(fire("blur", window, false));
+            document.activeElement = { tagName: "MY-LOGIN", shadowRoot: { activeElement: frame } };
+            said.push(fire("blur", window, false));
+            clock += 5000;
+            said.push(fire("pointerover", body, false), fire("pointerover", frame, false));
+            JSON.stringify(said);"#;
+        let script = page_script("t", LINK_CLICK_SCRIPT, DRAWN_SCRIPT, &used_script(0));
+        let context = Context::new();
+        let mut answer = String::new();
+        for code in [PAGE, "var clock = 1e6; Date.now = function () { return clock; };", &script, TEST] {
+            answer = context.evaluate(code).map(|a| a.to_string()).unwrap_or_default();
+            if let Some(e) = context.exception() {
+                panic!("{}", e.report().unwrap_or_default());
+            }
         }
+        assert_eq!(answer, r#"["","","","pageUsed","","pageUsed"]"#);
+    }
+
+    #[test]
+    fn a_script_of_ours_is_no_gesture_of_the_person() {
+        let (now, ago) = (Instant::now(), |secs| Instant::now().checked_sub(Duration::from_secs(secs)));
+        let ours = |script, input| Gestures { script: Cell::new(script), input: Cell::new(input) }.are_ours();
+        assert!(ours(Some(now), None));
+        assert!(ours(Some(now), ago(60)), "a click long ago");
+        assert!(!ours(Some(now), ago(8)), "it may have been told up to 4 s before the last one");
+        assert!(!ours(ago(6), None), "the engine saw another gesture");
+        assert!(!ours(None, None));
     }
 
     /// An editor can add thousands of elements for one paste. What we put in a page must not look at
@@ -1469,12 +1957,14 @@ mod tests {
         use crate::privacy::{PrivacyProfile, PrivacySettings, build_protection_script};
         let mut strict = PrivacySettings::default();
         strict.apply_profile(PrivacyProfile::Strict);
+        let look = crate::link_preview::Look::of(WindowThemeColors::default());
         let scripts = [
             shortcut_script("abc123", unix_millis() + 60_000),
+            crate::link_preview::script(look, false),
             crate::autofill::build_login_detector_script("abc123"),
             build_protection_script(&strict, None, 1),
             build_hover_preload_script(PreloadMode::Extended, false, false),
-            crate::page_scripts::cosmetic_hide(".ad { display: none !important; }"),
+            crate::page_scripts::hide(Some(".ad { display: none !important; }"), crate::page_scripts::Hiding::Page, true),
         ];
         for script in &scripts {
             assert!(!script.is_empty());
@@ -1488,12 +1978,12 @@ mod tests {
     #[test]
     fn fullscreen_layout_hides_chrome() {
         assert_eq!(
-            Layout { chrome_height: 82, sidebar_side: SidebarSide::None, sidebar_width: 0, fullscreen: true, expanded: false }
+            Layout { chrome_height: 82, sidebar_side: SidebarSide::None, sidebar_width: 0, drawer: 0, fullscreen: true, expanded: false, covered: false }
                 .content_top(),
             0
         );
         assert_eq!(
-            Layout { chrome_height: 82, sidebar_side: SidebarSide::None, sidebar_width: 0, fullscreen: false, expanded: false }
+            Layout { chrome_height: 82, sidebar_side: SidebarSide::None, sidebar_width: 0, drawer: 0, fullscreen: false, expanded: false, covered: false }
                 .content_top(),
             82
         );

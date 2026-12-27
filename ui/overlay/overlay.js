@@ -38,8 +38,11 @@
     search: circle(7.2, 7.2, 4.2) + "M10.4 10.4l3 3",
     globe: circle(8, 8, 5.5) + "M2.5 8h11M8 2.5c1.6 1.6 2.3 3.4 2.3 5.5S9.6 11.9 8 13.5C6.4 11.9 5.7 10.1 5.7 8S6.4 4.1 8 2.5Z",
     clock: circle(8, 8, 5.5) + "M8 5v3.2l2 1.3",
+    rewind: "M2.9 6.4a5.4 5.4 0 1 1-.2 2.7M2.6 3.3v3.2h3.2M8.1 5.2V8l2 1.3",
     star: "M8 2.6l1.6 3.4 3.7.4-2.8 2.5.8 3.7L8 10.7l-3.3 1.9.8-3.7-2.8-2.5 3.7-.4Z",
     shield: "M8 2.3 3.3 4.1v3.6c0 3 2 5.2 4.7 6 2.7-.8 4.7-3 4.7-6V4.1Z",
+    lock: box(3.8, 7, 8.4, 6.2, 1.2) + "M5.7 7V5.3a2.3 2.3 0 0 1 4.6 0V7",
+    warning: "M8 2.8 14 13H2ZM8 6.8v2.8M8 11.3h.01",
     key: circle(5.4, 8, 2.6) + "M8 8h5.5M11.5 8v2.2M13.5 8v1.6",
     user: circle(8, 5.4, 2.4) + "M3.2 13.2a4.8 4.8 0 0 1 9.6 0",
     file: "M4.5 2.5h4.6l2.4 2.4v8.6h-7ZM9 2.5V5h2.5",
@@ -59,6 +62,7 @@
     eye: "M1.8 8S4 3.8 8 3.8 14.2 8 14.2 8 12 12.2 8 12.2 1.8 8 1.8 8Z" + circle(8, 8, 1.8),
     eyeOff: "M6.3 4.1A6.3 6.3 0 0 1 8 3.8C12 3.8 14.2 8 14.2 8a11 11 0 0 1-1.7 2.2M9.9 11.9a6 6 0 0 1-1.9.3C4 12.2 1.8 8 1.8 8a11 11 0 0 1 2.6-3M2.5 2.5l11 11",
     plus: "M8 3.5v9M3.5 8h9",
+    tabs: "M1.8 12.5h12.4M3 12.5V5.8c0-.9.6-1.5 1.5-1.5h3c.9 0 1.5.6 1.5 1.5v6.7M9 6.8h2.5c.9 0 1.5.6 1.5 1.5v4.2",
     split: box(2, 3, 12, 10, 1.5) + "M8 3v10",
     reload: "M12.8 6.2A5 5 0 1 0 13 9M13 3v3.4H9.6",
     pin: "M5.5 2.8h5l-.8 3.7 1.8 1.8v1.2h-7V8.3l1.8-1.8ZM8 9.5v4.2",
@@ -169,7 +173,9 @@
     return (MB.meta && MB.meta.language) || "en";
   }
 
+  // The New Tab page has a name and no address, as in the bar.
   function displayUrl(url) {
+    if (url === MB.meta.scheme + "://newtab") return "";
     return String(url || "").replace(/^https?:\/\/(www\.)?/i, "").replace(/\/$/, "");
   }
 
@@ -218,8 +224,9 @@
     MB.send({ cmd: "closeOverlay", focus: true });
   }
 
-  function openPage(page) {
-    MB.send({ cmd: "openPage", page: page });
+  // `section`: the part of Settings that the row is about.
+  function openPage(page, section) {
+    MB.send({ cmd: "openPage", page: page, section: section || "" });
     close();
   }
 
@@ -285,11 +292,7 @@
   }
 
   function suggestionText(item) {
-    if (item.kind === "search") {
-      var key = "overlay.engines." + item.engine;
-      var name = MB.t(key);
-      return [item.title, name === key ? MB.t("overlay.searchWeb") : MB.t("overlay.searchWith", { engine: name })];
-    }
+    if (item.kind === "search") return [item.title, MB.t("overlay.searchWith", { engine: item.engine })];
     if (item.kind === "url") return [item.title, MB.t("overlay.openAddress")];
     return item.title ? [item.title, displayUrl(item.url)] : [item.url, ""];
   }
@@ -475,7 +478,8 @@
     var m = shieldModel(content);
     var on = m.state === "on";
     panel.dataset.state = m.state;
-    refs = { key: m.key, status: el("p", "note"), also: el("p", "note"), toggles: [], counts: null };
+    refs = { key: m.key, status: el("p", "note"), lists: el("p", "note warn"), also: el("p", "note"), toggles: [], counts: null };
+    refs.refused = { row: el("div", "refused"), text: el("p", "note") };
 
     var body = el("div", "body");
     body.appendChild(refs.status);
@@ -504,7 +508,10 @@
       }
       body.appendChild(actions);
     }
-    body.appendChild(refs.also);
+    refs.refused.row.append(refs.refused.text, button("btn", MB.t("overlay.shieldWindowOpen"), function () {
+      MB.send({ cmd: "openRefusedWindow" });
+    }));
+    body.append(refs.refused.row, refs.lists, refs.also);
     panel.append(head(icon("shield"), MB.t("overlay.shieldTitle")), body);
 
     if (m.fields.length) {
@@ -525,7 +532,7 @@
       });
       panel.appendChild(section);
     }
-    panel.appendChild(foot(MB.t("overlay.shieldSettings"), function () { openPage("settings"); }));
+    panel.appendChild(foot(MB.t("overlay.shieldSettings"), function () { openPage("settings", "privacy"); }));
     patchShield(content);
   }
 
@@ -534,6 +541,10 @@
     if (refs.key !== m.key) return false;
     setText(refs.status, m.state === "off" ? MB.t("overlay.shieldOff")
       : MB.t(m.state === "paused" ? "overlay.shieldPaused" : "overlay.shieldOn", { host: m.host }));
+    refs.refused.row.hidden = !content.refusedWindow;
+    setText(refs.refused.text, content.refusedWindow ? MB.t("overlay.shieldWindow", { host: content.refusedWindow }) : "");
+    refs.lists.hidden = m.state !== "on" || !content.listsMissing;
+    setText(refs.lists, MB.t("overlay.shieldLists"));
     refs.also.hidden = !m.active.length;
     setText(refs.also, m.active.length ? MB.t("overlay.shieldActiveProtections", { list: joinList(m.active) }) : "");
     if (refs.counts) {
@@ -554,6 +565,16 @@
 
   function isActive(item) {
     return item.state === "inProgress" || item.state === "paused";
+  }
+
+  // The file is whole, but SmartScreen doesn't know it: the person decides.
+  function isUnsure(item) {
+    return item.state === "unsure";
+  }
+
+  // It runs in another window, which has its buttons.
+  function isElsewhere(item) {
+    return item.state === "elsewhere";
   }
 
   // The search field and the options are strips under the header: one at a
@@ -624,7 +645,7 @@
     moreStrip.append(
       pauseAll,
       option("overlay.downloadsClearFinished", function () { MB.send({ cmd: "clearDownloads" }); }),
-      option("overlay.downloadsSettings", function () { openPage("settings"); })
+      option("overlay.downloadsSettings", function () { openPage("settings", "downloads"); })
     );
     moreStrip.hidden = true;
 
@@ -730,16 +751,24 @@
       row.time = el("span");
       facts.append(row.speed, row.time);
       name.addEventListener("dblclick", toggleOpenWhenDone);
+    } else if (isUnsure(item)) {
+      row.size.className = "dl-ask";
+      facts = el("div", "dl-facts");
+      facts.append(
+        button("link-btn", MB.t("downloads.keep"), command("keepDownload")),
+        button("link-btn", MB.t("downloads.discard"), command("cancelDownload"))
+      );
     } else if (item.state === "completed") {
       facts.appendChild(button("link-btn", MB.t("overlay.downloadsOpenFile"), openFile));
       row.node.addEventListener("dblclick", function (e) {
         if (!e.target.closest("button")) openFile();
       });
-    } else {
+    } else if (!isElsewhere(item)) {
       facts.appendChild(button("link-btn", MB.t("overlay.downloadsRetry"), command("retryDownload")));
     }
 
     var main = el("div", "dl-main");
+    if (isUnsure(item)) main.appendChild(row.size);
     main.appendChild(facts);
     if (active) {
       row.fill = el("span");
@@ -761,9 +790,11 @@
         close();
       }));
     }
-    actions.appendChild(active
-      ? iconButton("close", "overlay.cancel", command("cancelDownload"))
-      : iconButton("close", "overlay.downloadsRemove", command("removeDownload")));
+    if (active) {
+      actions.appendChild(iconButton("close", "overlay.cancel", command("cancelDownload")));
+    } else if (!isUnsure(item) && !isElsewhere(item)) {
+      actions.appendChild(iconButton("close", "overlay.downloadsRemove", MB.single(command("removeDownload"))));
+    }
 
     row.node.append(icon("file"), name, actions, main);
     return row;
@@ -776,10 +807,15 @@
     setText(row.name, name);
     row.name.title = active ? name + "\n" + MB.t("overlay.downloadsOpenWhenDoneHint") : name;
 
+    if (isUnsure(item)) {
+      setText(row.size, MB.t("downloads.unsure"));
+      return;
+    }
     if (!active) {
       var reason = item.state === "failed" && typeof item.error === "string" ? item.error.trim() : "";
       var text = item.state === "completed" ? L.formatBytes(item.total || item.received)
         : item.state === "cancelled" ? MB.t("downloads.stateCancelled")
+        : isElsewhere(item) ? MB.t("downloads.elsewhere")
         : reason ? MB.t("downloads.failedReason", { reason: reason })
         : MB.t("downloads.stateFailed");
       setText(row.size, text);
@@ -789,12 +825,13 @@
     }
 
     var paused = item.state === "paused";
-    var speed = paused ? "" : L.formatSpeed(item.speedBps);
-    var eta = paused ? "" : L.formatEta(item.etaSecs);
+    var moves = !paused && L.downloadMoves(item);
+    var speed = moves ? L.formatSpeed(item.speedBps) : "";
+    var eta = moves ? L.formatEta(item.etaSecs) : "";
     setText(row.size, L.downloadProgress(item));
     setText(row.speed, speed);
     setText(row.time, paused ? MB.t("downloads.statePaused")
-      : eta || (speed ? "" : MB.t("downloads.stateInProgress")));
+      : eta || (speed || !moves ? "" : MB.t("downloads.stateInProgress")));
 
     var segments = Number(item.segments) || 0;
     row.badge.hidden = segments < 2;
@@ -867,9 +904,12 @@
         e.stopPropagation();
         MB.send({ cmd: "closeTab", id: tab.id });
       });
+      closeBtn.title += " (Delete)";
       closeBtn.tabIndex = -1;
       closeBtn.addEventListener("mousedown", function (e) { e.preventDefault(); }); // keep typing focus
       node.appendChild(closeBtn);
+      node.setAttribute("aria-keyshortcuts", "Delete");
+      refs.rows[refs.rows.length - 1].remove = function () { MB.send({ cmd: "closeTab", id: tab.id }); };
     });
 
     if (closed.length) refs.results.appendChild(el("h3", "section-title", MB.t("overlay.tabSearchClosed")));
@@ -927,19 +967,71 @@
   // ------------------------------------------------------------------
 
   function renderHoverCard(content) {
-    var url = displayUrl(content.url);
-    panel.appendChild(el("div", "hc-title", content.title || url || MB.t("chrome.untitled")));
-    if (url) panel.appendChild(el("div", "hc-line", url));
+    refs = {
+      id: content.id,
+      picture: el("div", "hc-picture"),
+      title: el("div", "hc-title"),
+      address: el("div", "hc-address"),
+      meta: el("div", "hc-meta"),
+    };
+    panel.append(refs.picture, refs.title, refs.address, refs.meta);
+    patchHoverCard(content);
+  }
 
-    var hasMemory = typeof content.memoryMb === "number" && isFinite(content.memoryMb);
-    var meta = el("div", "hc-meta");
-    if (content.muted || content.audio) meta.appendChild(icon(content.muted ? "muted" : "audio"));
-    meta.appendChild(el("span", "hc-line",
-      content.state === "sleeping" ? MB.t("overlay.hoverSleeping")
-        : hasMemory ? MB.t("overlay.hoverMemory", { mb: Math.round(content.memoryMb) })
-        : MB.t(content.state === "active" ? "overlay.hoverActive" : "overlay.hoverBackground")));
-    if (content.groupName || content.groupColor) meta.appendChild(groupLabel(content));
-    panel.appendChild(meta);
+  // The memory and the picture come a moment after the card: only what changed is drawn again.
+  function patchHoverCard(content) {
+    if (refs.id !== content.id) return false;
+    var url = displayUrl(content.url);
+
+    var shows = typeof content.picture === "string";
+    refs.picture.hidden = !shows;
+    if (shows && refs.shown !== content.picture) {
+      refs.shown = content.picture;
+      if (content.picture) {
+        var picture = el("img");
+        picture.alt = "";
+        picture.src = content.picture;
+        refs.picture.replaceChildren(picture);
+      } else {
+        var mark = MB.isInternal(content.url) ? el("span", "ship-mark") : monogram(content.title, content.url);
+        refs.picture.replaceChildren(siteIcon(content.favicon, mark));
+      }
+    }
+
+    refs.title.textContent = content.title || url || MB.t("chrome.untitled");
+
+    refs.address.hidden = !url;
+    refs.address.replaceChildren();
+    if (url) {
+      if (content.security === "secure") refs.address.appendChild(icon("lock"));
+      if (content.security === "insecure") {
+        refs.address.classList.add("is-insecure");
+        refs.address.appendChild(icon("warning"));
+      }
+      var host = MB.isInternal(content.url) ? "" : MB.hostOf(content.url);
+      var line = el("span", "hc-line", host || url);
+      if (host && url.indexOf(host) === 0) line.appendChild(el("span", "hc-path", url.slice(host.length)));
+      refs.address.appendChild(line);
+    }
+
+    var sleeping = content.state === "sleeping";
+    var memory = content.memory;
+    refs.meta.replaceChildren();
+    if (sleeping) refs.meta.appendChild(icon("moon"));
+    else if (content.muted || content.audio) refs.meta.appendChild(icon(content.muted ? "muted" : "audio"));
+    refs.meta.appendChild(el("span", "hc-line", MB.t(
+      sleeping ? (memory ? "overlay.hoverSleepingFreed" : "overlay.hoverSleeping")
+        : content.muted ? "overlay.hoverMuted"
+        : content.state === "active" ? "overlay.hoverActive" : "overlay.hoverBackground")));
+    if (memory && !sleeping) {
+      var known = memory.is === "known";
+      refs.meta.appendChild(el("span", known ? "hc-memory" : "hc-memory is-text",
+        known ? MB.t(memory.shared ? "overlay.hoverMemoryShared" : "overlay.hoverMemory", { mb: Math.max(1, Math.round(memory.mb)) })
+          : memory.is === "none" ? MB.t("overlay.hoverMemoryNone")
+          : memory.is === "unknown" ? MB.t("overlay.hoverMemoryUnknown") : "…"));
+    }
+    if (content.groupName || content.groupColor) refs.meta.appendChild(groupLabel(content));
+    report();
   }
 
   // ------------------------------------------------------------------
@@ -978,6 +1070,7 @@
     openImageNewTab: "image",
     saveImageAs: "save",
     savePageAs: "save",
+    saveSnapshot: "rewind",
     copy: "copy",
     cut: "cut",
     paste: "paste",
@@ -1246,6 +1339,28 @@
     };
   }
 
+  // The window has several tabs, and the person wants to be asked before it closes.
+  function renderCloseQuestion(content) {
+    var stop = el("input", "switch");
+    stop.type = "checkbox";
+    var actions = el("div", "actions");
+    var yes = button("btn primary", MB.t("overlay.closeWindow"), function () {
+      MB.send({ cmd: "closeWindowNow", askAgain: !stop.checked });
+    });
+    actions.append(button("btn", MB.t("overlay.cancel"), close), yes);
+    var body = el("div", "body");
+    if (content.comeBack) body.appendChild(el("p", "note", MB.t("overlay.closeTabsBack")));
+    if (content.canStopAsking) {
+      var row = el("label", "switch-row", MB.t("overlay.dontAskAgain"));
+      row.appendChild(stop);
+      body.appendChild(row);
+    }
+    body.appendChild(actions);
+    panel.setAttribute("role", "alertdialog");
+    panel.append(head(icon("tabs"), MB.plural("overlay.closeTabs", Number(content.tabs) || 0), []), body);
+    refs = { input: yes, snapshot: function () { return {}; } };
+  }
+
   function renderPasswordAutofill(content) {
     var entries = Array.isArray(content.entries) ? content.entries : [];
     var act = function (action, extra) {
@@ -1290,11 +1405,105 @@
     shield: { render: renderShield, patch: patchShield, fade: true },
     downloads: { render: renderDownloads, patch: patchDownloads, fade: true },
     tabSearch: { render: renderTabSearch, patch: patchTabSearch },
-    hoverCard: { render: renderHoverCard },
+    hoverCard: { render: renderHoverCard, patch: patchHoverCard },
     contextMenu: { render: renderContextMenu },
     passwordPrompt: { render: renderPasswordPrompt, fade: true },
     passwordAutofill: { render: renderPasswordAutofill, fade: true },
+    closeQuestion: { render: renderCloseQuestion, fade: true },
+    timeMachine: { render: renderTimeMachine, fade: true },
   };
+
+  // ------------------------------------------------------------------
+  // Time Machine
+  // ------------------------------------------------------------------
+
+  function askMachine(ask) { MB.send({ cmd: "timeMachine", n: 0, ask: ask }); }
+
+  function snapshotTime(seconds) {
+    var at = new Date(seconds * 1000), now = new Date();
+    var lang = MB.meta.language || "en";
+    var time = at.toLocaleTimeString(lang, { hour: "numeric", minute: "2-digit" });
+    if (at.toDateString() === now.toDateString()) return time;
+    var opts = { day: "numeric", month: "short" };
+    if (at.getFullYear() !== now.getFullYear()) opts.year = "numeric";
+    return at.toLocaleDateString(lang, opts) + ", " + time;
+  }
+
+  // "+14 −3", as on the page.
+  function snapshotDelta(d) {
+    var box = el("span", "delta");
+    if (!d) box.textContent = MB.t("machine.first");
+    else {
+      if (d.added) box.appendChild(el("span", "plus", "+" + d.added));
+      if (d.removed) box.appendChild(el("span", "minus", "−" + d.removed));
+    }
+    return box;
+  }
+
+  // The panel of the button. `brief`: only how the saving went, after the keys or the menu.
+  function renderTimeMachine(content) {
+    refs = {};
+    var last = Array.isArray(content.last) ? content.last : [];
+    var state = content.state || "";
+    var saved = content.saved || null;
+    var refused = state.indexOf("refused") === 0;
+
+    if (content.brief) {
+      var line = el("div", "machine-line");
+      line.dataset.state = state;
+      line.append(icon(state === "saved" || state === "same" ? "check" : state === "saving" ? "rewind" : "warning"),
+        el("span", "", MB.t("machine." + (state || "saving"))));
+      if (saved) {
+        line.appendChild(button("btn ghost", MB.t("machine.view"), function () {
+          askMachine({ what: "show", id: saved.id, compare: false });
+          close();
+        }));
+      }
+      panel.appendChild(line);
+      return;
+    }
+
+    var body = el("div", "body");
+    if (content.host) {
+      var save = button("btn primary", MB.t(state === "saving" ? "machine.saving" : "machine.saveNow"), function () { askMachine({ what: "saveTab" }); });
+      save.disabled = state === "saving" || refused;
+      save.dataset.keep = "save";
+      body.appendChild(save);
+    }
+    if (state && state !== "saving") {
+      var note = el("p", "note", MB.t("machine." + state));
+      note.setAttribute("role", "status");
+      body.appendChild(note);
+    }
+    if (last.length) {
+      body.appendChild(el("h3", "section-title", MB.t("machine.last")));
+      var list = el("div", "snapshots");
+      last.forEach(function (s) {
+        var row = button("snapshot", null, function () {
+          askMachine({ what: "show", id: s.id, compare: false });
+          close();
+        });
+        row.append(el("span", "when", snapshotTime(s.takenAt)), snapshotDelta(s.delta), el("span", "hash", "#" + s.hash.slice(0, 6)));
+        row.title = s.note || s.title || s.url;
+        list.appendChild(row);
+      });
+      body.appendChild(list);
+      body.appendChild(button("btn", MB.t("machine.compareLast"), function () {
+        askMachine({ what: "show", id: last[0].id, compare: true });
+        close();
+      }));
+    } else if (content.host && !state) {
+      body.appendChild(el("p", "note", MB.t("machine.none")));
+    } else if (!content.host) {
+      body.appendChild(el("p", "note", MB.t("machine.refusedNotWeb")));
+    }
+    panel.append(head(icon("rewind"), MB.t("machine.panelTitle")), body);
+    panel.appendChild(foot(MB.t("machine.open"), function () {
+      if (last.length) askMachine({ what: "show", id: null, compare: false });
+      else MB.send({ cmd: "openPage", page: "timeMachine" });
+      close();
+    }));
+  }
 
   // Drop the panel's DOM, timer, state and inline styles.
   function reset() {
@@ -1352,7 +1561,7 @@
   document.addEventListener("visibilitychange", refocus);
 
   // Popovers close when they lose focus (a click anywhere else).
-  var CLOSE_ON_BLUR = ["bookmark", "shield", "downloads", "tabSearch", "contextMenu", "passwordAutofill"];
+  var CLOSE_ON_BLUR = ["bookmark", "shield", "downloads", "tabSearch", "contextMenu", "passwordAutofill", "timeMachine"];
 
   window.addEventListener("blur", function () {
     if (!current || CLOSE_ON_BLUR.indexOf(current.panel) < 0) return;
@@ -1379,6 +1588,12 @@
         close();
         return true;
       }
+      // After the last letter there is nothing to erase: the key closes the selected tab.
+      var remove = rows[Math.max(refs.selected, 0)].remove;
+      if (e.key === "Delete" && !e.shiftKey && !e.repeat && remove && refs.input.selectionStart === refs.input.value.length) {
+        remove();
+        return true;
+      }
     }
     if (current.panel === "passwordAutofill" && step && rows.length) {
       var at = rows.indexOf(document.activeElement);
@@ -1397,19 +1612,10 @@
       e.preventDefault();
       return;
     }
-    var action = mbResolveShortcut(e, MB.isMac);
-    if (!action) return;
+    if (e.key !== "Escape" || e.ctrlKey || e.metaKey || e.altKey) return;
     e.preventDefault();
-    var finding = current && refs && current.panel === "find";
-    if (action === "escape") {
-      if (finding) MB.send({ cmd: "findClose" });
-      else close();
-    } else if (action === "find" && finding) {
-      focusInput();
-    } else {
-      e.stopPropagation();
-      MB.send({ cmd: "shortcut", action: action });
-    }
+    if (current && refs && current.panel === "find") MB.send({ cmd: "findClose" });
+    else close();
   }, true);
 
   document.addEventListener("contextmenu", function (e) {

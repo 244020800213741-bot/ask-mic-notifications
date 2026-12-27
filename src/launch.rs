@@ -268,6 +268,7 @@ mod tests {
             parse(&["https://a.test/x?y=1", "example.com", "--private"], dir),
             (open(&["https://a.test/x?y=1", "https://example.com/"], true), vec![])
         );
+        assert_eq!(parse(&["file:///tmp/a.html"], dir), (open(&["file:///tmp/a.html"], false), vec![]));
         assert_eq!(parse(&["--autostart"], dir), (open(&[], false), vec![]));
         assert_eq!(
             parse(&["--nope", "two words", "javascript:alert(1)", "--", "--private"], dir),

@@ -5,7 +5,8 @@
 
   var STRINGS = window.MB_I18N || {};
   var META = window.MB_META || {};
-  var lastAppearance = null;
+  var IS_MAC = /Mac/.test(navigator.platform || "");
+  var lastColors = "";
 
   if (META.language && document.documentElement) {
     document.documentElement.lang = META.language;
@@ -48,6 +49,14 @@
     return Math.round(value) + (/^(fr|ru)$/.test(META.language) ? "\u00a0%" : "%");
   }
 
+  // For a button that takes its row away: the second click of a double click would hit the next row,
+  // which moved up. The keyboard has no `detail`.
+  function single(run) {
+    return function (e) {
+      if (!(e.detail > 1)) run.call(this, e);
+    };
+  }
+
   function applyI18n(root) {
     root = root || document;
     root.querySelectorAll("[data-i18n]").forEach(function (el) {
@@ -58,9 +67,15 @@
     });
     root.querySelectorAll("[data-i18n-title]").forEach(function (el) {
       var label = t(el.getAttribute("data-i18n-title"));
-      el.setAttribute("title", label);
+      el.setAttribute("title", withKeys(label, el.dataset.keys));
       el.setAttribute("aria-label", label);
     });
+  }
+
+  // "Downloads (Ctrl+J)": a label with the keys of its command, when it has some.
+  function withKeys(label, command) {
+    var keys = META.keys && META.keys[command];
+    return keys ? label + " (" + keys + ")" : label;
   }
 
   // Live locale switching without reloading the document.
@@ -88,6 +103,20 @@
     }
   }
 
+  // For a page that saves every change at once. An answer that was already on its way when the
+  // person made another change doesn't know it, and must not take it back.
+  function saver() {
+    var sent = 0;
+    var answered = 0;
+    return {
+      send: function (config) { send({ cmd: "saveConfig", config: config, edit: ++sent }); },
+      knowsAll: function (msg) {
+        if (msg.edit) answered = msg.edit;
+        return answered === sent;
+      },
+    };
+  }
+
   var CUSTOM_THEME_VARS = [
     "color-scheme",
     "--bg-chrome",
@@ -103,19 +132,9 @@
     "--text-secondary",
     "--text-tertiary",
     "--border-rgb",
-    "--border-subtle",
-    "--border-strong",
     "--warning",
     "--danger",
     "--success",
-    "--accent-soft",
-    "--private-chrome",
-    "--private-tint",
-    "--private-bg",
-    "--private-border",
-    "--scrim",
-    "--shadow-panel",
-    "--shadow-card",
   ];
 
   function hexToRgb(hex) {
@@ -198,10 +217,9 @@
     for (var i = 0; i < CUSTOM_THEME_VARS.length; i++) {
       root.style.removeProperty(CUSTOM_THEME_VARS[i]);
     }
-    delete root.dataset.polarity;
   }
 
-  function applyCustomTheme(root, ct, borderMode) {
+  function applyCustomTheme(root, ct) {
     var baseHex = hexToRgb(ct.baseColor) ? ct.baseColor : "#0f1117";
     var surfHex = hexToRgb(ct.surfaceColor) ? ct.surfaceColor : "#181c26";
     var baseRgb = hexToRgb(baseHex);
@@ -209,11 +227,13 @@
     var dark = isDarkRgb(baseRgb);
     var target = dark ? [255, 255, 255] : [0, 0, 0];
 
+    // How far menus, hovered and chosen things stand out from the surface.
+    var step = ct.contrast === "low" ? 0.55 : ct.contrast === "high" ? 1.8 : 1;
     var elevatedHex = dark
-      ? rgbToHex(mixRgb(surfRgb, target, 0.04))
-      : rgbToHex(mixRgb(surfRgb, [255, 255, 255], 0.5));
-    var hoverHex = rgbToHex(mixRgb(surfRgb, target, dark ? 0.07 : 0.06));
-    var activeHex = rgbToHex(mixRgb(surfRgb, target, dark ? 0.13 : 0.11));
+      ? rgbToHex(mixRgb(surfRgb, target, 0.04 * step))
+      : rgbToHex(mixRgb(surfRgb, [255, 255, 255], Math.min(1, 0.5 * step)));
+    var hoverHex = rgbToHex(mixRgb(surfRgb, target, (dark ? 0.07 : 0.06) * step));
+    var activeHex = rgbToHex(mixRgb(surfRgb, target, (dark ? 0.13 : 0.11) * step));
 
     var textPrimary = dark ? "#eef1f6" : "#14171f";
     var textPrimaryRgb = hexToRgb(textPrimary);
@@ -231,14 +251,6 @@
     );
 
     var borderRgb = dark ? "255, 255, 255" : "15, 23, 42";
-    var subtleAlpha = dark ? 0.08 : 0.09;
-    var strongAlpha = dark ? 0.15 : 0.18;
-    if (borderMode === "crisp") {
-      subtleAlpha = dark ? 0.17 : 0.18;
-      strongAlpha = dark ? 0.30 : 0.32;
-    }
-    var borderSubtle = borderMode === "none" ? "transparent" : "rgba(" + borderRgb + ", " + subtleAlpha + ")";
-    var borderStrong = borderMode === "none" ? "transparent" : "rgba(" + borderRgb + ", " + strongAlpha + ")";
 
     root.dataset.polarity = dark ? "dark" : "light";
     root.style.setProperty("color-scheme", dark ? "dark" : "light");
@@ -254,174 +266,90 @@
     root.style.setProperty("--text-primary", textPrimary);
     root.style.setProperty("--text-secondary", textSecondary);
     root.style.setProperty("--text-tertiary", textTertiary);
-    root.style.setProperty("--border-rgb", borderRgb);
-    root.style.setProperty("--border-subtle", borderSubtle);
-    root.style.setProperty("--border-strong", borderStrong);
+    root.style.setProperty("--border-rgb", borderRgb); // tokens.css makes the lines from it
+    root.style.setProperty("--warning", dark ? "#e8b45a" : "#8a5a12");
+    root.style.setProperty("--danger", dark ? "#ff6b6b" : "#c63839");
+    root.style.setProperty("--success", dark ? "#4cc38a" : "#1e7c51");
+  }
 
-    if (dark) {
-      root.style.setProperty("--warning", "#e8b45a");
-      root.style.setProperty("--danger", "#ff6b6b");
-      root.style.setProperty("--success", "#4cc38a");
-      root.style.setProperty("--accent-soft", "rgba(var(--accent-rgb), 0.16)");
-      root.style.setProperty("--private-chrome", "#13111c");
-      root.style.setProperty("--private-tint", "#9d7bff");
-      root.style.setProperty("--private-bg", "rgba(157, 123, 255, 0.14)");
-      root.style.setProperty("--private-border", "rgba(157, 123, 255, 0.34)");
-      root.style.setProperty("--scrim", "rgba(0, 0, 0, 0.56)");
-      root.style.setProperty("--shadow-panel", "0 0 0 1px var(--border-strong), 0 4px 10px rgba(0, 0, 0, 0.28)");
-      root.style.setProperty("--shadow-card", "0 8px 24px rgba(0, 0, 0, 0.32)");
-    } else {
-      root.style.setProperty("--warning", "#b7791f");
-      root.style.setProperty("--danger", "#d63b3b");
-      root.style.setProperty("--success", "#1f8a58");
-      root.style.setProperty("--accent-soft", "rgba(var(--accent-rgb), 0.14)");
-      root.style.setProperty("--private-chrome", "#efecf8");
-      root.style.setProperty("--private-tint", "#6c47d9");
-      root.style.setProperty("--private-bg", "rgba(108, 71, 217, 0.12)");
-      root.style.setProperty("--private-border", "rgba(108, 71, 217, 0.3)");
-      root.style.setProperty("--scrim", "rgba(15, 23, 42, 0.42)");
-      root.style.setProperty("--shadow-panel", "0 0 0 1px var(--border-strong), 0 2px 8px rgba(15, 23, 42, 0.08)");
-      root.style.setProperty("--shadow-card", "0 8px 24px rgba(15, 23, 42, 0.10)");
-    }
+  // What Settings and the welcome page offer. Each list is in the order of the cards.
+  var THEMES = {
+    dark: [
+      "default-dark", "oled-black", "graphite", "midnight", "nord-dark", "catppuccin-mocha", "tokyo-night",
+      "rose-pine", "warm-charcoal", "gruvbox-dark", "everforest-dark", "dracula", "high-contrast-dark",
+    ],
+    light: ["clean-light", "catppuccin-latte", "rose-pine-dawn", "solarized-light", "high-contrast-light"],
+  };
+  // The browser in small, in the colours that pages.css has for `data-theme-preview`.
+  var THEME_PREVIEW = '<span class="tp-tabs"><span class="tp-tab"><i class="tp-accent"></i><i></i></span><i></i><i></i></span>' +
+    '<span class="tp-body"><span class="tp-side"><i></i><i></i><i></i></span>' +
+    '<span class="tp-page"><span class="tp-omni"></span><i></i><i class="tp-accent"></i></span></span>';
+  var ACCENTS = {
+    blue: "#5e8bff",
+    violet: "#8b7bff",
+    purple: "#c678dd",
+    pink: "#ff6b8b",
+    red: "#f0625f",
+    orange: "#ff8a4c",
+    amber: "#f5a524",
+    green: "#4cc38a",
+    teal: "#2ec4b6",
+    gray: "#9aa4b2",
+  };
+
+  // Attributes of <html> that the style sheets read: the field of the settings, and its usual value.
+  var LOOK = {
+    corners: ["cornerStyle", "balanced"],
+    density: ["density", "comfortable"],
+    layout: ["layout", "standard"],
+    tabStyle: ["tabStyle", "pills"],
+    tabWidth: ["tabWidth", "dynamic"],
+    tabOverflow: ["tabOverflow", "shrink"],
+    closeBtn: ["closeButtonMode", "always"],
+    sleepingTabs: ["sleepingTabs", "dimmed"],
+    omniboxStyle: ["omniboxStyle", "full"],
+    omniboxAlign: ["omniboxAlign", "left"],
+    font: ["uiFont", "system"],
+    uiScale: ["uiScale", 100],
+    motion: ["motion", "smooth"],
+    privateTint: ["privateTint", "violet"],
+    energySaver: ["energySaverActive", false],
+    sidebarHover: ["hoverExpandSidebar", false],
+  };
+
+  function setData(root, name, value) {
+    if (root.dataset[name] !== value) root.dataset[name] = value;
   }
 
   function applyAppearance(a) {
     if (!a) return;
-    var theme = (typeof a.resolvedTheme === "string" && a.resolvedTheme)
-      ? a.resolvedTheme
-      : (a.theme || "default-dark");
-    var ct = a.customTheme && typeof a.customTheme === "object" ? a.customTheme : {};
-    var rawAccent = typeof a.accentColor === "string" ? a.accentColor : "";
-    var accent = theme === "custom" && hexToRgb(ct.accentColor) ? ct.accentColor : rawAccent;
-    var corners = a.cornerStyle || "balanced";
-    var borders = theme === "custom" ? (ct.borderIntensity || a.borderIntensity || "subtle") : (a.borderIntensity || "subtle");
-    var density = a.density || "comfortable";
-    var layout = a.layout || "standard";
-    var tabStyle = a.tabStyle || "pills";
-    var tabWidth = a.tabWidth || "dynamic";
-    var closeBtn = a.closeButtonMode || "always";
-    var omniboxStyle = a.omniboxStyle || "full";
-    var omniboxAlign = a.omniboxAlign || "left";
-    var uiFont = a.uiFont || "system";
-    var uiScale = String(a.uiScale || 100);
-    var motion = a.motion || "smooth";
-    var energySaver = a.energySaverActive ? "true" : "false";
-    var tabOverflow = a.tabOverflow || "shrink";
-    var sidebarHover = a.hoverExpandSidebar ? "true" : "false";
-    var customKey = theme === "custom"
-      ? [ct.baseColor || "", ct.surfaceColor || "", ct.accentColor || "", ct.borderIntensity || ""].join("|")
-      : "";
-
-    if (
-      lastAppearance &&
-      lastAppearance.accentColor === accent &&
-      lastAppearance.theme === theme &&
-      lastAppearance.customKey === customKey &&
-      lastAppearance.cornerStyle === corners &&
-      lastAppearance.borderIntensity === borders &&
-      lastAppearance.density === density &&
-      lastAppearance.layout === layout &&
-      lastAppearance.tabStyle === tabStyle &&
-      lastAppearance.tabWidth === tabWidth &&
-      lastAppearance.closeButtonMode === closeBtn &&
-      lastAppearance.omniboxStyle === omniboxStyle &&
-      lastAppearance.omniboxAlign === omniboxAlign &&
-      lastAppearance.uiFont === uiFont &&
-      lastAppearance.uiScale === uiScale &&
-      lastAppearance.motion === motion &&
-      lastAppearance.energySaver === energySaver &&
-      lastAppearance.tabOverflow === tabOverflow &&
-      lastAppearance.sidebarHover === sidebarHover
-    ) {
-      return;
-    }
-
     var root = document.documentElement;
-    if (!lastAppearance || lastAppearance.accentColor !== accent) {
-      var rgb = hexToRgb(accent);
-      if (rgb) {
-        root.style.setProperty("--accent", accent);
-        root.style.setProperty("--accent-rgb", rgb.join(", "));
-      }
-    }
-    if (!lastAppearance || lastAppearance.theme !== theme || lastAppearance.customKey !== customKey || (theme === "custom" && lastAppearance.borderIntensity !== borders)) {
-      root.dataset.theme = theme;
-      if (theme === "custom") {
-        applyCustomTheme(root, ct, borders);
-      } else if (!lastAppearance || lastAppearance.theme === "custom") {
-        clearCustomThemeVars(root);
-      }
-    }
-    if (!lastAppearance || lastAppearance.accentColor !== accent || lastAppearance.theme !== theme || lastAppearance.customKey !== customKey) {
-      var accentRgb = hexToRgb(accent);
-      if (accentRgb) applyAccentRoles(root, accentRgb);
-    }
-    if (!lastAppearance || lastAppearance.cornerStyle !== corners) {
-      root.dataset.corners = corners;
-    }
-    if (!lastAppearance || lastAppearance.borderIntensity !== borders) {
-      root.dataset.borders = borders;
-    }
-    if (!lastAppearance || lastAppearance.density !== density) {
-      root.dataset.density = density;
-    }
-    if (!lastAppearance || lastAppearance.layout !== layout) {
-      root.dataset.layout = layout;
-    }
-    if (!lastAppearance || lastAppearance.tabStyle !== tabStyle) {
-      root.dataset.tabStyle = tabStyle;
-    }
-    if (!lastAppearance || lastAppearance.tabWidth !== tabWidth) {
-      root.dataset.tabWidth = tabWidth;
-    }
-    if (!lastAppearance || lastAppearance.closeButtonMode !== closeBtn) {
-      root.dataset.closeBtn = closeBtn;
-    }
-    if (!lastAppearance || lastAppearance.omniboxStyle !== omniboxStyle) {
-      root.dataset.omniboxStyle = omniboxStyle;
-    }
-    if (!lastAppearance || lastAppearance.omniboxAlign !== omniboxAlign) {
-      root.dataset.omniboxAlign = omniboxAlign;
-    }
-    if (!lastAppearance || lastAppearance.uiFont !== uiFont) {
-      root.dataset.font = uiFont;
-    }
-    if (!lastAppearance || lastAppearance.uiScale !== uiScale) {
-      root.dataset.uiScale = uiScale;
-    }
-    if (!lastAppearance || lastAppearance.motion !== motion) {
-      root.dataset.motion = motion;
-    }
-    if (!lastAppearance || lastAppearance.energySaver !== energySaver) {
-      root.dataset.energySaver = energySaver;
-    }
-    if (!lastAppearance || lastAppearance.tabOverflow !== tabOverflow) {
-      root.dataset.tabOverflow = tabOverflow;
-    }
-    if (!lastAppearance || lastAppearance.sidebarHover !== sidebarHover) {
-      root.dataset.sidebarHover = sidebarHover;
-    }
+    Object.keys(LOOK).forEach(function (name) {
+      var value = a[LOOK[name][0]];
+      setData(root, name, String(value == null || value === "" ? LOOK[name][1] : value));
+    });
 
-    lastAppearance = {
-      accentColor: accent,
-      theme: theme,
-      customKey: customKey,
-      cornerStyle: corners,
-      borderIntensity: borders,
-      density: density,
-      layout: layout,
-      tabStyle: tabStyle,
-      tabWidth: tabWidth,
-      closeButtonMode: closeBtn,
-      omniboxStyle: omniboxStyle,
-      omniboxAlign: omniboxAlign,
-      uiFont: uiFont,
-      uiScale: uiScale,
-      motion: motion,
-      energySaver: energySaver,
-      tabOverflow: tabOverflow,
-      sidebarHover: sidebarHover,
-    };
+    var theme = a.resolvedTheme || a.theme || "default-dark";
+    var custom = theme === "custom" ? a.customTheme || {} : null;
+    var borders = (custom && custom.borderIntensity) || a.borderIntensity || "subtle";
+    setData(root, "borders", borders);
+    var colors = JSON.stringify([theme, custom, borders, !!a.accentFromTheme, a.accentColor]);
+    if (colors === lastColors) return;
+    var wasCustom = root.dataset.theme === "custom";
+    lastColors = colors;
+    setData(root, "theme", theme);
+    if (custom) applyCustomTheme(root, custom);
+    else if (wasCustom) clearCustomThemeVars(root);
+    var look = getComputedStyle(root);
+    if (!custom) setData(root, "polarity", look.colorScheme.indexOf("light") === 0 ? "light" : "dark");
+
+    var own = custom ? custom.accentColor : a.accentFromTheme ? look.getPropertyValue("--theme-accent").trim() : "";
+    var accent = hexToRgb(own) ? own : a.accentColor;
+    var rgb = hexToRgb(accent);
+    if (!rgb) return;
+    root.style.setProperty("--accent", accent);
+    root.style.setProperty("--accent-rgb", rgb.join(", "));
+    applyAccentRoles(root, rgb);
   }
 
   function syncRange(input) {
@@ -488,9 +416,18 @@
     send({ cmd: "saveDraft", id: tab, field: field, text: text === null ? null : cutText(text, 8192) });
   }
 
+  // WebView2 writes what is typed in a form to its files as plain text, and it takes our own pages for
+  // websites: the address bar, the vault. `autocomplete="off"` doesn't stop it. A code for one use is
+  // what no browser keeps.
+  function keepToOurselves(el) {
+    var isText = el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && ONE_LINE.test(el.type));
+    if (isText && META.platform === "windows") el.setAttribute("autocomplete", "one-time-code");
+  }
+
   document.addEventListener("focusin", function (e) {
     var limit = pasteLimit(e.target);
     if (limit && e.target.maxLength !== limit) e.target.maxLength = limit;
+    keepToOurselves(e.target);
   });
 
   // An address copied from a document or a terminal can come in pieces, one on each line. The field
@@ -541,13 +478,23 @@
 
   // Internal URLs, in display form (scheme://host) or in the form WebView2
   // loads them (https://scheme.host). A website can start with the same name.
+  // The same rule as `split_internal` in protocol.rs.
   function isInternal(url) {
     if (typeof url !== "string" || !META.scheme) return false;
-    var lower = url.toLowerCase();
-    if (lower.indexOf(META.scheme + "://") === 0) return true;
-    var web = /^https?:\/\/([^\/?#]*)/.exec(lower);
-    return !!web && web[1].indexOf(META.scheme + ".") === 0 &&
-      (META.hosts || []).indexOf(web[1].slice(META.scheme.length + 1)) !== -1;
+    var at;
+    try { at = new URL(url); } catch (_) { return url.trim().toLowerCase().indexOf(META.scheme + ":") === 0; }
+    if (at.protocol === META.scheme + ":") return true;
+    var host = at.hostname.replace(/\.+$/, "");
+    return /^https?:$/.test(at.protocol) && host.indexOf(META.scheme + ".") === 0 &&
+      (META.hosts || []).indexOf(host.slice(META.scheme.length + 1)) !== -1;
+  }
+
+  // A link of the top bar or of the New Tab page, clicked as in any page: the middle button and Ctrl
+  // give it a tab of its own.
+  function openLink(e, url) {
+    e.preventDefault();
+    if (e.button === 1 || (IS_MAC ? e.metaKey : e.ctrlKey)) send({ cmd: "openLink", url: url, shift: e.shiftKey });
+    else send({ cmd: "navigate", input: url });
   }
 
   // Read a file that the person chose. Every failure says so: Rust refuses larger ones too.
@@ -567,12 +514,17 @@
     readFile: readFile,
     t: t,
     plural: plural,
+    single: single,
     percent: percent,
     applyI18n: applyI18n,
     setLocale: setLocale,
     send: send,
+    saver: saver,
     sendDraft: sendDraft,
     applyAppearance: applyAppearance,
+    THEMES: THEMES,
+    THEME_PREVIEW: THEME_PREVIEW,
+    ACCENTS: ACCENTS,
     syncRange: syncRange,
     initRanges: initRanges,
     contrastRatio: contrastRatio,
@@ -580,7 +532,9 @@
     monogram: monogram,
     hueFor: hueFor,
     isInternal: isInternal,
+    openLink: openLink,
     meta: META,
-    isMac: /Mac/.test(navigator.platform || ""),
+    isMac: IS_MAC,
+    withKeys: withKeys,
   };
 })();

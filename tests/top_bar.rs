@@ -33,8 +33,8 @@ fn run(scenario: &str) {
     let steps = [
         ("fields", &*format!("var FIELDS = {{{}}};", fields())),
         ("dom.js", include_str!("top_bar/dom.js")),
-        ("shortcuts.js", include_str!("../ui/shared/shortcuts.js")),
         ("common.js", include_str!("../ui/shared/common.js")),
+        ("newtab.js", include_str!("../ui/shared/newtab.js")),
         ("ntp.js", include_str!("../ui/chrome/ntp.js")),
         ("app.js", include_str!("../ui/chrome/app.js")),
         ("state", state),
@@ -93,6 +93,28 @@ fn every_text_field_has_a_limit_except_long_text_areas() {
     "#);
 }
 
+/// WebView2 writes the fields of our pages to its files unless they look like a code for one use.
+#[test]
+fn the_engine_of_windows_never_keeps_what_is_typed_here() {
+    run(r#"
+        MB.meta.platform = "linux";
+        ADDRESS.focus();
+        same(ADDRESS.getAttribute("autocomplete"), null, "the other engines keep nothing");
+        MB.meta.platform = "windows";
+        [QUERY, ADDRESS].forEach(function (field) {
+            field.focus();
+            same(field.getAttribute("autocomplete"), "one-time-code", field.id);
+        });
+        var made = document.createElement("textarea");
+        fire(made, "focusin");
+        same(made.getAttribute("autocomplete"), "one-time-code", "a field made later");
+        var box = document.createElement("input");
+        box.type = "checkbox";
+        fire(box, "focusin");
+        same(box.getAttribute("autocomplete"), null, "no text, nothing to keep");
+    "#);
+}
+
 #[test]
 fn the_login_detector_never_copies_huge_values() {
     let script = gunwale::autofill::build_login_detector_script("secret");
@@ -123,6 +145,99 @@ fn the_login_detector_never_copies_huge_values() {
         same(submit("ana", "x".repeat(1000000)), [], "a huge password is no login");
     "#
     ));
+}
+
+#[test]
+fn the_text_cursor_rests_when_nobody_types() {
+    run(r#"
+        show(1, "https://a.example/");
+        var rests = function () { return document.body.classList.contains("caret-rests"); };
+        fire(document, "focusin"); ADDRESS.focus(); wait(4900);
+        same(rests(), false, "it blinks at first");
+        fire(document, "keydown", { key: "a", code: "KeyA" }); wait(4900);
+        same(rests(), false, "each key starts again");
+        wait(200); same(rests(), true, "then it rests");
+        fire(document, "input"); same(rests(), false, "and blinks with the next letter");
+    "#);
+}
+
+#[test]
+fn calls_work_and_sites_do_not_learn_the_local_address() {
+    use gunwale::privacy::{PrivacySettings, SiteException, build_protection_script};
+    let script = |settings: PrivacySettings| build_protection_script(&settings, Some("a.example"), 1);
+    let scenario = |script: &str, relay: &str| {
+        format!(
+            r#"
+        RTCIceCandidate = function (init) {{ Object.assign(this, init); }};
+        RTCPeerConnection = function (config) {{ this.config = config; }};
+        RTCPeerConnection.prototype = {{
+            setConfiguration: function (config) {{ this.config = config; }},
+            addEventListener: function (type, f) {{ this.f = f; }},
+            get localDescription() {{ return {{ type: "offer", sdp: SDP }}; }},
+        }};
+        window.RTCPeerConnection = RTCPeerConnection;
+        var PUBLIC = "candidate:2 1 udp 1 203.0.113.9 6000 typ srflx raddr ", END = " generation 0";
+        var SDP = ["v=0", "c=IN IP4 192.168.0.7", "a=candidate:1 1 udp 1 192.168.0.7 5000 typ host",
+            "a=" + PUBLIC + "192.168.0.7 rport 5000" + END].join("\r\n");
+        {script}
+        var pc = new window.RTCPeerConnection({{ iceServers: [1] }}), told = [];
+        same([pc.config.iceServers, pc.config.iceTransportPolicy || ""], [[1], "{relay}"], "the way of the call");
+        pc.addEventListener("icecandidate", function (e) {{ told.push(e.candidate && e.candidate.candidate); }});
+        ["candidate:1 1 udp 1 192.168.0.7 5000 typ host", "candidate:1 1 udp 1 x-y.local 5000 typ host",
+            PUBLIC + "192.168.0.7 rport 5000" + END].forEach(function (text) {{
+            pc.f({{ candidate: new RTCIceCandidate({{ candidate: text, sdpMid: "0" }}) }});
+        }});
+        pc.f({{ candidate: null }});
+        same(told, [PUBLIC + "0.0.0.0 rport 0" + END, null], "the public address and the end");
+        same(pc.localDescription.sdp.split("\r\n"), ["v=0", "c=IN IP4 0.0.0.0",
+            "a=" + PUBLIC + "0.0.0.0 rport 0" + END], "the description");
+    "#
+        )
+    };
+    run(&scenario(&script(PrivacySettings::standard()), ""));
+    // Who asked for it sends calls through a relay, whatever the other protections are.
+    let relay = |on, settings| PrivacySettings { webrtc_relay_only: on, ..settings };
+    for (settings, way) in [
+        (PrivacySettings::strict(), "relay"),
+        (relay(true, PrivacySettings::standard()), "relay"),
+        (relay(false, PrivacySettings::strict()), ""),
+    ] {
+        run(&scenario(&script(settings), way));
+    }
+    let mut trusted = PrivacySettings::strict();
+    trusted.set_site_exception("a.example", SiteException { allow_fingerprinting: true, ..Default::default() });
+    run(&scenario(&script(trusted), ""));
+}
+
+/// The view was made for another site, so the script itself looks where it is. A frame of that page in
+/// another site learns nothing.
+#[test]
+fn the_sign_in_page_of_google_sees_the_device_as_it_is() {
+    use gunwale::privacy::{PrivacySettings, SIGN_IN_OF_GOOGLE, build_protection_script};
+    let script = build_protection_script(&PrivacySettings::strict(), Some("www.youtube.com"), 1);
+    let page = |site: &str| format!(r#"{{ location: {{ origin: "https://{site}" }} }}"#);
+    let of_another_site = r#"{ get location() { return { get origin() { throw new Error("another site"); } }; } }"#;
+    for (site, top, cores) in [
+        ("www.youtube.com", page("www.youtube.com"), 4),
+        (SIGN_IN_OF_GOOGLE, page(SIGN_IN_OF_GOOGLE), 16),
+        (SIGN_IN_OF_GOOGLE, of_another_site.to_owned(), 4),
+        ("ads.example", of_another_site.to_owned(), 4),
+    ] {
+        run(&format!(
+            r#"
+            Navigator = function () {{}};
+            Navigator.prototype = {{
+                get hardwareConcurrency() {{ return 16; }},
+                get plugins() {{ return ["PDF Viewer"]; }},
+            }};
+            navigator = new Navigator();
+            origin = "https://{site}";
+            top = {top};
+            {script}
+            same([navigator.hardwareConcurrency, navigator.plugins.length], [{cores}, 1], "{site}");
+        "#
+        ));
+    }
 }
 
 const TWO: &str = r#"
@@ -407,6 +522,168 @@ fn a_letter_of_another_case_keeps_the_completed_address() {
 }
 
 #[test]
+fn addresses_are_completed_only_when_the_setting_is_on() {
+    completes(
+        r#"
+        show(1, A, { appearance: { layout: "standard", inlineCompletion: false } });
+        type("g"); same(asks().pop().inline, false, "nothing to complete is asked for"); answer();
+        same(bar(), ["g", ""], "only what was typed");
+        show(1, A, { appearance: { layout: "standard", inlineCompletion: true } });
+        type("i"); same(asks().pop().inline, true, "on again");
+    "#,
+    );
+}
+
+#[test]
+fn the_lock_never_stands_next_to_text_that_is_being_typed() {
+    run(r#"
+        var sign = document.getElementById("security"), look = { layout: "standard" };
+        var shown = function () { return [sign.dataset.state, sign.hidden]; };
+        show(1, "https://a.example/", { security: "secure", appearance: look }); same(shown(), ["secure", false], "a site");
+        ADDRESS.focus(); wait(1); same(shown(), ["secure", false], "its address, selected");
+        type("tea"); same(shown(), ["none", false], "a search");
+        press("Escape"); wait(1); same(shown(), ["secure", false], "the site again");
+        // Without the search sign, the lock stays.
+        look = { layout: "standard", showEngineIcon: false };
+        show(1, "https://a.example/", { security: "secure", appearance: look }); same(shown(), ["secure", false], "the lock is no search sign");
+        ADDRESS.focus(); wait(1); type("tea"); same(shown()[1], true, "no sign while typing");
+        press("Escape"); wait(1); show(2, "", { appearance: look }); same(shown()[1], true, "nor in a new tab");
+    "#);
+}
+
+#[test]
+fn the_narrow_sidebar_opens_while_the_pointer_rests_on_it() {
+    run(r#"
+        var bar = document.getElementById("sidebar"), root = document.documentElement;
+        var asked = function () { return messages("openSidebar").map(function (m) { return m.on; }); };
+        function narrow(more) {
+            show(1, "https://a.example/", { sidebarWidth: 48, appearance: Object.assign({ layout: "sidebarLeft", sidebarCollapsed: true,
+                hoverExpandSidebar: true, sidebarWidth: 224 }, more) });
+        }
+        var look = function () {
+            return ["sidebarRail", "sidebarOpen", "sidebarClosing", "sidebarCollapsed"].filter(function (n) { return n in root.dataset; }).join();
+        };
+        var widths = function () { return ["--sidebar-w", "--drawer-w"].map(function (n) { return root.style.getPropertyValue(n); }); };
+        narrow(); same([look(), widths()], ["sidebarRail", ["48px", "224px"]], "narrow, and laid out open");
+        fire(bar, "pointerenter"); wait(60); fire(bar, "pointerleave"); wait(500); same(asked(), [], "the pointer only passed");
+        fire(bar, "pointerenter"); wait(95); same([asked(), look()], [[], "sidebarRail,sidebarOpen"], "drawn before it is seen");
+        wait(60); same([asked(), widths()], [[true], ["48px", "224px"]], "open, and the page stays where it is");
+        narrow(); same([asked(), look()], [[true], "sidebarRail,sidebarOpen"], "news of the tabs leave it open");
+        fire(bar, "pointerleave"); wait(100); fire(bar, "pointerenter"); wait(500); same(asked(), [true], "back in time");
+        fire(bar, "pointerleave"); wait(175); same([asked(), look()], [[true, false], "sidebarRail,sidebarClosing"], "it closes with its names");
+        wait(200); same(look(), "sidebarRail", "closed");
+        fire(bar, "pointerenter"); wait(150); narrow({ layout: "standard" });
+        same([asked(), look()], [[true, false, true, false], "sidebarCollapsed"], "the tabs went to the top meanwhile");
+        narrow({ hoverExpandSidebar: false }); fire(bar, "pointerenter"); wait(500);
+        same([asked().length, look()], [4, "sidebarCollapsed"], "turned off");
+        // A menu of a tab takes the pointer away. The names stay until it closes.
+        narrow(); fire(bar, "pointerenter"); wait(150); mb.quietTips(true); fire(bar, "pointerleave"); wait(1000);
+        same(asked().length, 5, "open with its menu"); mb.quietTips(false); wait(250); same(asked().length, 6, "and closed after it");
+    "#);
+}
+
+#[test]
+fn a_preset_brings_its_page_and_leaves_a_background_of_the_person() {
+    run(r#"
+        var NT = MB.newTab;
+        var fresh = { page: "own", backgroundMode: "solid", pattern: "dots", showBrand: true, showClock: false, showDate: false,
+            showGreeting: false, showSearch: true, showLinks: true, showSummary: false, showNotes: false };
+        var used = function (prefs) { return NT.PRESETS.filter(function (name) { return NT.follows(prefs, name); }).join(); };
+        var from = function (prefs, name) { return Object.assign({}, prefs, NT.start(prefs, name)); };
+        same(NT.PRESETS, ["zen", "classic", "dashboard"], "the empty page is no preset");
+        same(used(fresh), "classic", "a new profile");
+        same(NT.start(fresh, "classic"), {}, "nothing to change");
+        var zen = from(fresh, "zen");
+        same([used(zen), zen.showClock, zen.showDate, zen.showLinks, zen.backgroundMode, zen.pattern], ["zen", true, true, false, "pattern", "contours"], "zen");
+        var classic = from(zen, "classic");
+        same([used(classic), classic.showGreeting, classic.showClock, classic.backgroundMode], ["classic", true, false, "solid"], "classic after zen");
+        var all = from(zen, "dashboard");
+        same([used(all), all.showNotes, all.showSummary, all.backgroundMode], ["dashboard", true, true, "solid"], "dashboard");
+        ["image", "gradient"].forEach(function (mode) {
+            var own = Object.assign({}, fresh, { backgroundMode: mode });
+            NT.PRESETS.forEach(function (name) { same(from(own, name).backgroundMode, mode, name + " keeps it"); });
+        });
+        same(from(Object.assign({}, fresh, { backgroundMode: "pattern", pattern: "waves" }), "zen").pattern, "waves", "a pattern of their own too");
+        same(used(Object.assign({}, zen, { showNotes: true })), "", "changed by hand: none");
+        same(used(Object.assign({}, fresh, { page: "blank" })), "", "an empty page");
+        same(from({ page: "blank", backgroundMode: "solid", showLinks: true }, "zen").page, "own", "back from the empty page");
+    "#);
+}
+
+#[test]
+fn optional_buttons_show_only_when_chosen_and_when_they_can_do_something() {
+    run(r#"
+        var el = function (id) { return document.getElementById(id); };
+        el("tab-count").appendChild(new Element("span"));
+        var optional = ["tab-count", "bookmarks-btn", "split-btn", "capture", "sidebar-toggle"];
+        var hidden = function () { return optional.map(function (id) { return el(id).hidden; }); };
+        function tabs(n) { return Array.from({ length: n }, function (_, i) { return { id: i + 1, title: "T", state: "sleeping" }; }); }
+        show(1, "https://a.example/", { tabs: tabs(1) }); same(hidden(), [true, true, true, true, true], "none at first");
+        var all = { layout: "standard", toolbarButtons: { tabCount: true, bookmarks: true, splitView: true, capture: true, sidebar: true } };
+        show(1, "https://a.example/", { tabs: tabs(1), appearance: all }); same(hidden(), [false, false, false, false, false], "all of them");
+        same([el("split-btn").disabled, el("capture").disabled, el("tab-count").firstChild.textContent], [true, false, "1"], "one page");
+        show(2, "", { tabs: tabs(100), appearance: all });
+        same([el("split-btn").disabled, el("capture").disabled, el("tab-count").firstChild.textContent], [false, true, "99+"], "a new tab, and many");
+        show(1, "https://a.example/", { tabs: tabs(1), appearance: { layout: "sidebarRight" } }); same(el("sidebar-toggle").hidden, false, "side tabs always have theirs");
+        show(1, "https://a.example/", { tabs: tabs(1), zoom: 120 }); same(el("zoom").hidden, false, "another zoom level");
+        show(1, "https://a.example/", { tabs: tabs(1), zoom: 120, appearance: { layout: "standard", toolbarButtons: { zoom: false } } });
+        same(el("zoom").hidden, true, "nobody wants to see it");
+    "#);
+}
+
+/// Three tabs in the strip, the second one asleep. `more` goes into the state.
+const STRIP: &str = r#"
+    var strip = document.getElementById("tabs"), A = "https://a.example/";
+    function bar(active, more) {
+        show(active, A, Object.assign({ tabs: [1, 2, 3, 4].map(function (id) {
+            return { id: id, title: "Tab " + id, state: id === active ? "active" : id === 2 ? "sleeping" : "background" };
+        }) }, more));
+    }
+    var went = function () { return messages("activateTab").map(function (m) { return m.id; }); };
+    function notch(by) { return fire(strip, "wheel", { deltaX: 0, deltaY: by * 100, wheelDeltaY: by * -120 }); }
+"#;
+
+#[test]
+fn the_wheel_goes_to_the_next_tab_only_when_chosen() {
+    run(&format!(
+        r#"{STRIP}
+        bar(1); same([notch(1).prevented, strip.scrollLeft, went()], [true, 100, []], "it scrolls the strip");
+        bar(1, {{ wheelSwitches: true }}); notch(1); wait(100); same(went(), [], "a sleeping tab waits for the wheel to rest");
+        wait(100); same(went(), [2], "it rests");
+        bar(2, {{ wheelSwitches: true }}); wait(400); notch(-1); wait(1); same(went(), [2, 1], "a tab that is awake shows at once");
+        // Quick notches: Rust has not answered yet, and the sleeping tab on the way stays asleep.
+        bar(1, {{ wheelSwitches: true }}); wait(400); notch(1); notch(1); notch(1); wait(200); same(went(), [2, 1, 4], "over the sleeping one");
+        notch(1); wait(400); same(went(), [2, 1, 4], "the last tab is the end");
+        bar(4, {{ wheelSwitches: true }}); wait(400);
+        for (var i = 0; i < 3; i++) fire(strip, "wheel", {{ deltaX: 0, deltaY: -10, wheelDeltaY: 30 }});
+        wait(200); same(went().length, 3, "small steps of a touchpad");
+        fire(strip, "wheel", {{ deltaX: 0, deltaY: -10, wheelDeltaY: 30 }}); wait(200); same(went().pop(), 3, "add up");
+        fire(strip, "wheel", {{ deltaX: 90, deltaY: 10, wheelDeltaY: -120 }}); wait(400); same(went().length, 4, "sideways it scrolls");
+    "#
+    ));
+}
+
+#[test]
+fn a_double_click_on_a_tab_does_what_was_chosen() {
+    run(&format!(
+        r#"{STRIP}
+        var asked = function () {{ return messages("tabAction").map(function (m) {{ return m.id + m.action; }}); }};
+        bar(1);
+        var tab = strip.children[2], inside = new Element("span"), cross = new Element("button");
+        inside.closest = function (q) {{ return q === ".tab" ? tab : null; }};
+        cross.closest = function (q) {{ return q === ".tab" ? tab : q === "button" ? cross : null; }};
+        [inside, cross].forEach(function (el) {{ tab.appendChild(el); }});
+        function twice(el) {{ fire(strip, "dblclick", {{ target: el, button: 0 }}); }}
+        twice(inside); same(asked(), [], "nothing, as before");
+        [["close", "close"], ["pin", "toggle-pin"], ["duplicate", "duplicate"], ["sleep", "sleep"]].forEach(function (c) {{
+            bar(1, {{ doubleClick: c[0] }}); twice(inside); same(asked().pop(), "3" + c[1], c[0]);
+        }});
+        twice(cross); same(asked().length, 4, "two quick clicks on the ×");
+    "#
+    ));
+}
+
+#[test]
 fn leaving_the_new_tab_page_shows_the_bar_at_rest_at_once() {
     run(r#"
         show(1, ""); ADDRESS.focus(); wait(1);
@@ -522,6 +799,142 @@ fn a_panel_is_prepared_when_the_pointer_rests_on_its_button() {
         bar("downloads"); fire(button, "mouseenter"); wait(60); same(asked(), 1, "a panel is open already");
         bar(null); fire(ADDRESS, "mousedown"); same(asked(), 2, "suggestions are next");
     "#);
+}
+
+#[test]
+fn an_answer_that_is_late_never_takes_back_a_newer_change() {
+    run(r#"
+        var saver = MB.saver();
+        same(saver.knowsAll({}), true, "nothing was changed yet");
+        saver.send({ a: 1 }); saver.send({ a: 1, b: 1 });
+        same(messages("saveConfig").map(function (m) { return m.edit; }), [1, 2], "each change has its number");
+        same(saver.knowsAll({ edit: 1 }), false, "the answer to the first change");
+        same(saver.knowsAll({}), false, "news from somewhere else, still without the second one");
+        same(saver.knowsAll({ edit: 2 }), true, "the answer to the last one");
+        same(saver.knowsAll({}), true, "from now on every state is newer");
+    "#);
+}
+
+/// The preferences of the New Tab page, all of them, as Rust sends them.
+fn new_tab_prefs(change: impl FnOnce(&mut gunwale::config::NewTabPrefs)) -> String {
+    let mut prefs = gunwale::config::NewTabPrefs::default();
+    change(&mut prefs);
+    serde_json::to_string(&prefs).expect("it is plain data")
+}
+
+#[test]
+fn the_new_tab_page_gives_back_every_preference_when_one_changes() {
+    let prefs = new_tab_prefs(|p| {
+        p.show_notes = true;
+        p.links_columns = 5;
+        p.custom_url = "https://a.example/".into();
+        p.image_blur = 12;
+    });
+    run(&format!(
+        r##"
+        var prefs = {prefs};
+        show(1, "", {{ newTab: {{ quickLinks: [], prefs: prefs, notes: "milk", engines: [] }} }});
+        var notes = document.getElementById("ntp-inner").children.slice(-1)[0];
+        same(notes.className, "ntp-notes", "the notes are there");
+        fire(notes.querySelector("#ntp-notes-toggle"), "click");
+        var saved = messages("saveNewTabPrefs")[0].prefs;
+        var changed = Object.keys(Object.assign({{}}, prefs, saved)).filter(function (key) {{ return saved[key] !== prefs[key]; }});
+        same([changed, saved.notesCollapsed], [["notesCollapsed"], true], "only that one is different");
+        "##
+    ));
+}
+
+#[test]
+fn the_clock_ticks_only_while_the_page_is_on_screen() {
+    let prefs = new_tab_prefs(|p| {
+        p.show_clock = true;
+        p.clock_seconds = true;
+    });
+    run(&format!(
+        r#"
+        var page = {{ newTab: {{ quickLinks: [], prefs: {prefs}, notes: "", engines: [] }} }};
+        var clock = document.getElementById("ntp-clock"), writes = 0, text = "";
+        Object.defineProperty(clock, "textContent", {{ get: function () {{ return text; }}, set: function (t) {{ text = t; writes++; }} }});
+        var waiting = function () {{ return timers.filter(function (t) {{ return t.fn; }}).length; }};
+        show(1, "https://a.example/"); wait(5000); var others = waiting();
+        show(2, "", page); wait(5000); same([/^\d\d:\d\d:\d\d$/.test(text), waiting()], [true, others + 1], "one timer");
+        document.hidden = true; fire(document, "visibilitychange"); same(waiting(), others, "none while the window is hidden");
+        document.hidden = false; fire(document, "visibilitychange"); same(waiting(), others + 1, "it goes on");
+        show(1, "https://a.example/"); wait(5000); same(waiting(), others, "none behind a site");
+        "#
+    ));
+}
+
+#[test]
+fn a_quick_link_keeps_its_colour_when_the_links_are_saved() {
+    let prefs = new_tab_prefs(|_| {});
+    run(&format!(
+        r##"
+        var links = [
+            {{ title: "Mail", url: "https://mail.example/", color: "#10a5a4" }},
+            {{ title: "Maps", url: "https://maps.example/", favicon: "/favicon/1" }},
+            {{ title: "News", url: "https://news.example/" }},
+        ];
+        show(1, "", {{ newTab: {{ quickLinks: links, prefs: {prefs}, notes: "", engines: [] }} }});
+        var tiles = document.getElementById("links").children;
+        same(tiles.length, 3, "one tile each, and none to add another");
+        fire(tiles[0], "dragstart"); fire(tiles[2], "drop");
+        same(messages("saveQuickLinks")[0].links, [
+            {{ title: "Maps", url: "https://maps.example/", color: null }},
+            {{ title: "News", url: "https://news.example/", color: null }},
+            {{ title: "Mail", url: "https://mail.example/", color: "#10a5a4" }},
+        ], "sorted, with the colour and without the picture");
+        "##
+    ));
+}
+
+#[test]
+fn the_form_of_a_quick_link_stays_with_its_link() {
+    let prefs = new_tab_prefs(|_| {});
+    run(&format!(
+        r##"
+        function given(list) {{ show(1, "", {{ newTab: {{ quickLinks: list, prefs: {prefs}, notes: "", engines: [] }} }}); }}
+        function link(title) {{ return {{ title: title, url: "https://" + title.toLowerCase() + ".example/" }}; }}
+        function titles(message) {{ return message.links.map(function (l) {{ return l.title; }}).join(); }}
+        var links = document.getElementById("links");
+        given([link("Mail"), link("Maps")]);
+        fire(document.getElementById("edit-links"), "click");
+        fire(links.children[1], "click");
+        var form = document.getElementById("link-form"), title = form.querySelector("#link-title");
+        same([form.hidden, title.value], [false, "Maps"], "the form of the second link");
+
+        given([link("News"), link("Mail"), link("Maps")]);
+        title.value = "Atlas";
+        fire(form, "submit");
+        same(titles(messages("saveQuickLinks")[0]), "News,Mail,Atlas", "another window put one in front");
+
+        fire(links.children[0], "click"); fire(links.children[0], "dragstart"); fire(links.children[2], "drop");
+        title.value = "Today";
+        fire(form, "submit");
+        same(titles(messages("saveQuickLinks")[2]), "Mail,Atlas,Today", "it was dragged to the end");
+
+        fire(links.children[0], "click");
+        given([link("Atlas")]);
+        same(form.hidden, true, "its link is gone");
+        "##
+    ));
+}
+
+#[test]
+fn a_double_click_removes_one_quick_link() {
+    let prefs = new_tab_prefs(|_| {});
+    run(&format!(
+        r##"
+        var list = ["a", "b", "c"].map(function (name) {{ return {{ title: name, url: "https://" + name + ".example/" }}; }});
+        show(1, "", {{ newTab: {{ quickLinks: list, prefs: {prefs}, notes: "", engines: [] }} }});
+        fire(document.getElementById("edit-links"), "click");
+        function remove() {{ return document.getElementById("links").children[0].children[2]; }}
+        fire(remove(), "click", {{ detail: 1 }}); fire(remove(), "click", {{ detail: 2 }});
+        same(messages("saveQuickLinks").length, 1, "the second click came to the next link");
+        fire(remove(), "click", {{ detail: 0 }});
+        same(messages("saveQuickLinks")[1].links.length, 1, "the keyboard has no clicks to count");
+        "##
+    ));
 }
 
 #[test]

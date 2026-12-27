@@ -7,18 +7,20 @@
 
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::json;
 
-use super::{Browser, QueryTarget, is_new_tab, is_web};
+use super::{Browser, QueryTarget, UserEvent, is_new_tab, is_web};
 use crate::adblock::AdBlocker;
-use crate::config::sanitize_hosts;
+use crate::config::{StartupBehavior, sanitize_hosts};
 use crate::ipc::{Capability, Panel};
 use crate::navigation::{self, OmniboxTarget};
 use crate::page_scripts;
 use crate::platform;
 use crate::protocol::{self, InternalPage};
 use crate::storage::{Bookmark, InlineSuggestion, Job, Query, Suggestion, unix_now};
-use crate::tabs::TabId;
+use crate::tabs::{TabId, TabState};
 use crate::webview::LogicalRect;
 
 /// Suggestions from history and bookmarks (plus the typed text itself).
@@ -33,6 +35,7 @@ const TAB_SEARCH_WIDTH: f64 = 380.0;
 const HOVER_CARD_WIDTH: f64 = 280.0;
 const CONTEXT_MENU_WIDTH: f64 = 280.0;
 const PASSWORD_POPUP_WIDTH: f64 = 330.0;
+const TIME_MACHINE_WIDTH: f64 = 320.0;
 const MARGIN: f64 = 8.0;
 /// A popover closed this recently by losing focus counts as "toggled off".
 const REOPEN_GUARD: Duration = Duration::from_millis(300);
@@ -51,6 +54,15 @@ pub(super) enum PanelKind {
     ContextMenu,
     PasswordPrompt,
     PasswordAutofill,
+    CloseQuestion,
+    TimeMachine,
+}
+
+impl PanelKind {
+    /// Its button in the top bar shows that it is open.
+    fn has_button(self) -> bool {
+        matches!(self, Self::Downloads | Self::Shield | Self::TabSearch | Self::Bookmark | Self::TimeMachine)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -78,6 +90,8 @@ pub(super) struct OverlayState {
     bar_bookmark: Option<(String, f64, f64)>,
     /// Where the suggestion list goes (under the address bar).
     anchor_hint: Option<LogicalRect>,
+    /// The tab that the hover card is about.
+    hover: Option<TabId>,
     /// The panel's data changed while it was open (re-render on flush).
     pub refresh_pending: bool,
     /// The top bar shows no tooltips for now.
@@ -101,10 +115,20 @@ impl OverlayState {
         self.refresh_pending |= self.panel == Some(kind);
     }
 
+    /// There is something new for the card of `tab`.
+    pub fn card_changed(&mut self, tab: TabId) {
+        self.refresh_pending |= self.panel == Some(PanelKind::HoverCard) && self.hover == Some(tab);
+    }
+
     /// Until when the first list waits: a break counts from the last letter, not from the answer.
     fn first_list_at(&self) -> Option<Instant> {
         self.first_list.as_ref()?;
         Some(self.typed_at? + TYPING_BREAK)
+    }
+
+    /// How long this panel has been open. None when it isn't.
+    pub(super) fn open_for(&self, kind: PanelKind) -> Option<Duration> {
+        (self.panel == Some(kind)).then(|| self.opened_at.map_or(Duration::ZERO, |t| t.elapsed()))
     }
 
     fn should_ignore_close(&self, focus: bool, now: Instant) -> bool {
@@ -128,6 +152,7 @@ fn panel_width(panel: Panel) -> f64 {
         Panel::TabSearch => TAB_SEARCH_WIDTH,
         Panel::HoverCard => HOVER_CARD_WIDTH,
         Panel::PasswordAutofill => PASSWORD_POPUP_WIDTH,
+        Panel::TimeMachine => TIME_MACHINE_WIDTH,
     }
 }
 
@@ -177,9 +202,7 @@ impl Browser {
         self.overlay.opened_at = Some(Instant::now());
         // The find bar stays for as long as the person reads: the top bar keeps its tooltips.
         self.quiet_tooltips(kind != PanelKind::Find);
-        if matches!(prev_kind, Some(PanelKind::Downloads | PanelKind::Shield | PanelKind::TabSearch | PanelKind::Bookmark))
-            || matches!(kind, PanelKind::Downloads | PanelKind::Shield | PanelKind::TabSearch | PanelKind::Bookmark)
-        {
+        if prev_kind.is_some_and(PanelKind::has_button) || kind.has_button() {
             self.chrome_dirty = true;
         }
         // The page lays the panel out at this width before the view is
@@ -208,6 +231,11 @@ impl Browser {
         }
         self.overlay.last_height = height.min(900.0);
         let mut rect = LogicalRect { height: self.overlay.last_height, ..anchor };
+        if kind == PanelKind::HoverCard {
+            // Next to a tab at the end of a sidebar.
+            let bottom = self.views.window_size().1 - MARGIN;
+            rect.y = rect.y.min(bottom - rect.height).max(MARGIN);
+        }
         if kind == PanelKind::ContextMenu {
             let (w, h) = self.views.window_size();
             let max_h = (h - 2.0 * MARGIN).max(40.0);
@@ -223,8 +251,9 @@ impl Browser {
                 }
             }
         }
-        // Suggestions and hover cards never steal keyboard focus.
-        let focus = !matches!(kind, PanelKind::Suggestions | PanelKind::HoverCard);
+        // Suggestions and hover cards never steal keyboard focus. Nor does the word that a page was saved.
+        let only_tells = kind == PanelKind::TimeMachine && self.machine.is_brief();
+        let focus = !matches!(kind, PanelKind::Suggestions | PanelKind::HoverCard) && !only_tells;
         let was_visible = self.views.overlay_visible();
         if !was_visible {
             self.overlay.opened_at = Some(Instant::now());
@@ -290,6 +319,30 @@ impl Browser {
         );
     }
 
+    /// Tells whether the page was saved, for the keys and the menu of the page.
+    pub(super) fn show_machine_panel(&mut self) {
+        let Some(content) = self.panel_state() else { return };
+        let anchor = self.top_right_anchor(TIME_MACHINE_WIDTH);
+        self.show_panel(PanelKind::TimeMachine, anchor, content);
+    }
+
+    /// Asks before a window with several tabs closes.
+    pub(super) fn show_close_question(&mut self) {
+        let anchor = self.top_right_anchor(PASSWORD_POPUP_WIDTH);
+        self.show_panel(
+            PanelKind::CloseQuestion,
+            anchor,
+            json!({
+                "panel": "closeQuestion",
+                "tabs": self.tabs.len(),
+                "comeBack": !self.is_private()
+                    && self.is_only_window()
+                    && self.config.startup_behavior == StartupBehavior::Restore,
+                "canStopAsking": !self.is_private(),
+            }),
+        );
+    }
+
     pub(super) fn show_password_autofill(
         &mut self,
         anchor: Option<(f64, f64)>,
@@ -331,11 +384,15 @@ impl Browser {
         }
     }
 
-    /// Window resized or layout changed: move the find bar, close the rest.
+    /// Window resized or layout changed: move the find bar and an open question, close the rest.
     pub(super) fn reposition_overlay(&mut self) {
         match self.overlay.panel {
-            Some(PanelKind::Find) => {
-                let anchor = self.find_anchor();
+            Some(kind @ (PanelKind::Find | PanelKind::CloseQuestion)) => {
+                let anchor = if kind == PanelKind::Find {
+                    self.find_anchor()
+                } else {
+                    self.top_right_anchor(PASSWORD_POPUP_WIDTH)
+                };
                 self.overlay.anchor = Some(anchor);
                 if self.views.overlay_visible() {
                     let rect = LogicalRect { height: self.overlay.last_height.max(1.0), ..anchor };
@@ -379,7 +436,7 @@ impl Browser {
                 self.overlay.tab_search_query.clear();
                 self.chrome_dirty = true;
             }
-            PanelKind::Downloads | PanelKind::Shield | PanelKind::Bookmark => {
+            PanelKind::Downloads | PanelKind::Shield | PanelKind::Bookmark | PanelKind::TimeMachine => {
                 self.chrome_dirty = true;
             }
             PanelKind::ContextMenu => platform::close_page_menu(),
@@ -438,11 +495,19 @@ impl Browser {
                 suggestion_row(&page)
             });
         }
-        if let Some(target) = navigation::resolve_input(text, search.engine, &search.custom_url) {
-            let kind = if matches!(target, OmniboxTarget::Search(_)) { "search" } else { "url" };
+        if let Some(target) = navigation::resolve_input(text, search) {
+            let is_search = matches!(target, OmniboxTarget::Search(_));
             let url = target.into_url();
             if !list.iter().any(|v| v["url"] == url) {
-                list.push(json!({ "kind": kind, "title": text.trim(), "url": url, "engine": search.engine }));
+                let (engine, words) = match search.by_keyword(text) {
+                    Some((engine, words)) => (engine.name.as_str().into(), words),
+                    None => (search.engine_name(), text),
+                };
+                list.push(if is_search {
+                    json!({ "kind": "search", "title": words.trim(), "url": url, "engine": engine })
+                } else {
+                    json!({ "kind": "url", "title": text.trim(), "url": url })
+                });
             }
         }
         for s in items {
@@ -482,7 +547,7 @@ impl Browser {
         if !(x.is_finite() && y.is_finite()) {
             return;
         }
-        if (panel == Panel::Bookmark || panel == Panel::PasswordAutofill) && self.is_private() {
+        if matches!(panel, Panel::Bookmark | Panel::PasswordAutofill | Panel::TimeMachine) && self.is_private() {
             return;
         }
         let kind = match panel {
@@ -492,6 +557,7 @@ impl Browser {
             Panel::TabSearch => PanelKind::TabSearch,
             Panel::HoverCard => PanelKind::HoverCard,
             Panel::PasswordAutofill => PanelKind::PasswordAutofill,
+            Panel::TimeMachine => PanelKind::TimeMachine,
         };
         // A second click on the same button closes it.
         if self.overlay.panel == Some(kind) && self.views.overlay_visible() {
@@ -522,6 +588,9 @@ impl Browser {
             if !self.is_private() && self.downloads.borrow().items().len() < 6 && self.stored_downloads.is_empty() {
                 self.query(QueryTarget::DownloadsPopover, Query::Downloads { limit: super::pages::DOWNLOADS_PAGE });
             }
+        }
+        if kind == PanelKind::TimeMachine {
+            self.fill_panel(false);
         }
         let mut is_new = false;
         if kind == PanelKind::Bookmark {
@@ -556,11 +625,17 @@ impl Browser {
         if kind == PanelKind::TabSearch {
             return Some(self.tab_search_content(&self.overlay.tab_search_query));
         }
+        if kind == PanelKind::HoverCard {
+            return self.hover_content(self.overlay.hover?);
+        }
+        if kind == PanelKind::TimeMachine {
+            return self.panel_state();
+        }
         let appearance = self.appearance_payload();
         if kind == PanelKind::Downloads {
             let model = self.downloads.borrow();
             let mut items: Vec<serde_json::Value> =
-                model.items().iter().take(12).map(super::pages::download_json).collect();
+                model.items().iter().take(12).map(|d| super::pages::download_json(d, &self.config.language)).collect();
             if items.len() < 6 && !self.is_private() {
                 let in_session: Vec<i64> = model.items().iter().filter_map(|d| d.db_id).collect();
                 let remaining = 12usize.saturating_sub(items.len());
@@ -610,8 +685,10 @@ impl Browser {
                     "blockedNetwork": self.blocked_network_by_tab.get(&active.id).copied().unwrap_or(0),
                     "blockedCosmetic": self.blocked_cosmetic_by_tab.get(&active.id).copied().unwrap_or(0),
                     "blockedTotal": self.adblock.blocked_count(),
+                    "listsMissing": self.lists_are_missing(),
+                    "refusedWindow": self.refused_windows.get(&active.id).and_then(|url| navigation::host_of(url)),
                     "protections": {
-                        "resistFingerprinting": p.resist_fingerprinting,
+                        "resistFingerprinting": p.resist_fingerprinting && host != crate::privacy::SIGN_IN_OF_GOOGLE,
                         "blockWebgl": p.block_webgl,
                         "httpsOnly": p.https_only,
                         "webrtcIpProtection": p.webrtc_ip_protection,
@@ -633,7 +710,9 @@ impl Browser {
             | PanelKind::HoverCard
             | PanelKind::ContextMenu
             | PanelKind::PasswordPrompt
-            | PanelKind::PasswordAutofill => return None,
+            | PanelKind::PasswordAutofill
+            | PanelKind::CloseQuestion
+            | PanelKind::TimeMachine => return None,
         })
     }
 
@@ -702,12 +781,9 @@ impl Browser {
             return;
         }
         let Some(tab) = self.tabs.get(id) else { return };
-        let memory_mb = if self.config.appearance.hover_card.show_memory && self.views.has_view(id) {
-            self.views.tab_memory_mb(id)
-        } else {
-            None
-        };
-        let group = tab.group_id.and_then(|gid| self.tabs.group(gid));
+        let on_screen = self.tabs.active_id() == Some(id) || self.tabs.is_in_split(id);
+        let awake = tab.state != TabState::Sleeping;
+        self.cards.used(id);
         let (w, h) = self.views.window_size();
         let width = HOVER_CARD_WIDTH.min((w - 2.0 * MARGIN).max(120.0));
         let anchor = LogicalRect {
@@ -716,21 +792,55 @@ impl Browser {
             width,
             height: 0.0,
         };
-        let content = json!({
+        if awake && self.config.appearance.hover_card.show_memory && self.measured.ask(id, Instant::now()) {
+            let (proxy, window) = (self.proxy.clone(), self.views.window_id());
+            self.views.tab_memory(
+                id,
+                Box::new(move |memory| {
+                    let _ = proxy.send_event(UserEvent::TabMemory { window, tab: id, memory });
+                }),
+            );
+        }
+        if on_screen && self.shows_card_pictures() {
+            self.take_card_picture(id);
+        }
+        let Some(content) = self.hover_content(id) else { return };
+        self.overlay.hover = Some(id);
+        self.show_panel(PanelKind::HoverCard, anchor, content);
+    }
+
+    fn hover_content(&self, id: TabId) -> Option<serde_json::Value> {
+        let tab = self.tabs.get(id)?;
+        let group = tab.group_id.and_then(|gid| self.tabs.group(gid));
+        let card = &self.config.appearance.hover_card;
+        // The New Tab page is part of the top bar and has no process of its own.
+        let memory = card.show_memory.then(|| match self.measured.of(id, Instant::now()) {
+            _ if tab.state == TabState::Sleeping => json!({ "is": "freed" }),
+            _ if !self.views.has_view(id) => json!({ "is": "none" }),
+            None => json!({ "is": "asked" }),
+            Some(None) => json!({ "is": "unknown" }),
+            Some(Some(now)) => json!({ "is": "known", "mb": now.mb, "shared": now.shared }),
+        });
+        // Without one the card shows the icon of the site in its place.
+        let picture = self.shows_card_pictures().then(|| {
+            let picture = self.cards.of(id, &tab.url);
+            picture.map(|jpeg| format!("data:image/jpeg;base64,{}", BASE64.encode(jpeg))).unwrap_or_default()
+        });
+        Some(json!({
             "panel": "hoverCard",
             "id": tab.id,
             "title": tab.title,
             "url": tab.url,
+            "security": crate::navigation::security_of(&tab.url),
             "state": tab.state,
-            "memoryMb": memory_mb,
+            "memory": memory,
             "audio": tab.playing_audio,
             "muted": tab.muted,
-            "pinned": tab.pinned,
             "favicon": tab.favicon.as_deref().map(protocol::favicon_url),
             "groupName": group.map(|g| g.name.as_str()),
             "groupColor": group.map(|g| g.color),
-        });
-        self.show_panel(PanelKind::HoverCard, anchor, content);
+            "picture": picture,
+        }))
     }
 
     pub(super) fn hide_tab_hover(&mut self) {
@@ -894,10 +1004,7 @@ impl Browser {
         allow_http: Option<bool>,
     ) {
         let Some(id) = self.tabs.active_id() else { return };
-        let Some((url, host)) = self.tabs.get(id).and_then(|t| AdBlocker::site_key(&t.url).map(|h| (t.url.clone(), h)))
-        else {
-            return;
-        };
+        let Some(host) = self.tabs.get(id).and_then(|t| AdBlocker::site_key(&t.url)) else { return };
         let mut next = self.config.clone();
         let mut ex = next.privacy.exception_for(&host);
         let need_recreate = allow_fingerprinting.is_some() || allow_webgl.is_some();
@@ -916,9 +1023,7 @@ impl Browser {
         next.privacy.set_site_exception(&host, ex);
         self.apply_config(next);
         if need_recreate {
-            // Recreate the tab view so initialization scripts & WebGL settings reflect the new exception.
-            self.views.destroy_tab_view(id);
-            self.create_view(id, &url, true);
+            self.renew_view(id);
         } else {
             self.reload();
         }

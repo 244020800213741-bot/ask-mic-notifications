@@ -29,31 +29,50 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
 use objc2::{ClassType, MainThreadMarker, MainThreadOnly, msg_send, sel};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSMenu,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBitmapImageFileType,
+    NSBitmapImageRep, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSImage, NSMenu,
     NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSSavePanel,
-    NSUserInterfaceItemIdentification, NSWindow,
+    NSUserInterfaceItemIdentification, NSView, NSWindow,
 };
 use objc2_core_foundation::{CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes};
-use objc2_foundation::{NSArray, NSError, NSString, NSURL};
-use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKUserContentController, WKWebView};
-use tao::dpi::LogicalPosition;
+use objc2_foundation::{
+    NSArray, NSData, NSDate, NSDictionary, NSError, NSNumber, NSPoint, NSPropertyListMutabilityOptions,
+    NSPropertyListSerialization, NSSet, NSString, NSURL, NSUserDefaults,
+};
+use objc2_quartz_core::{CAGradientLayer, CATransaction};
+use objc2_web_kit::{
+    WKContentRuleList, WKContentRuleListStore, WKContentWorld, WKSnapshotConfiguration, WKUserContentController,
+    WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebsiteDataStore,
+};
 use tao::platform::macos::{WindowBuilderExtMacOS, WindowExtMacOS};
 use tao::window::{Window, WindowBuilder};
 use wry::{WebView, WebViewBuilder, WebViewExtMacOS, WryWebView};
 
 use super::{
-    ClearKinds, DownloadHooks, EngineOptions, NativeFilterFn, PrivacyRequestPolicy, TabHooks, TabSignal,
+    ClearKinds, Cut, DownloadHooks, EngineOptions, Enough, FilesDone, MemoryDone, NativeFilterFn, PageText, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal,
     TitlebarMetrics, WindowEventSignal, WindowThemeColors,
 };
 use crate::adblock::NativeFilter;
 use crate::config::Paths;
+use crate::drawer;
 use crate::energy::PowerStatus;
+use crate::keys::{self, Combo, Key};
+use crate::memory::{PageMemory, Pressure};
+use crate::timemachine::files::PageFiles;
 
 pub const NATIVE_POPUPS: bool = false;
 pub const NATIVE_DOWNLOADS: bool = false;
+
+/// Whether the downloads of the engine go on when their window closed, and still tell their end.
+pub const DOWNLOADS_GO_ON: bool = false;
 /// Without a handler, wry gives the camera and the microphone to any site.
 pub const NATIVE_PERMISSIONS: bool = false;
+/// The navigation handler of `wry` answers for every page.
+pub const NATIVE_NAVIGATION: bool = false;
+/// The engine says how a link was clicked: see [`decide_navigation`].
+pub const TELLS_LINK_CLICKS: bool = true;
+/// The key of the shortcuts, in texts.
+pub const COMMAND_KEY: &str = "Cmd";
 /// Whether the engine has to be told that the window is minimized.
 pub const DRAWS_WHEN_MINIMIZED: bool = false;
 /// Child NSViews cannot be re-ordered through wry; the overlay is recreated
@@ -61,6 +80,8 @@ pub const DRAWS_WHEN_MINIMIZED: bool = false;
 pub const CAN_RAISE: bool = false;
 /// Whether a view shows an empty area until its page, hidden and maybe suspended, draws again.
 pub const SHOWS_BEFORE_DRAWING: bool = false;
+/// Whether [`page_files`] gives everything the page has, whatever it is asked for.
+pub const FILES_AT_ONCE: bool = true;
 pub const NEW_VIEW_MIXES_KEYS: bool = false;
 /// WKWebView cannot open `view-source:` addresses.
 pub const VIEW_SOURCE: bool = false;
@@ -83,6 +104,113 @@ impl WebViewHost {
     pub fn build<'a>(&'a self, window: &'a Window, builder: WebViewBuilder<'a>) -> wry::Result<WebView> {
         builder.build_as_child(window)
     }
+}
+
+thread_local! {
+    /// What the open sidebar takes from a view, at its left and right side, in points.
+    static CUTS: RefCell<HashMap<*const WryWebView, (f64, f64)>> = RefCell::default();
+}
+
+/// Leave out a part of a view: a mask hides it, and `hit_test` leaves its clicks to the sidebar under it.
+/// Beside the sidebar the mask lets a little of the dark strip through that the top bar has there.
+pub fn cut(view: &WebView, cut: Cut) {
+    listen_around_cuts();
+    let webview = view.webview();
+    let key = std::ptr::from_ref::<WryWebView>(&webview);
+    let Some(layer) = webview.layer() else { return };
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    if cut == Cut::default() {
+        CUTS.with_borrow_mut(|cuts| cuts.remove(&key));
+        // SAFETY: taking the mask away needs nothing.
+        unsafe { layer.setMask(None) };
+    } else {
+        let bounds = webview.bounds();
+        let width = bounds.size.width.max(1.0);
+        let part = |pixels: u32| f64::from(pixels) / f64::from(cut.width.max(1));
+        let (left, right) = (part(cut.left), part(cut.right));
+        CUTS.with_borrow_mut(|cuts| cuts.insert(key, (left * width, right * width)));
+        let mut stops: Vec<(f64, f64)> = vec![(0.0, 0.0), (left.max(right), 0.0)];
+        stops.extend((0..=6).map(|step| {
+            let part = f64::from(step) / 6.0 * drawer::SHADE;
+            (left.max(right) + part / width, 1.0 - drawer::shade(part) * 1.6)
+        }));
+        stops.push((1.0, 1.0));
+        let mask = CAGradientLayer::new();
+        mask.setFrame(bounds);
+        let (start, end) = if left > 0.0 { (0.0, 1.0) } else { (1.0, 0.0) };
+        mask.setStartPoint(NSPoint::new(start, 0.5));
+        mask.setEndPoint(NSPoint::new(end, 0.5));
+        let colors: Vec<Retained<AnyObject>> = stops
+            .iter()
+            .map(|(_, alpha)| {
+                let color: CFRetained<_> = NSColor::colorWithWhite_alpha(0.0, *alpha).CGColor().into();
+                // SAFETY: every Core Foundation object is an Objective-C object too.
+                unsafe { Retained::retain(CFRetained::as_ptr(&color).as_ptr().cast::<AnyObject>()) }
+            })
+            .collect::<Option<_>>()
+            .unwrap_or_default();
+        let places: Vec<_> = stops.iter().map(|(place, _)| NSNumber::new_f64(place.min(1.0))).collect();
+        // SAFETY: the colours are `CGColor` objects, as the layer wants them.
+        unsafe { mask.setColors(Some(&NSArray::from_retained_slice(&colors))) };
+        mask.setLocations(Some(&NSArray::from_retained_slice(&places)));
+        // SAFETY: the mask belongs to no other layer.
+        unsafe { layer.setMask(Some(&mask)) };
+    }
+    CATransaction::commit();
+}
+
+/// Whether a point of the window lies in the part of a view that the open sidebar covers.
+fn is_cut(view: &WryWebView, in_window: NSPoint) -> bool {
+    let Some((left, right)) = CUTS.with_borrow(|cuts| cuts.get(&std::ptr::from_ref(view)).copied()) else { return false };
+    let x = view.convertPoint_fromView(in_window, None).x;
+    x < left || x >= view.bounds().size.width - right
+}
+
+/// `wry`'s view answers for its whole rectangle. These are added to its class once.
+fn listen_around_cuts() {
+    static ADDED: std::sync::Once = std::sync::Once::new();
+    ADDED.call_once(|| {
+        let class = std::ptr::from_ref::<AnyClass>(WryWebView::class()).cast_mut();
+        let hit: unsafe extern "C-unwind" fn(&WryWebView, Sel, NSPoint) -> *mut NSView = hit_test;
+        let moved: unsafe extern "C-unwind" fn(&WryWebView, Sel, &NSEvent) = mouse_moved;
+        // SAFETY: the functions have the signatures that their type strings describe, and AppKit
+        // calls them on the main thread with live objects.
+        unsafe {
+            let hit =
+                std::mem::transmute::<unsafe extern "C-unwind" fn(&WryWebView, Sel, NSPoint) -> *mut NSView, Imp>(hit);
+            let moved = std::mem::transmute::<unsafe extern "C-unwind" fn(&WryWebView, Sel, &NSEvent), Imp>(moved);
+            let _ = class_addMethod(class, sel!(hitTest:), hit, c"@@:{CGPoint=dd}".as_ptr());
+            let _ = class_addMethod(class, sel!(mouseMoved:), moved, c"v@:@".as_ptr());
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn hit_test(view: &WryWebView, _: Sel, point: NSPoint) -> *mut NSView {
+    // SAFETY: the view above it lives as long as the view does; its coordinates are the ones of `point`.
+    let in_window = unsafe { view.superview() }.map_or(point, |above| above.convertPoint_toView(point, None));
+    if is_cut(view, in_window) {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: every `NSView` has this method.
+    unsafe { msg_send![super(view, WKWebView::class()), hitTest: point] }
+}
+
+unsafe extern "C-unwind" fn mouse_moved(view: &WryWebView, _: Sel, event: &NSEvent) {
+    if !is_cut(view, event.locationInWindow()) {
+        // SAFETY: every `NSView` has this method.
+        let _: () = unsafe { msg_send![super(view, WKWebView::class()), mouseMoved: event] };
+    }
+}
+
+/// Call `tell` about once for each picture of the screen, for `lasts`, or until it returns false.
+pub fn each_frame(_window: &Window, lasts: Duration, tell: impl Fn() -> bool + Send + 'static) {
+    std::thread::spawn(move || {
+        let end = Instant::now() + lasts;
+        while Instant::now() < end && tell() {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    });
 }
 
 pub fn prepare_environment(_hardware_acceleration: bool, _data_dir: &Path) {}
@@ -124,37 +252,68 @@ pub fn configure_window_builder(wb: WindowBuilder) -> WindowBuilder {
     wb.with_titlebar_transparent(true).with_fullsize_content_view(true).with_title_hidden(true)
 }
 
-/// Shortcuts to leave a page, answered before the page sees the key: one that is stuck in a script
-/// can't. The others go through the page (`ui/shared/shortcuts.js`).
-fn shortcut_for(event: &NSEvent) -> Option<&'static str> {
-    // Positions of the keys, the same on every layout.
-    const TAB: u16 = 48;
-    const PAGE_UP: u16 = 116;
-    const PAGE_DOWN: u16 = 121;
-    let held = event.modifierFlags();
-    let has = |flag| held.contains(flag);
-    let shift = has(NSEventModifierFlags::Shift);
-    if has(NSEventModifierFlags::Option) {
-        return None;
-    }
-    match (has(NSEventModifierFlags::Control), has(NSEventModifierFlags::Command)) {
-        (true, false) => match event.keyCode() {
-            TAB => Some(if shift { "previous-tab" } else { "next-tab" }),
-            PAGE_DOWN if !shift => Some("next-tab"),
-            PAGE_UP if !shift => Some("previous-tab"),
-            _ => None,
-        },
-        (false, true) if !shift => {
-            let letter = event.charactersIgnoringModifiers()?.to_string();
-            letter.eq_ignore_ascii_case("w").then_some("close-tab")
+/// F1 to F20, by number.
+const FUNCTION_KEYS: [u16; 20] =
+    [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90];
+
+/// What the keys write on an American keyboard, by number. The spaces are other keys.
+const AMERICAN_KEYBOARD: &str = "asdfhgzxcv bqweryt123465=97-80]ou[ip lj'k;\\,/nm.  `";
+
+fn key_of(event: &NSEvent) -> Option<Key> {
+    let code = event.keyCode();
+    Some(match code {
+        48 => Key::Tab,
+        116 => Key::PageUp,
+        121 => Key::PageDown,
+        115 => Key::Home,
+        119 => Key::End,
+        114 => Key::Insert,
+        117 => Key::Delete,
+        123 => Key::Left,
+        124 => Key::Right,
+        125 => Key::Down,
+        126 => Key::Up,
+        69 => Key::Char('+'),
+        78 => Key::Char('-'),
+        // The digits on the right.
+        82..=89 => Key::Char(char::from_digit(u32::from(code) - 82, 10)?),
+        91 => Key::Char('8'),
+        92 => Key::Char('9'),
+        _ => {
+            if let Some(at) = FUNCTION_KEYS.iter().position(|c| *c == code) {
+                return Some(Key::F(at as u8 + 1));
+            }
+            let plain = event.charactersByApplyingModifiers(NSEventModifierFlags::empty());
+            let plain = plain.and_then(|text| text.to_string().chars().next());
+            return Key::on_layout(plain, AMERICAN_KEYBOARD.chars().nth(code.into()));
         }
-        _ => None,
-    }
+    })
 }
 
-/// Watches the keys of the window for the shortcuts that must always work, and when it is used.
+/// What the browser does with the keys of this event.
+fn keys_pressed(event: &NSEvent) -> Option<keys::Pressed> {
+    let held = event.modifierFlags();
+    let has = |flag| held.contains(flag);
+    keys::pressed(Combo::new(
+        has(NSEventModifierFlags::Command),
+        has(NSEventModifierFlags::Control),
+        has(NSEventModifierFlags::Option),
+        has(NSEventModifierFlags::Shift),
+        key_of(event)?,
+    ))
+}
+
+/// A window and who gets to know about its keys.
+type Listener = (Weak<NSWindow>, Rc<dyn Fn(WindowEventSignal)>);
+
+thread_local! {
+    static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Watches the keys of the window for the shortcuts, before the page sees them, and when it is used.
 /// Window activation and zoom come through tao events.
 pub fn install_window_hooks(window: &Window, proxy_cb: Rc<dyn Fn(WindowEventSignal)>) {
+    static WATCHING: std::sync::Once = std::sync::Once::new();
     let Some(mtm) = MainThreadMarker::new() else { return };
     let ptr = window.ns_window() as *const NSWindow;
     if ptr.is_null() {
@@ -162,16 +321,26 @@ pub fn install_window_hooks(window: &Window, proxy_cb: Rc<dyn Fn(WindowEventSign
     }
     // SAFETY: `ns_window()` is the live `NSWindow` owned by tao on the main thread.
     let ours = Weak::new(unsafe { &*ptr });
+    LISTENERS.with_borrow_mut(|all| {
+        all.retain(|(window, _)| window.load().is_some());
+        all.push((ours, proxy_cb));
+    });
+    WATCHING.call_once(|| watch_input(mtm));
+}
+
+/// AppKit asks once for the whole program, and until it ends.
+fn watch_input(mtm: MainThreadMarker) {
     let on_key = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: AppKit passes a live event for the duration of the block.
         let key = unsafe { event.as_ref() };
-        let here = ours.load().is_some_and(|w| key.window(mtm).is_some_and(|of| std::ptr::eq(&*of, &*w)));
-        if here {
-            super::note_input();
-        }
-        match shortcut_for(key).filter(|_| here) {
-            Some(action) => {
-                proxy_cb(WindowEventSignal::Shortcut(action.to_string()));
+        let Some(window) = key.window(mtm) else { return event.as_ptr() };
+        let is_its = |of: &Weak<NSWindow>| of.load().is_some_and(|of| std::ptr::eq(&*of, &*window));
+        let tell = LISTENERS.with_borrow(|all| all.iter().find(|(of, _)| is_its(of)).map(|(_, tell)| Rc::clone(tell)));
+        let Some(tell) = tell else { return event.as_ptr() };
+        super::note_input();
+        match keys_pressed(key) {
+            Some(pressed) => {
+                tell(WindowEventSignal::Keys(pressed));
                 std::ptr::null_mut() // nobody else gets the key
             }
             None => event.as_ptr(),
@@ -183,11 +352,11 @@ pub fn install_window_hooks(window: &Window, proxy_cb: Rc<dyn Fn(WindowEventSign
     });
     let clicks = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
     let mouse = clicks | NSEventMask::ScrollWheel;
-    // SAFETY: the block returns the event it got.
-    let _ = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mouse, &on_mouse) };
-    // SAFETY: the block returns the event it got, or null. It stays for the life of the program and
-    // does nothing once the window is gone.
-    let _ = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &on_key) };
+    // SAFETY: the blocks return the event they got, or null.
+    unsafe {
+        let _ = NSEvent::addLocalMonitorForEventsMatchingMask_handler(mouse, &on_mouse);
+        let _ = NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &on_key);
+    }
 }
 
 /// No-op on macOS (titlebar dragging uses native AppKit hit-testing / drag).
@@ -235,8 +404,34 @@ pub fn open_default_apps_settings() -> bool {
 /// No-op on macOS (wry's WKWebView backend does not expose a canvas colour setter).
 pub fn set_default_background(_view: &WebView, _rgba: (u8, u8, u8, u8)) {}
 
-/// Pages follow the window, see [`apply_window_theme`].
-pub fn set_page_theme(_view: &WebView, _dark: bool) {}
+/// From now on `script` runs at the start of every document and frame of the view, after those that
+/// it has.
+pub fn run_at_start(view: &WebView, script: &str) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    // SAFETY: calls on live objects, on the main thread.
+    unsafe {
+        let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+            WKUserScript::alloc(mtm),
+            &NSString::from_str(script),
+            WKUserScriptInjectionTime::AtDocumentStart,
+            false,
+        );
+        view.manager().addUserScript(&script);
+    }
+}
+
+/// Each view tells its own page, see [`set_page_theme`].
+pub const PAGE_THEME_PER_VIEW: bool = true;
+
+/// Tell the page of a view which colour scheme the browser uses. Without this it follows the window.
+pub fn set_page_theme(view: &WebView, dark: bool) {
+    view.webview().setAppearance(appearance(dark).as_deref());
+}
+
+fn appearance(dark: bool) -> Option<Retained<NSAppearance>> {
+    // SAFETY: names of AppKit, constants.
+    NSAppearance::appearanceNamed(unsafe { if dark { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua } })
+}
 
 /// Switch the native `NSWindow` appearance between Dark Aqua and Aqua so the
 /// title bar and system surfaces match the active browser theme.
@@ -245,12 +440,9 @@ pub fn apply_window_theme(window: &Window, colors: WindowThemeColors) {
     if ptr.is_null() {
         return;
     }
-    // SAFETY: static AppKit appearance name constants.
-    let name = unsafe { if colors.dark { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua } };
-    let appearance = NSAppearance::appearanceNamed(name);
     // SAFETY: `ns_window()` is the live `NSWindow` owned by tao on the main thread.
     let ns_window = unsafe { &*ptr };
-    ns_window.setAppearance(appearance.as_deref());
+    ns_window.setAppearance(appearance(colors.dark).as_deref());
 }
 
 pub fn configure_builder(builder: WebViewBuilder<'_>, options: EngineOptions) -> WebViewBuilder<'_> {
@@ -274,6 +466,93 @@ pub fn stop_loading(view: &WebView) {
     unsafe { view.webview().stopLoading() };
 }
 
+/// What a view shows, as a PNG file. One that is not `sharp` is as small as the card of a tab.
+pub fn take_picture(view: &WebView, sharp: bool, done: PictureDone) {
+    let done = Cell::new(Some(done));
+    let block = RcBlock::new(move |picture: *mut NSImage, _error: *mut NSError| {
+        let Some(done) = done.take() else { return };
+        // SAFETY: the engine passes a live picture, or null and an error.
+        let pixels = unsafe { picture.as_ref() }.and_then(NSImage::TIFFRepresentation);
+        let drawn = pixels.and_then(|tiff| NSBitmapImageRep::imageRepWithData(&tiff));
+        // SAFETY: no properties, so none has a wrong type.
+        let png = drawn.and_then(|rep| unsafe {
+            rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+        });
+        done(png.map(|file| file.to_vec()));
+    });
+    let small = (!sharp).then(|| {
+        // SAFETY: a new object, on the main thread.
+        let config = unsafe { WKSnapshotConfiguration::new(objc2::MainThreadMarker::new_unchecked()) };
+        // SAFETY: as above; the engine reads the number.
+        unsafe { config.setSnapshotWidth(Some(&NSNumber::new_u32(crate::pictures::CARD.0))) };
+        config
+    });
+    // SAFETY: a live view, on the main thread; the engine copies the block.
+    unsafe { view.webview().takeSnapshotWithConfiguration_completionHandler(small.as_deref(), &block) };
+}
+
+/// Run a script that only reads, in a world of its own.
+pub fn read_page(view: &WebView, script: &'static str, done: PageText) {
+    let done = Cell::new(Some(done));
+    let block = RcBlock::new(move |answer: *mut AnyObject, _error: *mut NSError| {
+        let Some(done) = done.take() else { return };
+        // SAFETY: the engine passes a live object, or null and an error.
+        let answer = unsafe { answer.as_ref() }.and_then(|a| a.downcast_ref::<NSString>());
+        done(answer.map(NSString::to_string));
+    });
+    // SAFETY: a live view, on the main thread; the engine copies the block.
+    unsafe {
+        let world = WKContentWorld::worldWithName(&NSString::from_str(super::OWN_WORLD), MainThreadMarker::new_unchecked());
+        view.webview().evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+            &NSString::from_str(script),
+            None,
+            &world,
+            Some(&block),
+        );
+    }
+}
+
+/// The files of the page as WebKit has them in its memory. It only gives all of them at once.
+pub fn page_files(view: &WebView, _urls: Vec<String>, _again: usize, done: FilesDone) -> Enough {
+    let done = Rc::new(Cell::new(Some(done)));
+    let enough = Rc::clone(&done);
+    let block = RcBlock::new(move |archive: *mut NSData, _error: *mut NSError| {
+        let Some(done) = done.take() else { return };
+        // SAFETY: the engine passes a live object, or null and an error.
+        let archive = unsafe { archive.as_ref() };
+        done(PageFiles::Files(archive.map(files_of_archive).unwrap_or_default()));
+    });
+    // SAFETY: a live view, on the main thread; the engine copies the block.
+    unsafe { view.webview().createWebArchiveDataWithCompletionHandler(&block) };
+    Box::new(move || {
+        if let Some(done) = enough.take() {
+            done(PageFiles::none());
+        }
+    })
+}
+
+/// The files in a web archive, which is a property list.
+fn files_of_archive(archive: &NSData) -> Vec<(String, Vec<u8>)> {
+    // SAFETY: no format is asked for.
+    let list = unsafe {
+        NSPropertyListSerialization::propertyListWithData_options_format_error(archive, NSPropertyListMutabilityOptions::Immutable, std::ptr::null_mut())
+    };
+    let Ok(list) = list else { return Vec::new() };
+    let value = |list: &AnyObject, key: &str| {
+        list.downcast_ref::<NSDictionary>().and_then(|d| d.objectForKey(&NSString::from_str(key)))
+    };
+    let Some(files) = value(&list, "WebSubresources") else { return Vec::new() };
+    let Some(files) = files.downcast_ref::<NSArray>() else { return Vec::new() };
+    files
+        .iter()
+        .filter_map(|file| {
+            let url = value(&file, "WebResourceURL")?.downcast_ref::<NSString>()?.to_string();
+            let bytes = value(&file, "WebResourceData")?.downcast_ref::<NSData>()?.to_vec();
+            Some((url, bytes))
+        })
+        .collect()
+}
+
 /// The tab closed or went to sleep.
 pub fn let_go(view: WebView) {
     drop(view);
@@ -293,6 +572,13 @@ pub fn edit(_view: &WebView, _command: &str) -> bool {
 
 pub fn copy_text(_window: &Window, text: &str) -> bool {
     write_text(text)
+}
+
+/// As [`copy_text`], with the mark that password managers use (nspasteboard.org): the clipboard
+/// history of the system and of other programs leaves it out.
+pub fn copy_secret(_window: &Window, text: &str) -> bool {
+    let mark = NSString::from_str("org.nspasteboard.ConcealedType");
+    write_text(text) && NSPasteboard::generalPasteboard().setString_forType(&NSString::new(), &mark)
 }
 
 /// Empty the clipboard if it still holds `text`.
@@ -388,20 +674,15 @@ unsafe extern "C-unwind" fn copy_image_address(view: &WryWebView, _: Sel, _sende
     unsafe { view.evaluateJavaScript_completionHandler(&script, Some(&done)) };
 }
 
-pub fn show_context_menu(menu: &muda::Menu, window: &Window, position: LogicalPosition<f64>) {
-    use muda::ContextMenu;
-    // SAFETY: `ns_view` is the live content view of our tao window.
-    unsafe {
-        menu.show_context_menu_for_nsview(window.ns_view() as _, Some(position.into()));
-    }
-}
-
 pub fn set_background(_view: &WebView, _background: bool, _can_suspend: bool) {
     // WKWebView throttles hidden views automatically.
 }
 
 /// Not needed: see [`DRAWS_WHEN_MINIMIZED`].
 pub fn set_drawn(_view: &WebView, _drawn: bool) {}
+
+/// Not needed: see [`DRAWS_WHEN_MINIMIZED`].
+pub fn trim_working_set() {}
 
 pub fn raise(_view: &WebView) {}
 
@@ -518,9 +799,76 @@ impl Drop for PowerWatch {
     }
 }
 
-/// Default to dark theme preference on macOS.
+/// The mode of the system. It has a name only while it is dark.
 pub fn system_prefers_dark() -> bool {
-    true
+    NSUserDefaults::standardUserDefaults()
+        .stringForKey(&NSString::from_str("AppleInterfaceStyle"))
+        .is_some_and(|style| style.to_string().eq_ignore_ascii_case("dark"))
+}
+
+type ThemeCallback = Rc<dyn Fn()>;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFNotificationCenterGetDistributedCenter() -> *mut c_void;
+    fn CFNotificationCenterAddObserver(
+        center: *mut c_void,
+        observer: *const c_void,
+        callback: extern "C" fn(*mut c_void, *mut c_void, *const c_void, *const c_void, *const c_void),
+        name: *const c_void,
+        object: *const c_void,
+        suspension: isize,
+    );
+    fn CFNotificationCenterRemoveEveryObserver(center: *mut c_void, observer: *const c_void);
+}
+
+/// Tells when the system goes from light to dark, or back, while it lives.
+pub struct ThemeWatch {
+    /// Its address is the name of the observer; the box must not move.
+    on_change: Box<ThemeCallback>,
+}
+
+impl ThemeWatch {
+    pub fn start(on_change: Rc<dyn Fn()>) -> Self {
+        extern "C" fn changed(
+            _center: *mut c_void,
+            observer: *mut c_void,
+            _name: *const c_void,
+            _object: *const c_void,
+            _info: *const c_void,
+        ) {
+            // SAFETY: the box of the watch, which takes the observer back before it goes away. Both
+            // happen on the main thread, whose run loop makes this call.
+            let on_change = unsafe { &*observer.cast::<ThemeCallback>() };
+            on_change();
+        }
+        const DELIVER_IMMEDIATELY: isize = 4;
+        let watch = Self { on_change: Box::new(on_change) };
+        let name = NSString::from_str("AppleInterfaceThemeChangedNotification");
+        // SAFETY: an NSString is a CFString, and the center copies it.
+        unsafe {
+            CFNotificationCenterAddObserver(
+                CFNotificationCenterGetDistributedCenter(),
+                watch.observer(),
+                changed,
+                Retained::as_ptr(&name).cast(),
+                std::ptr::null(),
+                DELIVER_IMMEDIATELY,
+            );
+        }
+        watch
+    }
+
+    fn observer(&self) -> *const c_void {
+        std::ptr::from_ref(&*self.on_change).cast()
+    }
+}
+
+impl Drop for ThemeWatch {
+    fn drop(&mut self) {
+        // SAFETY: the observer that `start` added.
+        unsafe { CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDistributedCenter(), self.observer()) };
+    }
 }
 
 /// Open the system folder panel. It stays above every window, so it needs none of ours.
@@ -572,11 +920,32 @@ pub fn pick_save_file_off_thread(
     None
 }
 
-pub fn complete_blob_download(_token: u64, _chosen_path: Option<PathBuf>) {}
+/// What the web process of the page takes, as the Activity Monitor counts it. WebKit has the number of
+/// that process under a name that is not in its public headers, so it is asked for it first.
+pub fn tab_memory(view: &WebView, _ours: bool, done: MemoryDone) {
+    let web = view.webview();
+    let number = objc2::sel!(_webProcessIdentifier);
+    // SAFETY: a live view, on the main thread, which says that it has this method. It returns a `pid_t`.
+    let process: libc::pid_t = unsafe {
+        let known: bool = objc2::msg_send![&*web, respondsToSelector: number];
+        if known { objc2::msg_send![&*web, _webProcessIdentifier] } else { 0 }
+    };
+    done(footprint_mb(process).map(|mb| PageMemory { mb, shared: false }));
+}
 
-/// On-demand per-tab renderer memory estimate in MiB (not exposed by WKWebView).
-pub fn tab_memory_mb(_view: &WebView) -> Option<f32> {
-    None
+fn footprint_mb(process: libc::pid_t) -> Option<f32> {
+    if process <= 0 {
+        return None;
+    }
+    // SAFETY: plain numbers, for which zero is a value. The call fills the structure of this version.
+    let used = unsafe {
+        let mut used: libc::rusage_info_v0 = std::mem::zeroed();
+        if libc::proc_pid_rusage(process, libc::RUSAGE_INFO_V0, (&raw mut used).cast()) != 0 {
+            return None;
+        }
+        used.ri_phys_footprint
+    };
+    (used > 0).then_some((used as f64 / 1_048_576.0) as f32)
 }
 
 // ---------------------------------------------------------------------------
@@ -828,6 +1197,11 @@ fn start_filter_load(state: SharedState, rules: NativeFilter, wanted: String) {
     RuleLoad { state, store, rules, wanted, lists: Vec::new(), left: Vec::new() }.look_up();
 }
 
+/// `wry` goes on answering, except for a link that the person wants in a tab of its own.
+pub fn decide_navigation(view: &WebView, _may_load: Rc<dyn Fn(&str) -> bool>, signal: Rc<dyn Fn(TabSignal)>) {
+    super::macos_loads::watch_links(&view.webview(), signal);
+}
+
 pub struct Engine {
     filter: SharedState,
     rules: NativeFilterFn,
@@ -835,7 +1209,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(chrome: &WebView, _paths: &Paths, _downloads: DownloadHooks, rules: NativeFilterFn) -> Self {
-        super::macos_loads::report_failures(chrome);
+        super::macos_loads::extend_delegate(chrome);
         Self { filter: Rc::default(), rules }
     }
 
@@ -852,8 +1226,14 @@ impl Engine {
         start_filter_load(Rc::clone(&self.filter), rules, wanted);
     }
 
-    /// No-op on macOS (window signals come from tao / JS shortcut listeners).
+    /// Stop a download of the engine. `wry` has no way to do it.
+    pub fn cancel_download(&self, id: u64) {
+        super::macos_loads::cancel_download(id);
+    }
+
+    /// The keys come from the window: see [`install_window_hooks`].
     pub fn set_window_signal_handler(&self, _handler: Rc<dyn Fn(WindowEventSignal)>) {}
+    pub fn watch_keys(&self, _view: &WebView) {}
 
     /// WebKit's menu is the system's own on macOS.
     pub fn attach_menu(&self, _view: &WebView, _signal: Rc<dyn Fn(TabSignal)>) {}
@@ -862,6 +1242,9 @@ impl Engine {
         extend_page_menu(Rc::clone(&hooks.text));
         let wv = view.webview();
         let wk_ref: &WKWebView = &wv;
+        // A page opens windows only after a click or a key. On macOS WebKit asks the program for that.
+        // SAFETY: called on the main thread on a live WKWebView, whose preferences these are.
+        unsafe { wk_ref.configuration().preferences().setJavaScriptCanOpenWindowsAutomatically(false) };
         super::macos_loads::watch(wk_ref, &hooks);
         let manager = view.manager();
         let initial_url = MacFilterState::current_url(wk_ref);
@@ -904,12 +1287,88 @@ impl Engine {
 
     pub fn set_muted(&self, _view: &WebView, _muted: bool) {}
 
-    /// WKWebView only offers "clear everything" through wry.
+    /// Not through `wry`, which clears everything since the first day and doesn't wait for the end.
     pub fn clear_data(&self, chrome: &WebView, kinds: ClearKinds, done: Box<dyn FnOnce(bool) + Send>) {
-        if !kinds.cache && !kinds.cookies {
-            done(true);
-            return;
+        let Some(main_thread) = MainThreadMarker::new() else { return done(false) };
+        // SAFETY: the store of a live web view, on the main thread.
+        let (store, all) = unsafe {
+            (chrome.webview().configuration().websiteDataStore(), WKWebsiteDataStore::allWebsiteDataTypes(main_thread))
+        };
+        let wanted: Vec<_> = all.to_vec().into_iter().filter(|kind| clears(&kind.to_string(), kinds)).collect();
+        if wanted.is_empty() {
+            return done(true);
         }
-        done(chrome.clear_all_browsing_data().is_ok());
+        let since = NSDate::dateWithTimeIntervalSince1970(kinds.since_epoch_secs.unwrap_or(0) as f64);
+        let done = Cell::new(Some(done));
+        let gone = RcBlock::new(move || {
+            if let Some(done) = done.take() {
+                done(true);
+            }
+        });
+        // SAFETY: WebKit keeps the block until it has called it.
+        unsafe {
+            let wanted = NSSet::from_retained_slice(&wanted);
+            store.removeDataOfTypes_modifiedSince_completionHandler(&wanted, &since, &gone);
+        }
+    }
+}
+
+/// Whether a kind of data, by the name that WebKit gives it, is among what the person wants to clear.
+/// All that is no cache goes with the cookies: a site can know the person again by it.
+fn clears(kind: &str, kinds: ClearKinds) -> bool {
+    let is_cache = kind.ends_with("Cache") || kind.ends_with("ServiceWorkerRegistrations");
+    kinds.everything || if is_cache { kinds.cache } else { kinds.cookies }
+}
+
+/// WebKit keeps nothing of what is typed in forms.
+pub const TYPED_TEXT_FILE: Option<&str> = None;
+
+pub fn remember_forms(_view: &WebView, _on: bool) {}
+
+/// How much memory the computer still has. The system compresses memory long before it runs out and
+/// says itself when it gets tight: 1 is normal, 2 a warning and 4 critical.
+pub fn memory_pressure() -> Pressure {
+    let (mut level, mut size) = (0i32, size_of::<i32>());
+    // SAFETY: the name is a C string, and the size says how much fits in `level`.
+    let answer = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            (&raw mut level).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    match level {
+        2 if answer == 0 => Pressure::Low,
+        4 if answer == 0 => Pressure::VeryLow,
+        _ => Pressure::Fine,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_chosen_kinds_are_cleared() {
+        let kinds = ["DiskCache", "FetchCache", "ServiceWorkerRegistrations", "Cookies", "LocalStorage", "SomethingNew"]
+            .map(|kind| format!("WKWebsiteDataType{kind}"));
+        let cleared = |chosen| kinds.each_ref().map(|kind| clears(kind, chosen));
+        let cache = ClearKinds { cache: true, ..Default::default() };
+        let cookies = ClearKinds { cookies: true, ..Default::default() };
+        assert_eq!(cleared(cache), [true, true, true, false, false, false], "the person stays signed in");
+        assert_eq!(cleared(cookies), [false, false, false, true, true, true]);
+        assert_eq!(cleared(ClearKinds { history: true, forms: true, ..Default::default() }), [false; 6]);
+        assert_eq!(cleared(ClearKinds { everything: true, ..Default::default() }), [true; 6]);
+    }
+
+    #[test]
+    fn american_keys_by_number() {
+        let key = |code: u16| AMERICAN_KEYBOARD.chars().nth(code.into());
+        let found: String = [0, 11, 17, 18, 22, 29, 24, 27, 33, 43, 46, 47, 50].into_iter().filter_map(key).collect();
+        assert_eq!(found, "abt160=-[,m.`");
+        assert_eq!([10, 36, 48, 49].map(key), [Some(' '); 4]);
+        assert_eq!(key(51), None);
     }
 }

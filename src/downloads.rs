@@ -7,13 +7,16 @@
 //! the top bar popover and the Downloads page render. Finished downloads are
 //! also stored in SQLite (`storage.rs`) for the Downloads page history.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
+use crate::downloader::{SpeedTracker, part_path_for};
 use crate::storage::DownloadState;
 
 /// Session downloads kept in memory for the popover.
@@ -50,7 +53,8 @@ pub fn sanitize_file_name(name: &str) -> String {
         .filter(|&c| !is_direction_mark(c) && !(before.replace(c) == Some(LOST) && c == LOST))
         .map(|c| if c.is_control() || matches!(c, LOST | '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
         .collect();
-    out = out.trim().trim_end_matches(['.', ' ']).trim_start_matches('.').to_string();
+    // Windows drops the ones at the end, and a file that starts with a point is hidden elsewhere.
+    out = out.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
     let stem = out.split('.').next().unwrap_or("").to_ascii_lowercase();
     if RESERVED.contains(&stem.as_str()) {
         out = format!("_{out}");
@@ -214,6 +218,12 @@ pub fn is_taken(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
 }
 
+/// Whether a new download can't have this name: something has it, or a file still waits for it. That is
+/// one of another copy of the browser, or a whole one that another program held for too long.
+pub fn is_spoken_for(path: &Path) -> bool {
+    is_taken(path) || is_taken(&part_path_for(path))
+}
+
 /// Create a file that nobody has yet. Never writes through a link that is already there.
 /// `secret` keeps other people of this computer out of it.
 pub fn create_new(path: &Path, secret: bool) -> io::Result<File> {
@@ -259,14 +269,50 @@ pub fn prepare_folder(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether a file runs something when it is opened. SmartScreen knows these by their reputation.
+pub fn is_program(name: &str) -> bool {
+    const KINDS: [&str; 34] = [
+        "appinstaller", "application", "appx", "appxbundle", "bat", "cmd", "com", "cpl", "dll", "exe", "hta", "img",
+        "iso", "jar", "js", "jse", "lnk", "msc", "msi", "msix", "msixbundle", "msp", "pif", "ps1", "reg", "scf", "scr",
+        "url", "vbe", "vbs", "vhd", "vhdx", "wsf", "wsh",
+    ];
+    let kind = split_ext(name).1.trim_start_matches('.').to_ascii_lowercase();
+    KINDS.contains(&kind.as_str())
+}
+
+/// Whether a name can't be that of a web page. A page can have any ending, or none, but nobody wants
+/// one under the name of a program, a picture or a document.
+pub fn is_no_page(name: &str) -> bool {
+    is_program(name) || crate::stats::categorize_filename(name) != crate::stats::DownloadCategory::Other
+}
+
+/// Whether the web engine writes a file that it offers. It has the answer of the site already, and
+/// often the only one that there is. Ours asks again, which is worth it for a big file: that one can
+/// come in parts at once. What SmartScreen has to look at (`checked`) has to stay with the engine.
+pub fn engine_writes(url: &str, name: &str, total: Option<u64>, accelerated: bool, checked: bool) -> bool {
+    let from_site = url.starts_with("http://") || url.starts_with("https://");
+    let big = total.is_some_and(|total| total >= crate::downloader::MIN_MULTIPART_BYTES);
+    !(from_site && accelerated && big) || (checked && is_program(name))
+}
+
+/// Whether the engine has so much of a file already that another start would only take longer.
+pub fn is_ahead(has: u64, total: Option<u64>) -> bool {
+    total.is_none_or(|total| has.saturating_mul(4) >= total)
+}
+
+/// How the names of running downloads are compared: `A.pdf` and `a.pdf` are one file on Windows and macOS.
+fn name_key(path: &Path) -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) { path.to_string_lossy().to_lowercase().into() } else { path.to_path_buf() }
+}
+
 /// First free path for `file_name` in `dir`: `name.ext`, `name (1).ext`, ...
-/// `taken` covers files on disk; `reserved` covers downloads still running.
+/// `taken` covers files on disk; `reserved` covers downloads still running, by their [`name_key`].
 pub fn unique_path(dir: &Path, file_name: &str, taken: impl Fn(&Path) -> bool, reserved: &HashSet<PathBuf>) -> PathBuf {
     let name = sanitize_file_name(file_name);
     let (base, ext) = split_ext(&name);
     let mut candidate = dir.join(&name);
     let mut n = 1;
-    while taken(&candidate) || reserved.contains(&candidate) {
+    while taken(&candidate) || reserved.contains(&name_key(&candidate)) {
         candidate = dir.join(format!("{base} ({n}){ext}"));
         n += 1;
         if n > 10_000 {
@@ -295,8 +341,10 @@ pub struct DownloadItem {
     pub segments: u8,
     pub accelerated: bool,
     pub open_when_done: bool,
-    /// Only downloads run by our own engine can be paused; the web engine offers no pause.
+    /// The web engine of Linux and macOS offers no pause.
     pub can_pause: bool,
+    /// The file is whole, but SmartScreen doesn't know it or gave no answer: the person decides.
+    pub asks: bool,
     pub error: Option<String>,
 }
 
@@ -304,28 +352,57 @@ pub struct DownloadItem {
 #[derive(Debug, Default)]
 pub struct Downloads {
     items: Vec<DownloadItem>,
-    next_id: u64,
-    reserved: HashSet<PathBuf>,
+    /// How fast the downloads of the web engine go: it doesn't say.
+    speeds: HashMap<u64, SpeedTracker>,
+}
+
+/// The windows share the engine's downloads: no two have the same id.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// The names of running downloads, by their [`name_key`]. The windows live on one thread and save to
+    /// the same folders, so one of them never takes the file of another.
+    static RESERVED_NAMES: RefCell<HashSet<PathBuf>> = RefCell::default();
+}
+
+pub fn is_running(d: &DownloadItem) -> bool {
+    matches!(d.state, DownloadState::InProgress | DownloadState::Paused)
+}
+
+fn release(path: &Path) {
+    RESERVED_NAMES.with_borrow_mut(|names| names.remove(&name_key(path)));
+}
+
+/// The path that a person chose, or the next free one when another download writes to it, or when a
+/// whole file waits there for its name. The dialog knows of neither.
+fn beside_others(path: PathBuf) -> PathBuf {
+    RESERVED_NAMES.with_borrow(|names| {
+        if !names.contains(&name_key(&path)) && !is_taken(&part_path_for(&path)) {
+            return path;
+        }
+        let (dir, name) = (path.parent().unwrap_or(Path::new("")), path.file_name().unwrap_or_default());
+        unique_path(dir, &name.to_string_lossy(), is_spoken_for, names)
+    })
 }
 
 impl Downloads {
     pub fn new() -> Self {
-        Self { items: Vec::new(), next_id: 1, reserved: HashSet::new() }
+        Self::default()
     }
 
     /// Register a new download and choose where it is saved.
     pub fn start(&mut self, url: &str, dir: &Path, suggested: &str, taken: impl Fn(&Path) -> bool) -> (u64, PathBuf) {
         let name = if suggested.trim().is_empty() { file_name_from_url(url) } else { sanitize_file_name(suggested) };
-        let path = unique_path(dir, &name, taken, &self.reserved);
-        let id = self.start_at(url, path.clone(), None, false);
-        (id, path)
+        let path = RESERVED_NAMES.with_borrow(|names| unique_path(dir, &name, taken, names));
+        self.start_at(url, path, None, false)
     }
 
-    /// Register a new download at an explicit destination path (e.g. chosen via Save As).
-    pub fn start_at(&mut self, url: &str, path: PathBuf, total: Option<u64>, accelerated: bool) -> u64 {
-        self.reserved.insert(path.clone());
-        let id = self.next_id;
-        self.next_id += 1;
+    /// Register a new download at a path that somebody chose. Returns where it really goes: to the next
+    /// free name while another download has that one.
+    pub fn start_at(&mut self, url: &str, path: PathBuf, total: Option<u64>, accelerated: bool) -> (u64, PathBuf) {
+        let path = beside_others(path);
+        RESERVED_NAMES.with_borrow_mut(|names| names.insert(name_key(&path)));
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let file_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -338,7 +415,7 @@ impl Downloads {
                 db_id: None,
                 url: url.to_string(),
                 file_name,
-                path,
+                path: path.clone(),
                 received: 0,
                 total: total.filter(|t| *t > 0),
                 state: DownloadState::InProgress,
@@ -348,17 +425,25 @@ impl Downloads {
                 accelerated,
                 open_when_done: false,
                 can_pause: false,
+                asks: false,
                 error: None,
             },
         );
-        self.items.truncate(MAX_SESSION_ITEMS);
-        id
+        // The list forgets the oldest that are over. One that runs stays: without a place here it was
+        // stopped, and a site can start more than that at once.
+        let mut room = MAX_SESSION_ITEMS.saturating_sub(self.active_count());
+        self.items.retain(|d| {
+            let (runs, fits) = (is_running(d), room > 0);
+            room = room.saturating_sub(usize::from(!runs));
+            runs || fits
+        });
+        (id, path)
     }
 
     /// Reserve a unique path in `dir` without overwriting existing or active downloads.
     pub fn reserve_unique_path(&self, dir: &Path, suggested: &str, url: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
         let name = if suggested.trim().is_empty() { file_name_from_url(url) } else { sanitize_file_name(suggested) };
-        unique_path(dir, &name, taken, &self.reserved)
+        RESERVED_NAMES.with_borrow(|names| unique_path(dir, &name, taken, names))
     }
 
     pub fn get(&self, id: u64) -> Option<&DownloadItem> {
@@ -371,18 +456,27 @@ impl Downloads {
         }
     }
 
-    ///
     /// Returns `false` once the download is no longer wanted, so that whoever is transferring it stops.
     pub fn progress(&mut self, id: u64, received: u64, total: Option<u64>) -> bool {
-        let Some(d) = self.items.iter_mut().find(|d| d.id == id && d.state == DownloadState::InProgress) else {
+        let running = |d: &DownloadItem| matches!(d.state, DownloadState::InProgress | DownloadState::Paused);
+        let Some(d) = self.items.iter_mut().find(|d| d.id == id && running(d)) else {
             return false;
         };
         d.received = received;
         d.total = total.filter(|t| *t > 0);
+        let speed = self.speeds.entry(id).or_insert_with(SpeedTracker::new);
+        (d.speed_bps, d.eta_secs) = speed.sample(received, d.total, d.state == DownloadState::Paused);
         true
     }
 
-    /// Mark a download as run by our own engine, which can pause and resume it.
+    /// The person has to say whether to keep the file of `id`.
+    pub fn ask(&mut self, id: u64) {
+        if let Some(d) = self.items.iter_mut().find(|d| d.id == id && d.state == DownloadState::InProgress) {
+            (d.asks, d.can_pause, d.speed_bps, d.eta_secs) = (true, false, 0, None);
+        }
+    }
+
+    /// Mark a download as one that can be paused and resumed.
     pub fn allow_pause(&mut self, id: u64) {
         if let Some(d) = self.items.iter_mut().find(|d| d.id == id) {
             d.can_pause = true;
@@ -464,9 +558,12 @@ impl Downloads {
 
     /// Mark an active/paused download as cancelled and release its reserved path.
     pub fn cancel(&mut self, id: u64) -> Option<&DownloadItem> {
-        let item = self.items.iter_mut().find(|d| d.id == id)?;
-        self.reserved.remove(&item.path);
+        // The button can be pressed just as the file is finished.
+        let item = self.items.iter_mut().find(|d| d.id == id && is_running(d))?;
+        release(&item.path);
+        self.speeds.remove(&id);
         item.state = DownloadState::Cancelled;
+        item.asks = false;
         item.speed_bps = 0;
         item.eta_secs = None;
         item.open_when_done = false;
@@ -477,7 +574,12 @@ impl Downloads {
     /// Mark a download as done. Returns the finished item.
     pub fn finish(&mut self, id: u64, success: bool, final_path: Option<PathBuf>) -> Option<&DownloadItem> {
         let item = self.items.iter_mut().find(|d| d.id == id)?;
-        self.reserved.remove(&item.path);
+        // The engine tells the end of a cancelled one too, and another may have its name by then.
+        if is_running(item) {
+            release(&item.path);
+        }
+        self.speeds.remove(&id);
+        item.asks = false;
         item.speed_bps = 0;
         item.eta_secs = None;
         let path = final_path.as_ref().unwrap_or(&item.path);
@@ -722,6 +824,59 @@ mod tests {
     }
 
     #[test]
+    fn who_writes_a_file() {
+        let small = Some(304 * 1024);
+        let big = Some(80 * 1024 * 1024);
+        let writes = |url, name, total, checked| engine_writes(url, name, total, true, checked);
+        assert!(writes("https://a.test/a.exe", "a.exe", small, false), "one request is enough for it");
+        assert!(writes("https://a.test/a.zip", "a.zip", None, false), "without a size it can't come in parts");
+        assert!(writes("blob:https://a.test/1", "a.zip", big, false), "only the page has it");
+        assert!(!writes("https://a.test/a.exe", "a.exe", big, false));
+        assert!(writes("https://a.test/a.exe", "a.exe", big, true), "SmartScreen looks at it");
+        assert!(!writes("https://a.test/a.mp4", "a.mp4", big, true));
+        assert!(engine_writes("https://a.test/a.mp4", "a.mp4", big, false, false), "parts are turned off");
+        assert!(!is_ahead(0, big) && !is_ahead(19 << 20, big) && is_ahead(20 << 20, big));
+    }
+
+    #[test]
+    fn kinds_of_files() {
+        for name in ["WaveTaskbar (1).exe", "setup.MSI", "a.tar.ps1", "x.lnk"] {
+            assert!(is_program(name) && is_no_page(name), "{name}");
+        }
+        for name in ["report.pdf", "photo.JPG", "a.tar.gz", "notes.txt"] {
+            assert!(!is_program(name) && is_no_page(name), "{name}");
+        }
+        for name in ["index.html", "download.php", "article", "exe", "page.aspx"] {
+            assert!(!is_program(name) && !is_no_page(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_engine_says_no_speed_and_a_paused_download_goes_on() {
+        let mut d = Downloads::new();
+        let (id, _) = d.start("https://x.com/a.exe", Path::new("/dl"), "a.exe", |_| false);
+        d.allow_pause(id);
+        assert!(d.progress(id, 0, Some(9_000_000)));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(d.progress(id, 3_000_000, Some(9_000_000)));
+        let item = d.get(id).unwrap();
+        assert!(item.speed_bps > 0 && item.eta_secs.is_some());
+        assert!(d.set_paused(id, true));
+        assert!(d.progress(id, 3_000_100, Some(9_000_000)), "a pause is no reason to stop");
+        assert_eq!((d.get(id).unwrap().speed_bps, d.get(id).unwrap().state), (0, DownloadState::Paused));
+        assert!(d.set_paused(id, false));
+
+        d.ask(id);
+        let item = d.get(id).unwrap();
+        assert!(item.asks && !item.can_pause && item.state == DownloadState::InProgress);
+        d.finish(id, true, None);
+        assert!(!d.get(id).unwrap().asks, "SmartScreen answered meanwhile");
+        d.ask(id);
+        assert!(!d.get(id).unwrap().asks);
+        assert!(!d.progress(id, 1, None));
+    }
+
+    #[test]
     fn names_from_urls() {
         assert_eq!(file_name_from_url("https://a.com/files/report%202024.pdf?x=1"), "report 2024.pdf");
         assert_eq!(file_name_from_url("https://a.com/r%E9sum%e9.pdf"), "résumé.pdf", "Latin-1");
@@ -784,12 +939,24 @@ mod tests {
             d.finish(id, true, None);
         }
         assert_eq!(d.items().len(), MAX_SESSION_ITEMS);
+        // A page that starts more at once than the list has places for: none of them stops.
+        let running: Vec<u64> =
+            (0..MAX_SESSION_ITEMS + 5).map(|_| d.start("https://x.com/a.jpg", Path::new("/dl"), "a.jpg", |_| false).0).collect();
+        assert!(running.iter().all(|&id| d.progress(id, 1, None)));
+        assert_eq!(d.items().len(), running.len(), "what is over makes room");
+        for id in running {
+            d.cancel(id);
+        }
+        d.start("https://x.com/b.jpg", Path::new("/dl"), "b.jpg", |_| false);
+        assert_eq!((d.items().len(), d.items()[0].file_name.as_str()), (MAX_SESSION_ITEMS, "b.jpg"));
+        let left = d.items()[0].id;
+        d.cancel(left);
     }
 
     #[test]
     fn pause_resume_cancel_and_detailed_progress() {
         let mut d = Downloads::new();
-        let id = d.start_at("https://x.com/game.iso", PathBuf::from("/dl/game.iso"), Some(10_000), true);
+        let (id, _) = d.start_at("https://x.com/game.iso", PathBuf::from("/dl/game.iso"), Some(10_000), true);
         assert!(d.get(id).unwrap().accelerated);
         assert_eq!(d.active_count(), 1);
 
@@ -820,7 +987,7 @@ mod tests {
     #[test]
     fn open_when_done_and_error_respect_download_state() {
         let mut d = Downloads::new();
-        let id = d.start_at("https://x.com/app.exe", PathBuf::from("/dl/app.exe"), Some(100), false);
+        let (id, _) = d.start_at("https://x.com/app.exe", PathBuf::from("/dl/app.exe"), Some(100), false);
         assert!(!d.get(id).unwrap().open_when_done);
         assert_eq!(d.toggle_open_when_done(id), Some(true));
         assert!(d.get(id).unwrap().open_when_done);
@@ -842,7 +1009,7 @@ mod tests {
         assert!(!d.take_open_when_done(id));
 
         // Failed download clears open_when_done, stores error, and rejects toggles.
-        let fail_id = d.start_at("https://x.com/bad.exe", PathBuf::from("/dl/bad.exe"), Some(50), false);
+        let (fail_id, _) = d.start_at("https://x.com/bad.exe", PathBuf::from("/dl/bad.exe"), Some(50), false);
         assert_eq!(d.toggle_open_when_done(fail_id), Some(true));
         d.finish(fail_id, false, None);
         d.set_error(fail_id, Some("HTTP status 404".into()));
@@ -852,7 +1019,7 @@ mod tests {
         assert_eq!(d.toggle_open_when_done(fail_id), None);
 
         // Cancelled download clears open_when_done and error, and rejects toggles.
-        let cancel_id = d.start_at("https://x.com/c.exe", PathBuf::from("/dl/c.exe"), Some(50), false);
+        let (cancel_id, _) = d.start_at("https://x.com/c.exe", PathBuf::from("/dl/c.exe"), Some(50), false);
         assert_eq!(d.toggle_open_when_done(cancel_id), Some(true));
         d.set_error(cancel_id, Some("temp".into()));
         d.cancel(cancel_id);
@@ -860,6 +1027,63 @@ mod tests {
         assert!(!cancelled.open_when_done);
         assert_eq!(cancelled.error, None);
         assert_eq!(d.toggle_open_when_done(cancel_id), None);
+    }
+
+    #[test]
+    fn a_finished_file_cannot_be_cancelled_any_more() {
+        let mut d = Downloads::new();
+        let (id, path) = d.start("https://x.com/a.zip", Path::new("/dl"), "a.zip", |_| false);
+        d.finish(id, true, None);
+        assert!(d.cancel(id).is_none(), "the click came a moment late");
+        assert_eq!((d.get(id).unwrap().state, &d.get(id).unwrap().path), (DownloadState::Completed, &path));
+    }
+
+    #[test]
+    fn two_windows_never_give_the_same_id() {
+        let (mut a, mut b) = (Downloads::new(), Downloads::new());
+        let mut ids: Vec<u64> = (0..4).map(|n| if n % 2 == 0 { &mut a } else { &mut b }.start_at("https://x.com/", "/dl/a".into(), None, false).0).collect();
+        ids.dedup();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 4);
+    }
+
+    #[test]
+    fn two_windows_never_write_to_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = |name: &str| dir.path().join(name);
+        let (mut a, mut b) = (Downloads::new(), Downloads::new());
+        let start = |d: &mut Downloads| d.start("https://a.test/setup.exe", dir.path(), "setup.exe", is_spoken_for);
+        let (first, path) = start(&mut a);
+        assert_eq!(path, named("setup.exe"));
+        assert_eq!(start(&mut b).1, named("setup (1).exe"), "nothing is on the disk yet");
+        assert_eq!(b.reserve_unique_path(dir.path(), "setup.exe", "", is_spoken_for), named("setup (2).exe"));
+        let chosen = |d: &mut Downloads, name: &str| {
+            let (id, path) = d.start_at("https://a.test/", named(name), None, false);
+            d.cancel(id);
+            path
+        };
+        assert_eq!(chosen(&mut b, "setup.exe"), named("setup (2).exe"), "chosen in the dialog");
+        assert_eq!(chosen(&mut b, "other.exe"), named("other.exe"));
+        a.cancel(first);
+        let (again, path) = start(&mut b);
+        assert_eq!(path, named("setup.exe"), "it is free again");
+        a.finish(first, false, None);
+        assert_eq!(chosen(&mut a, "setup.exe"), named("setup (2).exe"), "the end of the old one comes late");
+        b.finish(again, false, None);
+        assert_eq!(chosen(&mut a, "setup.exe"), named("setup.exe"));
+        let close = |d: &mut Downloads| {
+            let running: Vec<u64> = d.items().iter().filter(|d| is_running(d)).map(|d| d.id).collect();
+            running.into_iter().for_each(|id| assert!(d.finish(id, false, None).is_some()));
+        };
+        close(&mut b);
+        assert_eq!(start(&mut a).1, named("setup.exe"), "that window closed");
+        close(&mut a);
+        // A whole file that could not get its name is never replaced by the next one.
+        std::fs::write(named("setup.exe.gwpart"), "whole").unwrap();
+        assert_eq!(start(&mut a).1, named("setup (1).exe"));
+        assert_eq!(chosen(&mut b, "setup.exe"), named("setup (2).exe"), "the dialog doesn't show it");
+        close(&mut a);
     }
 
     #[test]
@@ -879,7 +1103,7 @@ mod tests {
     fn only_our_own_engine_offers_pause() {
         let mut d = Downloads::new();
         let (native, _) = d.start("https://a.test/f.bin", Path::new("/tmp"), "f.bin", |_| false);
-        let own = d.start_at("https://a.test/g.bin", PathBuf::from("/tmp/g.bin"), None, true);
+        let (own, _) = d.start_at("https://a.test/g.bin", PathBuf::from("/tmp/g.bin"), None, true);
         d.allow_pause(own);
         assert!(!d.get(native).unwrap().can_pause);
         assert!(d.get(own).unwrap().can_pause);

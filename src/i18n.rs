@@ -3,7 +3,8 @@
 //! All UI strings live in `ui/locales/<lang>.json` (nested objects, dot-path
 //! keys). The JSON is embedded in the binary. Web UIs receive it through the
 //! generated `/i18n.js` script; native strings (the tab context menu) use
-//! [`t`]. The `{app}` placeholder is replaced with [`branding::APP_NAME`].
+//! [`t`]. The `{app}` placeholder is replaced with [`branding::APP_NAME`], and `{ctrl}` with the
+//! name of that key on this system ([`platform::COMMAND_KEY`](crate::platform::COMMAND_KEY)).
 //!
 //! Adding a language = adding `ui/locales/<lang>.json`, one line in [`LOCALES`] and
 //! one in `build.rs`. No UI code changes; the tests then check it against English.
@@ -44,7 +45,7 @@ pub fn normalize_language(lang: &str) -> &'static str {
 }
 
 fn parse(json: &str) -> Value {
-    let text = json.replace("{app}", branding::APP_NAME);
+    let text = json.replace("{app}", branding::APP_NAME).replace("{ctrl}", crate::platform::COMMAND_KEY);
     serde_json::from_str(&text).unwrap_or_else(|e| {
         tracing::error!("invalid locale file: {e}");
         Value::Object(Default::default())
@@ -118,6 +119,7 @@ pub fn meta_json(lang: &str) -> Value {
         "languages": langs,
         "platform": std::env::consts::OS,
         "fromStore": branding::FROM_STORE,
+        "keys": crate::keys::labels(lang),
         // Engine URLs of internal pages, for links between them.
         "pages": {
             "newtab": InternalPage::NewTab.load_url(),
@@ -129,6 +131,7 @@ pub fn meta_json(lang: &str) -> Value {
             "error": InternalPage::Error.load_url(),
             "stats": InternalPage::Stats.load_url(),
             "passwords": InternalPage::Passwords.load_url(),
+            "timeMachine": InternalPage::TimeMachine.load_url(),
         },
     })
 }
@@ -148,6 +151,7 @@ enum PageBucket {
     NotFound,
     ErrorPage,
     Stats,
+    TimeMachine,
     Full,
 }
 
@@ -165,6 +169,7 @@ impl PageBucket {
             Some(InternalPage::HttpsWarning) => Self::HttpsWarning,
             Some(InternalPage::Error) => Self::ErrorPage,
             Some(InternalPage::Stats) => Self::Stats,
+            Some(InternalPage::TimeMachine) => Self::TimeMachine,
             None => Self::NotFound,
             Some(InternalPage::Settings | InternalPage::NewTab) => Self::Full,
         }
@@ -173,7 +178,7 @@ impl PageBucket {
     fn namespaces(self) -> Option<&'static [&'static str]> {
         match self {
             Self::Chrome => Some(&["chrome", "newtab", "tabs", "contextMenu"]),
-            Self::Overlay => Some(&["chrome", "overlay", "tabs", "contextMenu", "loginPopup", "downloads"]),
+            Self::Overlay => Some(&["chrome", "overlay", "tabs", "contextMenu", "loginPopup", "downloads", "machine"]),
             Self::About => Some(&["about"]),
             Self::Welcome => Some(&["welcome", "settings"]),
             Self::History => Some(&["history", "pages"]),
@@ -185,6 +190,7 @@ impl PageBucket {
             Self::ErrorPage => Some(&["errorPage"]),
             // Sizes and speeds are written like the ones of the downloads.
             Self::Stats => Some(&["stats", "pages", "downloads"]),
+            Self::TimeMachine => Some(&["timeMachine", "machine", "pages", "downloads", "history"]),
             Self::Full => None,
         }
     }
@@ -282,7 +288,7 @@ mod tests {
     #[test]
     fn english_locale_parses_and_resolves_keys() {
         assert!(locale("en").is_object());
-        assert_eq!(t("en", "tabMenu.closeTab"), "Close Tab");
+        assert_eq!(t("en", "contextMenu.closeTab"), "Close tab");
         assert_eq!(t("en", "missing.key"), "missing.key");
         assert_eq!(t("ru", "missing.key"), "missing.key");
         assert_eq!(t("ru", "settings"), "settings", "a group is not a text");
@@ -367,7 +373,7 @@ mod tests {
 
     #[test]
     fn unknown_language_falls_back_to_english() {
-        assert_eq!(t("xx", "tabMenu.closeTab"), "Close Tab");
+        assert_eq!(t("xx", "contextMenu.closeTab"), "Close tab");
     }
 
     #[test]
@@ -384,7 +390,7 @@ mod tests {
                 "locale {code} must not hardcode the internal scheme"
             );
             assert!(script(code).contains(branding::APP_NAME));
-            assert!(!script(code).contains("{app}"));
+            assert!(!script(code).contains("{app}") && !script(code).contains("{ctrl}"));
         }
     }
 

@@ -14,6 +14,7 @@
 
   var range = "7d";
   var stats = null;
+  var isPrivate = false;
   var bars = []; // points on screen: { from, to, visits, blocked, searches }
   var tip = null;
 
@@ -300,7 +301,7 @@
   function hasActivity(s) {
     return (s.daily || []).length > 0 && [
       "pageVisits", "searches", "totalBlocked", "cosmeticHidden", "paramsStripped", "httpsUpgrades",
-      "tabsOpened", "tabsSlept", "energySaverSecs", "preloadHits", "downloadsCompleted",
+      "tabsOpened", "tabsSlept", "energySaverSecs", "downloadsCompleted",
     ].some(function (key) { return num(s[key]) > 0; });
   }
 
@@ -310,13 +311,13 @@
 
   function render() {
     renderResetButton();
-    if (!stats) return;
-    var s = stats;
+    if (!stats && !isPrivate) return;
+    var s = stats || {};
     document.querySelectorAll('input[name="stats-range"]').forEach(function (input) {
       input.checked = input.value === range;
     });
 
-    var any = hasActivity(s);
+    var any = !isPrivate && hasActivity(s);
     $("stats-report").hidden = !any;
     $("stats-none").hidden = any;
     if (!any) return;
@@ -357,7 +358,6 @@
     set("perf-tabs-slept", fmt(s.tabsSlept));
     set("perf-peak-tabs", fmt(s.peakTabs));
     set("perf-energy-time", fmtDuration(s.energySaverSecs));
-    set("perf-preload-hits", fmt(s.preloadHits));
     set("perf-live-ratio", MB.t("stats.liveTabsRatio", {
       awake: fmt(s.liveAwakeTabs),
       sleeping: fmt(s.liveSleepingTabs),
@@ -403,9 +403,10 @@
 
   $("stats-reset-btn").addEventListener("click", function () { toggleModal(true); });
   $("stats-reset-cancel").addEventListener("click", function () { toggleModal(false); });
-  modal.addEventListener("click", function (e) {
+  // Not with the second click of a double click, which opened the dialog.
+  modal.addEventListener("click", MB.single(function (e) {
     if (e.target === modal) toggleModal(false);
-  });
+  }));
   confirmBtn.addEventListener("click", function () {
     if (!armed) {
       armed = true;
@@ -425,7 +426,13 @@
   // ---------- Messages ----------
 
   L.initPage("stats", render, function (msg) {
-    if (msg.type === "statsData") {
+    if (msg.type === "state") {
+      isPrivate = !!msg.isPrivate;
+      $("stats-none").dataset.i18n = isPrivate ? "stats.private" : "stats.emptyPeriod";
+      $("stats-none").textContent = MB.t($("stats-none").dataset.i18n);
+      $("stats-range-group").hidden = $("stats-reset-btn").hidden = isPrivate;
+      render();
+    } else if (msg.type === "statsData") {
       stats = msg.stats || {};
       range = stats.range || range;
       render();

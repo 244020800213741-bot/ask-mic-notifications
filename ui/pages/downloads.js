@@ -21,6 +21,16 @@
     return item.state === "inProgress" || item.state === "paused";
   }
 
+  // The file is whole, but SmartScreen doesn't know it: the person decides.
+  function isUnsure(item) {
+    return item.state === "unsure";
+  }
+
+  // It runs in another window, which has its buttons.
+  function isElsewhere(item) {
+    return item.state === "elsewhere";
+  }
+
   function matches(item) {
     if (!text) return true;
     var q = text.toLowerCase();
@@ -32,13 +42,19 @@
   function facts(item) {
     switch (item.state) {
       case "inProgress":
-        return [L.downloadProgress(item), L.formatSpeed(item.speedBps), L.formatEta(item.etaSecs)];
+        return L.downloadMoves(item)
+          ? [L.downloadProgress(item), L.formatSpeed(item.speedBps), L.formatEta(item.etaSecs)]
+          : [L.downloadProgress(item), "", ""];
       case "paused":
         return [L.downloadProgress(item), MB.t("downloads.statePaused"), ""];
       case "completed":
         return [L.formatBytes(item.total || item.received), "", ""];
       case "failed":
         return [MB.t("downloads.stateFailed"), "", ""];
+      case "unsure":
+        return [L.formatBytes(item.received), "", ""];
+      case "elsewhere":
+        return [MB.t("downloads.elsewhere"), "", ""];
       default:
         return [MB.t("downloads.stateCancelled"), "", ""];
     }
@@ -72,10 +88,16 @@
   function actions(item, id) {
     var box = el("span", "row-actions file-actions");
     var add = function (icon, key, cmd) { box.appendChild(L.iconButton(icon, key, sender(cmd, id))); };
+    if (isElsewhere(item)) return box;
     if (item.state === "inProgress" && item.canPause) add("pause", "downloads.pause", "pauseDownload");
     if (item.state === "paused") add("play", "downloads.resume", "resumeDownload");
     if (isActive(item)) {
       add("close", "downloads.cancel", "cancelDownload");
+      return box;
+    }
+    if (isUnsure(item)) {
+      box.appendChild(L.button("btn", MB.t("downloads.keep"), sender("keepDownload", id)));
+      box.appendChild(L.button("btn ghost", MB.t("downloads.discard"), sender("cancelDownload", id)));
       return box;
     }
     if (item.state === "completed") {
@@ -84,7 +106,7 @@
     } else {
       add("retry", "downloads.retry", "retryDownload");
     }
-    box.appendChild(L.iconButton("close", "downloads.remove", function () {
+    box.appendChild(L.removeButton("downloads.remove", function () {
       MB.send({ cmd: "removeDownload", id: id });
       items = items.filter(function (d) { return d.id !== item.id; });
       render();
@@ -122,7 +144,9 @@
       entry.bar.appendChild(el("span"));
       texts.appendChild(entry.bar);
     } else if (item.state === "completed") {
-      node.addEventListener("dblclick", sender("openDownload", id));
+      node.addEventListener("dblclick", function (e) {
+        if (!e.target.closest("button, a")) MB.send({ cmd: "openDownload", id: id });
+      });
     }
 
     var detail = el("span", "row-line");
@@ -141,6 +165,7 @@
     texts.appendChild(detail);
     var reason = item.state === "failed" && typeof item.error === "string" ? item.error.trim() : "";
     if (reason) texts.appendChild(el("span", "row-error", reason));
+    if (isUnsure(item)) texts.appendChild(el("span", "row-ask", MB.t("downloads.unsure")));
     node.appendChild(texts);
     node.appendChild(actions(item, id));
     patch(entry);
@@ -148,7 +173,7 @@
   }
 
   function updateClear() {
-    clearList.hidden = !items.some(function (d) { return !isActive(d); });
+    clearList.hidden = !items.some(function (d) { return !isActive(d) && !isUnsure(d) && !isElsewhere(d); });
   }
 
   function render() {

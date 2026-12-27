@@ -22,6 +22,14 @@
     retry: '<path d="M13 8a5 5 0 1 1-1.6-3.7"/><path d="M12.2 2v2.9H9.3"/>',
     copy: '<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/>',
     check: '<path d="M3.2 8.4 6.5 11.7 12.8 4.6"/>',
+    search: '<circle cx="7" cy="7" r="4.25"/><path d="m10.2 10.2 3.3 3.3"/>',
+    pin: '<path d="M5.6 2.5h4.8M6.3 2.5v3.8L4.2 8.9h7.6L9.7 6.3V2.5M8 8.9v4.6"/>',
+    star: '<path d="m8 2.4 1.7 3.5 3.9.5-2.8 2.7.7 3.8L8 11.1l-3.5 1.8.7-3.8-2.8-2.7 3.9-.5Z"/>',
+    block: '<circle cx="8" cy="8" r="5.5"/><path d="m4.2 4.2 7.6 7.6"/>',
+    compare: '<path d="M8 2v12M5.5 4H3v8h2.5M10.5 4H13v8h-2.5"/>',
+    external: '<path d="M9 2.8h4.2V7M13 3 7.6 8.4M11.5 9.2v3a1 1 0 0 1-1 1H3.8a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1h3"/>',
+    export: '<path d="M8 2.5v7.6M4.9 7.2 8 10.3l3.1-3.1M2.8 13.3h10.4"/>',
+    clock: '<path d="M2.9 6.4a5.4 5.4 0 1 1-.2 2.7M2.6 3.3v3.2h3.2"/><path d="M8.1 5.2V8l2 1.3"/>',
     eye: '<path d="M1.8 8S4 3.8 8 3.8 14.2 8 14.2 8 12 12.2 8 12.2 1.8 8 1.8 8Z"/><circle cx="8" cy="8" r="1.8"/>',
     eyeOff: '<path d="M6.3 4.1A6.3 6.3 0 0 1 8 3.8C12 3.8 14.2 8 14.2 8a11 11 0 0 1-1.7 2.2M9.9 11.9a6 6 0 0 1-1.9.3C4 12.2 1.8 8 1.8 8a11 11 0 0 1 2.6-3M2.5 2.5l11 11"/>',
   };
@@ -53,10 +61,23 @@
 
   // Icon-only row button with an accessible name.
   function iconButton(name, titleKey, onClick) {
-    var b = button("row-action", null, onClick);
+    var b = button("row-action", null, MB.single(onClick));
     b.title = MB.t(titleKey);
     b.setAttribute("aria-label", b.title);
     b.appendChild(icon(name));
+    return b;
+  }
+
+  // The × of a row. Whoever uses the keyboard goes on from the row that takes its place.
+  function removeButton(titleKey, onRemove) {
+    var b = iconButton("close", titleKey, function (e) {
+      var rows = document.getElementsByClassName("list-row");
+      var at = Array.prototype.indexOf.call(rows, b.closest(".list-row"));
+      onRemove();
+      var next = e.detail === 0 && rows[Math.min(at, rows.length - 1)];
+      var buttons = next ? next.querySelectorAll(".row-action") : [];
+      if (buttons.length) buttons[buttons.length - 1].focus();
+    });
     return b;
   }
 
@@ -101,8 +122,16 @@
     return Math.max(0, Math.min(1, item.received / item.total));
   }
 
-  // "3.2 MB of 10 MB", or "3.2 MB" when the size is unknown.
+  // Whether bytes are coming: not before the first one, and not after the last.
+  function downloadMoves(item) {
+    return item.received > 0 && item.received !== item.total;
+  }
+
+  // "3.2 MB of 10 MB", or "3.2 MB" when the size is unknown. Otherwise, what the download waits for.
   function downloadProgress(item) {
+    if (item.state === "inProgress" && !downloadMoves(item)) {
+      return MB.t(item.received ? "downloads.stateChecking" : "downloads.stateWaiting");
+    }
     return item.total
       ? MB.t("downloads.progress", { received: formatBytes(item.received), total: formatBytes(item.total) })
       : MB.t("downloads.progressUnknown", { received: formatBytes(item.received) });
@@ -119,6 +148,8 @@
         return MB.t("downloads.stateFailed");
       case "cancelled":
         return MB.t("downloads.stateCancelled");
+      case "elsewhere":
+        return MB.t("downloads.elsewhere");
       default:
         return "";
     }
@@ -242,6 +273,12 @@
         return;
       }
       if (msg.appearance) MB.applyAppearance(msg.appearance);
+      if (msg.type === "readFailed") {
+        var note = document.getElementById("empty") || document.getElementById("stats-none");
+        note.textContent = MB.t("pages.readFailed");
+        note.hidden = false;
+        return;
+      }
       onMessage(msg);
     };
   }
@@ -251,10 +288,12 @@
     icon: icon,
     button: button,
     iconButton: iconButton,
+    removeButton: removeButton,
     formatBytes: formatBytes,
     formatSpeed: formatSpeed,
     formatEta: formatEta,
     downloadFraction: downloadFraction,
+    downloadMoves: downloadMoves,
     downloadProgress: downloadProgress,
     downloadStatus: downloadStatus,
     safeHref: safeHref,

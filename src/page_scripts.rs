@@ -19,6 +19,65 @@ pub fn js_string(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
 }
 
+/// Give the page a sheet of its own with `css`. With `replace` it takes the place of the one that has
+/// the same name, else that one stays.
+///
+/// As in [`hide`] the sheet is no element: a site's security policy lets it in, and it comes after the
+/// sheets of the site. Only an element can `@import`.
+pub fn style(name: &str, css: &str, replace: bool) -> String {
+    format!("({STYLE_BODY})({},{},{replace})", js_string(&format!("mb-{name}")), js_string(css))
+}
+
+const STYLE_BODY: &str = "function(mark,css,replace){var d=document,e=d.getElementById(mark);\
+function put(){if(!e){e=d.createElement('style');e.id=mark;(d.head||d.documentElement).appendChild(e);}e.textContent=css;}\
+if(e&&!replace)return;\
+if(!/@import\\b/i.test(css))try{\
+var s=[].slice.call(d.adoptedStyleSheets).filter(function(s){var r=s.cssRules[0];return r&&r.selectorText===mark;})[0],old=s;\
+if(s&&!replace)return;\
+s=s||new CSSStyleSheet;s.replaceSync(mark+'{}'+css);\
+if(!old)d.adoptedStyleSheets=[].slice.call(d.adoptedStyleSheets).concat([s]);return;}catch(_){}\
+if(d.readyState==='loading')d.addEventListener('DOMContentLoaded',put,{once:true});else put();}";
+
+/// The font size that the person reads best (`size`, where sites expect 16) and the smallest one that
+/// any text may have (`min`, 0 for none), in pixels. The same call with other numbers changes them.
+///
+/// The size of the page is multiplied, never replaced: many sites start from `62.5%`, and with 18 px
+/// there instead of 10 everything was 80% larger. It is measured again when the sheets of the
+/// site are there. Text that comes later is looked at when it comes. Frames keep their sizes.
+pub fn font_sizes(size: u32, min: u32) -> String {
+    format!("({FONT_SIZES_BODY})({size},{min})")
+}
+
+const FONT_SIZES_BODY: &str = r#"function(size,min){var d=document,w=window;
+if(w.__mbFonts){w.__mbFonts(size,min);return;}
+if(size===16&&!min)return;
+var sheet=null,timer=0,fresh=[],seen=null,raised=[],full=2000,SKIP=/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TITLE|HEAD)$/,FIELD=/^(INPUT|TEXTAREA|SELECT|BUTTON)$/;
+function px(e){return parseFloat(getComputedStyle(e).fontSize);}
+function root(){try{
+if(!sheet||[].indexOf.call(d.adoptedStyleSheets,sheet)<0){if(size===16&&!sheet)return;sheet=new CSSStyleSheet;d.adoptedStyleSheets=[].slice.call(d.adoptedStyleSheets).concat([sheet]);}
+sheet.replaceSync("");
+if(size!==16&&d.documentElement)sheet.replaceSync("html{font-size:"+px(d.documentElement)*size/16+"px!important}");}catch(_){}}
+function set(e,value,strong){raised.push([new WeakRef(e),e.style.getPropertyValue("font-size"),e.style.getPropertyPriority("font-size")]);e.style.setProperty("font-size",value,strong);}
+function has(e){if(FIELD.test(e.nodeName))return true;for(var n=e.firstChild;n;n=n.nextSibling)if(n.nodeType===3&&/\S/.test(n.data))return true;return false;}
+function look(list){if(!min)return;var small=[],keep=[];
+list.forEach(function(e){if(!(e instanceof HTMLElement)||SKIP.test(e.nodeName)||!has(e))return;var s=px(e);if(s>0&&s<min)small.push(e);});
+var those=new Set(small);
+small.forEach(function(e){[].forEach.call(e.children,function(c){if(c instanceof HTMLElement&&!those.has(c))keep.push([c,px(c)]);});});
+keep.forEach(function(k){if(k[1]>=min)set(k[0],k[1]+"px","");});
+small.forEach(function(e){set(e,min+"px","important");});
+if(raised.length>full){raised=raised.filter(function(r){return r[0].deref();});full=2*raised.length+2000;}}
+function all(e){return [e].concat([].slice.call(e.querySelectorAll?e.querySelectorAll("*"):[]));}
+function start(){root();if(!d.body)return;look(all(d.body));
+if(!seen&&min){seen=new MutationObserver(function(list){list.forEach(function(m){[].forEach.call(m.addedNodes,function(n){n=n.nodeType===3?n.parentElement:n;if(n)fresh.push(n);});});
+if(fresh.length&&!timer)timer=setTimeout(function(){timer=0;var now=new Set;fresh.splice(0).forEach(function(n){if(n.isConnected)all(n).forEach(function(e){now.add(e);});});look(Array.from(now));},50);});
+seen.observe(d.body,{childList:true,subtree:true});}}
+w.__mbFonts=function(s,m){if(m!==min){raised.reverse().forEach(function(r){var e=r[0].deref();if(e)e.style.setProperty("font-size",r[1],r[2]);});raised=[];if(seen){seen.disconnect();seen=null;}}
+var again=m!==min||!seen;size=s;min=m;if(again)start();else root();};
+root();
+if(d.readyState==="loading")d.addEventListener("DOMContentLoaded",start,{once:true});else start();
+w.addEventListener("load",root,{once:true});
+w.addEventListener("resize",function(){clearTimeout(w.__mbFonts.t);w.__mbFonts.t=setTimeout(root,200);});}"#;
+
 /// Find in page. `step`: 0 = new search (first match), 1 = next, -1 = previous.
 /// Returns `{"total": n, "current": i}` (1-based; 0 when nothing matches).
 pub fn find(text: &str, step: i8) -> String {
@@ -138,16 +197,40 @@ pub fn parse_find(json: &str) -> Option<FindResult> {
     serde_json::from_str(json).ok()
 }
 
-/// Run just before a tab sleeps: scroll position and whether any media
-/// element is audibly playing (fallback for engines without audio events).
-pub const SLEEP_PROBE: &str = "(function(){var p=false;try{var m=document.querySelectorAll('video,audio');\
-for(var i=0;i<m.length;i++){var e=m[i];if(!e.paused&&!e.ended&&!e.muted&&e.volume>0&&e.readyState>2){p=true;break;}}}catch(_){}\
-return [window.scrollX||0,window.scrollY||0,p];})()";
+/// Run just before a tab sleeps: scroll position, whether something plays, and whether what the person
+/// wrote would be lost. `typed`: the person wrote something in this page ([`IpcMessage::PageTyped`]).
+///
+/// A call, the camera and a video in its own little window count as playing without any sound.
+/// Sites fill fields by themselves and keep their own copy of what is written, so a field counts when
+/// it is the one in use, or differs from what the page came with. A search can be typed again. What is
+/// written in a frame isn't told: there, only the field in use of a frame of the same site counts.
+///
+/// [`IpcMessage::PageTyped`]: crate::ipc::IpcMessage::PageTyped
+pub fn sleep_probe(typed: bool) -> String {
+    format!("({SLEEP_PROBE_BODY})({typed})")
+}
+
+const SLEEP_PROBE_BODY: &str = r#"function(typed){var d=document,p=false,u=false;
+try{p=!!d.pictureInPictureElement;var m=d.querySelectorAll('video,audio');
+for(var i=0;i<m.length&&!p;i++){var e=m[i];if(!e.paused&&!e.ended)p=!!(e.srcObject&&e.srcObject.active)||(!e.muted&&e.volume>0&&e.readyState>2);}}catch(_){}
+function own(a){while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;
+if(a&&a.tagName==='IFRAME'){var f=null;try{f=a.contentDocument;}catch(_){}return f?own(f.activeElement):null;}return a;}
+function written(e,used){if(!e||e.nodeType!==1)return false;
+if(e.isContentEditable)return !!e.textContent.trim();
+if(!/^(INPUT|TEXTAREA)$/.test(e.tagName)||/^(button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/.test(e.type))return false;
+if(e.type==='search'||/^(searchbox|combobox)$/.test(e.getAttribute('role')||'')||/^(q|query|search.*)$/i.test(e.name||'')||e.closest('search,[role=search]'))return false;
+return !!e.value.trim()&&(used||e.value!==e.defaultValue);}
+try{var a=d.activeElement;if(typed||(a&&a.tagName==='IFRAME'))u=written(own(a),true);
+if(typed){var q=d.querySelectorAll('input,textarea,[contenteditable]');
+for(var j=0;j<q.length&&j<2000&&!u;j++)u=written(q[j],false);}}catch(_){u=typed;}
+return [window.scrollX||0,window.scrollY||0,p,u];}"#;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SleepProbe {
     pub scroll: (f64, f64),
     pub playing_media: bool,
+    /// Text would be lost.
+    pub unsaved: bool,
 }
 
 /// Asks a page, before an automatic update, for what a restart would take from the person: text in a
@@ -173,22 +256,83 @@ pub fn has_unsaved(json: &str) -> bool {
     json.trim() != "0"
 }
 
-/// Hides the ads that the site's cosmetic rules name and answers how many
-/// elements they matched. A page that refuses our style sheet has nothing
-/// hidden, so it answers 0.
-pub fn cosmetic_hide(css: &str) -> String {
-    format!("({COSMETIC_BODY})({})", js_string(css))
+/// Which of the two style sheets of hiding rules a page gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hiding {
+    /// The rules for its address.
+    Page,
+    /// The rules for the classes and ids found in it.
+    Names,
 }
 
-const COSMETIC_BODY: &str = "function(css){try{var s=document.getElementById('mb-cosmetic');\
-if(!s){s=document.createElement('style');s.id='mb-cosmetic';(document.head||document.documentElement).appendChild(s);}\
-s.textContent=css;var r=s.sheet?s.sheet.cssRules:[],q=[];for(var i=0;i<r.length;i++)q.push(r[i].selectorText);\
-return q.length?document.querySelectorAll(q.join()).length:0;}catch(_){return 0;}}";
+/// Hide what the rules in `css` name. The answer is for [`parse_hidden`]: how many elements both
+/// sheets hide, and with `look` the classes and ids that the page has.
+///
+/// The sheets are no elements, so frameworks that take over the whole document don't stumble over
+/// them, and a site's security policy lets them in. Old engines get a `<style>`.
+pub fn hide(css: Option<&str>, which: Hiding, look: bool) -> String {
+    let mark = match which {
+        Hiding::Page => "mb-page",
+        Hiding::Names => "mb-names",
+    };
+    let css = css.map_or_else(|| "null".to_string(), js_string);
+    format!("({HIDE_BODY})({css},{},{look})", js_string(mark))
+}
 
-/// Parse [`cosmetic_hide`]'s answer. The page can only affect its own counter,
-/// so an absurd number is capped instead of trusted.
-pub fn parse_cosmetic_hidden(json: &str) -> u32 {
-    serde_json::from_str::<f64>(json).map_or(0, |n| n.clamp(0.0, 9_999.0) as u32)
+const HIDE_BODY: &str = "function(css,mark,look){var d=document,n=0,c=new Set,k=new Set;try{\
+function ours(){var a=[].slice.call(d.adoptedStyleSheets||[]);\
+d.querySelectorAll('style[data-mb]').forEach(function(s){a.push(s.sheet);});\
+return a.filter(function(s){var r=s&&s.cssRules;return r&&r.length&&/^mb-(page|names)$/.test(r[0].selectorText);});}\
+if(css!==null){css=mark+'{}'+css;\
+var s=ours().filter(function(s){return s.cssRules[0].selectorText===mark;})[0];\
+if(s&&s.ownerNode)s.ownerNode.textContent=css;else if(s)s.replaceSync(css);else try{\
+s=new CSSStyleSheet;s.replaceSync(css);d.adoptedStyleSheets=[].slice.call(d.adoptedStyleSheets).concat([s]);\
+}catch(_){s=d.createElement('style');s.setAttribute('data-mb','');s.textContent=css;(d.head||d.documentElement).appendChild(s);}}\
+var q=[];ours().forEach(function(s){for(var r=s.cssRules,i=1;i<r.length;i++)q.push(r[i].selectorText);});\
+if(q.length)n=d.querySelectorAll(q.join()).length;\
+if(look){var w=d.querySelectorAll('[class],[id]');for(var i=0;i<w.length&&i<20000&&c.size+k.size<4000;i++){\
+var l=w[i].classList,id=w[i].getAttribute('id');for(var j=0;j<l.length;j++)if(l[j].length<100)c.add(l[j]);\
+if(id&&id.length<100)k.add(id);}}\
+}catch(_){}return [n,Array.from(c),Array.from(k)];}";
+
+/// Hide the pictures and frames of `addresses`, which the blocker stopped: a broken picture or an empty
+/// frame is all that the engine leaves of them. The rules name the `src`, so what gets another one
+/// is there again.
+pub fn hide_boxes(addresses: &[String]) -> String {
+    let addresses = serde_json::to_string(addresses).unwrap_or_else(|_| "[]".into());
+    format!("({HIDE_BOXES_BODY})({addresses})")
+}
+
+const HIDE_BOXES_BODY: &str = "function(list){var d=document,gone=new Set(list),rules=new Set;try{\
+function is(a){return gone.has((a||'').split('#')[0]);}\
+d.querySelectorAll('img[src],iframe[src]').forEach(function(e){\
+if((is(e.src)||is(e.currentSrc))&&!e.naturalWidth)rules.add(e.localName+'[src='+CSS.escape(e.getAttribute('src'))+']{display:none!important}');});\
+if(!rules.size)return;\
+var s=[].slice.call(d.adoptedStyleSheets).filter(function(s){var r=s.cssRules[0];return r&&r.selectorText==='mb-boxes';})[0],old=s;\
+if(!s){s=new CSSStyleSheet;s.insertRule('mb-boxes{}');}\
+rules.forEach(function(r){s.insertRule(r,s.cssRules.length);});\
+if(!old)d.adoptedStyleSheets=[].slice.call(d.adoptedStyleSheets).concat([s]);}catch(_){}}";
+
+/// The answer of [`hide`].
+#[derive(Debug, Default, PartialEq)]
+pub struct Hidden {
+    pub elements: u32,
+    pub classes: Vec<String>,
+    pub ids: Vec<String>,
+}
+
+/// Read the answer of [`hide`]. The page can only affect its own counter and its own rules, so an
+/// absurd number is capped instead of trusted, and so are the lists.
+pub fn parse_hidden(json: &str) -> Hidden {
+    let Ok((count, classes, ids)) = serde_json::from_str::<(f64, Vec<String>, Vec<String>)>(json) else {
+        return Hidden::default();
+    };
+    let few = |mut names: Vec<String>| {
+        names.truncate(5_000);
+        names.retain(|name| name.len() <= 400);
+        names
+    };
+    Hidden { elements: count.clamp(0.0, 9_999.0) as u32, classes: few(classes), ids: few(ids) }
 }
 
 /// Lists the resources the page references (scripts, images, frames, styles,
@@ -231,11 +375,11 @@ pub fn parse_block_probe(json: &str) -> Vec<(String, ResourceType)> {
 }
 
 pub fn parse_sleep_probe(json: &str) -> Option<SleepProbe> {
-    let (x, y, playing): (f64, f64, bool) = serde_json::from_str(json).ok()?;
+    let (x, y, playing_media, unsaved): (f64, f64, bool, bool) = serde_json::from_str(json).ok()?;
     if !(x.is_finite() && y.is_finite()) {
         return None;
     }
-    Some(SleepProbe { scroll: (x.max(0.0), y.max(0.0)), playing_media: playing })
+    Some(SleepProbe { scroll: (x.max(0.0), y.max(0.0)), playing_media, unsaved })
 }
 
 /// How far down the page is.
@@ -287,15 +431,19 @@ mod tests {
     }
 
     #[test]
-    fn cosmetic_count_comes_from_the_page_and_is_bounded() {
-        let js = cosmetic_hide("a[title=\"x\"], .ad { display: none !important; }");
-        assert!(js.contains(r#"a[title=\"x\"], .ad"#));
-        assert_eq!(parse_cosmetic_hidden("3"), 3);
-        assert_eq!(parse_cosmetic_hidden("3.0"), 3);
-        for bad in ["", "null", "\"7\"", "-4", "{}"] {
-            assert_eq!(parse_cosmetic_hidden(bad), 0, "{bad}");
+    fn hidden_elements_come_from_the_page_and_are_bounded() {
+        let js = hide(Some("a[title=\"x\"] { display: none !important; }"), Hiding::Page, true);
+        assert!(js.contains(r#"a[title=\"x\"] {"#) && js.ends_with(r#","mb-page",true)"#));
+        assert!(hide(None, Hiding::Names, false).ends_with(r#"(null,"mb-names",false)"#));
+        let read = parse_hidden(r#"[3,["ad","ad ão"],["top"]]"#);
+        assert_eq!(read, Hidden { elements: 3, classes: vec!["ad".into(), "ad ão".into()], ids: vec!["top".into()] });
+        for bad in ["", "null", "7", "[1]", "[\"7\",[],[]]", "{}", "[1,[2],[]]"] {
+            assert_eq!(parse_hidden(bad), Hidden::default(), "{bad}");
         }
-        assert_eq!(parse_cosmetic_hidden("1e300"), 9_999);
+        assert_eq!(parse_hidden("[1e300,[],[]]").elements, 9_999);
+        assert_eq!(parse_hidden("[-4,[],[]]").elements, 0);
+        let long = format!("[1,[\"{}\",\"ok\"],[]]", "x".repeat(500));
+        assert_eq!(parse_hidden(&long).classes, ["ok"]);
     }
 
     #[test]
@@ -311,9 +459,9 @@ mod tests {
     fn parses_engine_results() {
         assert_eq!(parse_find(r#"{"total":12,"current":3}"#), Some(FindResult { total: 12, current: 3 }));
         assert_eq!(parse_find("null"), None);
-        let p = parse_sleep_probe("[0,1840.5,true]").unwrap();
-        assert_eq!(p.scroll, (0.0, 1840.5));
-        assert!(p.playing_media);
+        let p = parse_sleep_probe("[0,1840.5,true,false]").unwrap();
+        assert_eq!((p.scroll, p.playing_media, p.unsaved), ((0.0, 1840.5), true, false));
+        assert!(parse_sleep_probe("[0,0,false,true]").unwrap().unsaved);
         assert_eq!(parse_sleep_probe("[1,2]"), None);
         assert_eq!(parse_string(r#""https://a.com/i.png""#).as_deref(), Some("https://a.com/i.png"));
     }

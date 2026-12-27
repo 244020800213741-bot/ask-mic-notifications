@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 
+use url::Url;
 use wry::http::{Request, Response, StatusCode, header};
 
 use crate::assets::Packed;
@@ -34,10 +35,12 @@ pub enum InternalPage {
     Passwords,
     Error,
     Stats,
+    /// Saved pages and sessions. The saved pages themselves are files of the same host.
+    TimeMachine,
 }
 
 impl InternalPage {
-    pub const ALL: [InternalPage; 13] = [
+    pub const ALL: [InternalPage; 14] = [
         Self::Chrome,
         Self::Overlay,
         Self::NewTab,
@@ -51,6 +54,7 @@ impl InternalPage {
         Self::Passwords,
         Self::Error,
         Self::Stats,
+        Self::TimeMachine,
     ];
 
     pub fn host(self) -> &'static str {
@@ -68,6 +72,7 @@ impl InternalPage {
             Self::Passwords => "passwords",
             Self::Error => "error",
             Self::Stats => "stats",
+            Self::TimeMachine => "timemachine",
         }
     }
 
@@ -85,7 +90,27 @@ impl InternalPage {
                 | Self::Passwords
                 | Self::Error
                 | Self::Stats
+                | Self::TimeMachine
         )
+    }
+
+    /// Text with the title of a page that opens in a tab, for a tab that is asleep. The page sets the
+    /// same one when it loads.
+    pub fn title_key(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Settings => "settings.title",
+            Self::History => "history.title",
+            Self::Bookmarks => "bookmarks.title",
+            Self::Downloads => "downloads.title",
+            Self::About => "about.title",
+            Self::HttpsWarning => "httpsWarning.title",
+            Self::Welcome => "welcome.title",
+            Self::Passwords => "passwords.title",
+            Self::Error => "errorPage.pageTitle",
+            Self::Stats => "stats.title",
+            Self::TimeMachine => "timeMachine.title",
+            Self::Chrome | Self::Overlay | Self::NewTab => return None,
+        })
     }
 
     pub fn from_host(host: &str) -> Option<Self> {
@@ -106,6 +131,9 @@ impl InternalPage {
 #[cfg(target_os = "windows")]
 fn load_url_for(host: &str, path: &str) -> String {
     let ending = if known_hosts().any(|known| known == host) { "" } else { UNKNOWN_HOST_ENDING };
+    // Whatever would end the host before that ending: `<scheme>://com\` is `https://<scheme>.com\`.
+    let whole = host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+    let host = if whole { host } else { "unknown" };
     format!("https://{PROTOCOL_SCHEME}.{host}{ending}{path}")
 }
 
@@ -123,45 +151,42 @@ pub fn known_hosts() -> impl Iterator<Item = &'static str> {
 /// `<scheme>://app` can never load the website `https://<scheme>.app`.
 const UNKNOWN_HOST_ENDING: &str = ".invalid";
 
-/// The internal host behind `rest`, the part after `https://<scheme>.`. Anything that we did not
-/// make ourselves is a website: `<scheme>.netlify.app`, `<scheme>.com`, another port.
-fn host_of_web_form(rest: &str) -> Option<String> {
-    let host = rest.to_ascii_lowercase();
-    if known_hosts().any(|known| known == host) {
-        return Some(host);
-    }
-    let unknown = host.strip_suffix(UNKNOWN_HOST_ENDING)?;
-    (!unknown.is_empty() && !unknown.contains(['@', ':']) && !known_hosts().any(|known| known == unknown))
-        .then(|| unknown.to_string())
-}
+/// Stands for the page of an address of ours that nobody writes like that: with a user name, a port or
+/// a host that can't be. No page has this name.
+const NO_PAGE: &str = "unknown";
 
-/// Parse either URL form into `(host, path-with-query)`.
-/// Accepts `gunwale://host/path` and the WebView2 form `http(s)://gunwale.host/path`, the second
-/// one only for the hosts that [`load_url_for`] writes.
+/// An address of ours in either form, as `(host, path-with-query)`: `gunwale://host/path`, and
+/// `https://gunwale.host/path`, which WebView2 loads.
+///
+/// The parser is the one of the standard that the engines follow, so an address means the same here
+/// and there: with tabs in it, `\` for `/`, a port that is the usual one or `%73` for `s`. What points
+/// to one of our hosts in any other way than [`load_url_for`] writes it is ours too, so that no site
+/// can go there, but it is no page ([`NO_PAGE`]). A website whose name starts like ours is a website.
 fn split_internal(url: &str) -> Option<(String, String)> {
-    let lower = url.to_ascii_lowercase();
-    let scheme_prefix = format!("{PROTOCOL_SCHEME}://");
-    let is_web_form = !lower.starts_with(&scheme_prefix);
-    let rest_start = if !is_web_form {
-        scheme_prefix.len()
-    } else {
-        let mut found = None;
-        for web in ["https://", "http://"] {
-            let prefix = format!("{web}{PROTOCOL_SCHEME}.");
-            if lower.starts_with(&prefix) {
-                found = Some(prefix.len());
+    let Ok(parsed) = Url::parse(url) else {
+        // No engine loads it. It still has our scheme, and is no website.
+        let scheme = url.trim_start().split(':').next()?;
+        return scheme.eq_ignore_ascii_case(PROTOCOL_SCHEME).then(|| (NO_PAGE.into(), "/".into()));
+    };
+    let plain = parsed.username().is_empty() && parsed.password().is_none() && parsed.port().is_none();
+    let host = parsed.host_str().unwrap_or_default();
+    let host = match parsed.scheme() {
+        PROTOCOL_SCHEME if plain && !host.is_empty() => host.to_ascii_lowercase(),
+        PROTOCOL_SCHEME => NO_PAGE.to_string(),
+        web @ ("https" | "http") => {
+            let host = host.strip_prefix(PROTOCOL_SCHEME)?.strip_prefix('.')?;
+            let known = |host: &str| known_hosts().any(|known| known == host);
+            if known(host.trim_end_matches('.')) {
+                if plain && web == "https" && known(host) { host } else { NO_PAGE }.to_string()
+            } else {
+                let unknown = host.strip_suffix(UNKNOWN_HOST_ENDING)?;
+                (plain && !unknown.is_empty() && !known(unknown)).then(|| unknown.to_string())?
             }
         }
-        found?
+        _ => return None,
     };
-    let rest = &url[rest_start..];
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let host = if is_web_form { host_of_web_form(&rest[..end])? } else { rest[..end].to_ascii_lowercase() };
-    if host.is_empty() {
-        return None;
-    }
-    let path = &rest[end..];
-    let path = if path.is_empty() || path.starts_with(['?', '#']) { format!("/{path}") } else { path.to_string() };
+    let path = &parsed[url::Position::BeforePath..];
+    let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
     Some((host, path))
 }
 
@@ -209,7 +234,7 @@ pub fn page_of(url: &str) -> Option<InternalPage> {
     split_internal(url).and_then(|(host, _)| InternalPage::from_host(&host))
 }
 
-/// True for any URL in the internal scheme, known page or not.
+/// True for any address of ours, a known page or not: a website may never load it.
 pub fn is_internal(url: &str) -> bool {
     split_internal(url).is_some()
 }
@@ -238,7 +263,7 @@ pub fn to_load_url(display: &str) -> String {
 const TOKENS_CSS: Packed = packed!("ui/shared/tokens.css");
 const MOTION_CSS: Packed = packed!("ui/shared/motion.css");
 const COMMON_JS: Packed = packed!("ui/shared/common.js");
-const SHORTCUTS_JS: Packed = packed!("ui/shared/shortcuts.js");
+const NEW_TAB_JS: Packed = packed!("ui/shared/newtab.js");
 const CHROME_HTML: Packed = packed!("ui/chrome/index.html");
 const CHROME_CSS: Packed = packed!("ui/chrome/styles.css");
 const CHROME_JS: Packed = packed!("ui/chrome/app.js");
@@ -275,6 +300,10 @@ const ERROR_JS: Packed = packed!("ui/pages/error.js");
 const STATS_HTML: Packed = packed!("ui/pages/stats.html");
 const STATS_CSS: Packed = packed!("ui/pages/stats.css");
 const STATS_JS: Packed = packed!("ui/pages/stats.js");
+const TIME_MACHINE_HTML: Packed = packed!("ui/pages/timemachine.html");
+const TIME_MACHINE_CSS: Packed = packed!("ui/pages/timemachine.css");
+const TIME_MACHINE_JS: Packed = packed!("ui/pages/timemachine.js");
+const TIME_MACHINE_DIFF_JS: Packed = packed!("ui/pages/timemachine_compare.js");
 
 const HTML: &str = "text/html; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
@@ -323,16 +352,68 @@ fn respond_immutable_asset(
 /// Content Security Policy for every internal document: no inline scripts, no
 /// remote code, and no framing by other origins (blocks clickjacking).
 /// Images may also come from the favicon host (random-key cached icons) and
-/// the local New Tab wallpaper host.
-pub fn csp() -> String {
+/// the local New Tab wallpaper host. Only the Time Machine has frames: the pages it saved.
+pub fn csp(page: Option<InternalPage>) -> String {
+    let frames = if page == Some(InternalPage::TimeMachine) { "frame-src 'self'; " } else { "" };
     format!(
         "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-img-src 'self' data: {} {}; font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; \
+img-src 'self' data: {} {}; font-src 'self' data:; connect-src 'self'; {frames}base-uri 'none'; form-action 'none'; \
 frame-ancestors 'none'",
         favicon_origin(),
         wallpaper_origin()
     )
 }
+
+/// What the page of the Time Machine shows of a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedPage {
+    /// The page as it was, without scripts.
+    View(i64),
+    /// A picture, a style sheet or a font of it, by its hash.
+    File(String),
+}
+
+/// The saved page or file that `url` names. `None` for every other address, the page itself too.
+pub fn saved_page_of(url: &str) -> Option<SavedPage> {
+    let (host, path) = split_internal(url)?;
+    if host != InternalPage::TimeMachine.host() {
+        return None;
+    }
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    if let Some(id) = path.strip_prefix("/view/") {
+        return Some(SavedPage::View(id.parse().unwrap_or(-1)));
+    }
+    path.strip_prefix("/blob/").map(|hash| SavedPage::File(hash.to_string()))
+}
+
+/// A saved page runs nothing and loads nothing but the files that were saved with it. It has the origin
+/// of the page around it, which scrolls it and never gives it a script.
+fn saved_page_csp() -> String {
+    "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; base-uri 'none'; \
+form-action 'none'; frame-ancestors 'self'; sandbox allow-same-origin"
+        .to_string()
+}
+
+/// A saved page or a file of one, with its kind. `None` when it is gone.
+pub fn saved_page_response(found: Option<(String, Vec<u8>)>) -> Response<Cow<'static, [u8]>> {
+    let Some((mime, bytes)) = found else {
+        return respond(None, StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed(""));
+    };
+    let is_page = mime == HTML;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        // The name of a file is its hash: it never changes.
+        .header(header::CACHE_CONTROL, if is_page { "no-store" } else { "max-age=600" })
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Referrer-Policy", "no-referrer")
+        .header("Content-Security-Policy", if is_page { saved_page_csp() } else { FAVICON_CSP.to_string() })
+        .body(Cow::Owned(bytes))
+        .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
+}
+
+/// The kind of a saved page, for [`saved_page_response`].
+pub const SAVED_PAGE: &str = HTML;
 
 /// CSP for favicons themselves: an SVG opened directly can run nothing.
 const FAVICON_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
@@ -350,7 +431,7 @@ fn asset(page: Option<InternalPage>, path: &str, lang: &str) -> Option<(Cow<'sta
         "/shared/tokens.css" => Some((TOKENS_CSS, CSS)),
         "/shared/motion.css" => Some((MOTION_CSS, CSS)),
         "/shared/common.js" => Some((COMMON_JS, JS)),
-        "/shared/shortcuts.js" => Some((SHORTCUTS_JS, JS)),
+        "/shared/newtab.js" => Some((NEW_TAB_JS, JS)),
         "/shared/lists.js" => Some((LISTS_JS, JS)),
         _ => None,
     };
@@ -391,12 +472,21 @@ fn asset(page: Option<InternalPage>, path: &str, lang: &str) -> Option<(Cow<'sta
         (InternalPage::Stats, "/" | "/index.html") => Some((STATS_HTML, HTML)),
         (InternalPage::Stats, "/stats.css") => Some((STATS_CSS, CSS)),
         (InternalPage::Stats, "/stats.js") => Some((STATS_JS, JS)),
+        (InternalPage::TimeMachine, "/" | "/index.html") => Some((TIME_MACHINE_HTML, HTML)),
+        (InternalPage::TimeMachine, "/timemachine.css") => Some((TIME_MACHINE_CSS, CSS)),
+        (InternalPage::TimeMachine, "/timemachine.js") => Some((TIME_MACHINE_JS, JS)),
+        (InternalPage::TimeMachine, "/compare.js") => Some((TIME_MACHINE_DIFF_JS, JS)),
         _ => None,
     };
     found.map(|(file, mime)| (file.text(), mime))
 }
 
-fn respond(status: StatusCode, mime: &str, body: Cow<'static, str>) -> Response<Cow<'static, [u8]>> {
+fn respond(
+    page: Option<InternalPage>,
+    status: StatusCode,
+    mime: &str,
+    body: Cow<'static, str>,
+) -> Response<Cow<'static, [u8]>> {
     let bytes: Cow<'static, [u8]> = match body {
         Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
         Cow::Owned(s) => Cow::Owned(s.into_bytes()),
@@ -408,7 +498,7 @@ fn respond(status: StatusCode, mime: &str, body: Cow<'static, str>) -> Response<
         .header("X-Content-Type-Options", "nosniff")
         .header("Referrer-Policy", "no-referrer");
     if mime == HTML {
-        builder = builder.header("Content-Security-Policy", csp()).header("X-Frame-Options", "DENY");
+        builder = builder.header("Content-Security-Policy", csp(page)).header("X-Frame-Options", "DENY");
     }
     builder.body(bytes).unwrap_or_else(|e| {
         tracing::error!("failed to build protocol response: {e}");
@@ -421,13 +511,13 @@ fn respond(status: StatusCode, mime: &str, body: Cow<'static, str>) -> Response<
 pub fn handle(request: &Request<Vec<u8>>, lang: &str) -> Response<Cow<'static, [u8]>> {
     let uri = request.uri().to_string();
     let Some((host, path)) = split_internal(&uri) else {
-        return respond(StatusCode::BAD_REQUEST, HTML, NOT_FOUND_HTML.text());
+        return respond(None, StatusCode::BAD_REQUEST, HTML, NOT_FOUND_HTML.text());
     };
     let clean_path = path.split(['?', '#']).next().unwrap_or("/");
     if host == ASSETS_HOST {
         return match static_asset(clean_path) {
             Some((bytes, mime, sandbox_csp)) => respond_immutable_asset(bytes, mime, sandbox_csp),
-            None => respond(StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed("")),
+            None => respond(None, StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed("")),
         };
     }
     if (clean_path.starts_with("/assets/") || clean_path.starts_with("/ql/") || clean_path == "/ship-mark.svg")
@@ -435,9 +525,10 @@ pub fn handle(request: &Request<Vec<u8>>, lang: &str) -> Response<Cow<'static, [
     {
         return respond_immutable_asset(bytes, mime, sandbox_csp);
     }
-    match asset(InternalPage::from_host(&host), &path, lang) {
-        Some((body, mime)) => respond(StatusCode::OK, mime, body),
-        None => respond(StatusCode::NOT_FOUND, HTML, NOT_FOUND_HTML.text()),
+    let page = InternalPage::from_host(&host);
+    match asset(page, &path, lang) {
+        Some((body, mime)) => respond(page, StatusCode::OK, mime, body),
+        None => respond(None, StatusCode::NOT_FOUND, HTML, NOT_FOUND_HTML.text()),
     }
 }
 
@@ -457,18 +548,13 @@ pub fn is_wallpaper_url(uri: &str) -> bool {
 }
 
 /// Response for the optional New Tab wallpaper (or 404).
-pub fn wallpaper_response(data: Option<(String, Vec<u8>)>) -> Response<Cow<'static, [u8]>> {
-    let Some((mime, bytes)) = data else {
-        return respond(StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed(""));
-    };
-    let mime = match mime.as_str() {
-        "image/jpeg" => "image/jpeg",
-        "image/webp" => "image/webp",
-        _ => "image/png",
+pub fn wallpaper_response(jpeg: Option<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+    let Some(bytes) = jpeg else {
+        return respond(None, StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed(""));
     };
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_TYPE, "image/jpeg")
         .header(header::CACHE_CONTROL, "no-store")
         .header("X-Content-Type-Options", "nosniff")
         .header("Content-Security-Policy", FAVICON_CSP)
@@ -479,7 +565,7 @@ pub fn wallpaper_response(data: Option<(String, Vec<u8>)>) -> Response<Cow<'stat
 /// Response for a cached favicon (or 404).
 pub fn favicon_response(icon: Option<(String, Vec<u8>)>) -> Response<Cow<'static, [u8]>> {
     let Some((mime, data)) = icon else {
-        return respond(StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed(""));
+        return respond(None, StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed(""));
     };
     let mime = if mime == "image/svg+xml" { "image/svg+xml" } else { "image/png" };
     Response::builder()
@@ -502,11 +588,26 @@ mod tests {
     }
 
     #[test]
+    fn an_address_of_ours_never_loads_a_website() {
+        let part = |s: &str| s.replace("app", PROTOCOL_SCHEME);
+        for host in ["com\\", "com\\.evil", "x@evil.com", "x@evil.com\\", "evil.com:443", "com%2f", "co m", "é.com", "com", "com."] {
+            let load = to_load_url(&format!("{PROTOCOL_SCHEME}://{host}/a"));
+            if let Ok(url) = url::Url::parse(&load)
+                && matches!(url.scheme(), "http" | "https")
+            {
+                let real = url.host_str().unwrap_or_default().trim_end_matches('.').to_string();
+                assert!(real.starts_with(&part("app.")) && real.ends_with(".invalid"), "{host} loads {load}");
+                assert!(is_internal(&load), "{host}: {load}");
+            }
+        }
+    }
+
+    #[test]
     fn page_detection_accepts_both_url_forms() {
         assert_eq!(page_of(&s("://settings")), Some(InternalPage::Settings));
         assert_eq!(page_of(&s("://NewTab/")), Some(InternalPage::NewTab));
         assert_eq!(page_of(&format!("https://{PROTOCOL_SCHEME}.about/")), Some(InternalPage::About));
-        assert_eq!(page_of(&format!("http://{PROTOCOL_SCHEME}.chrome/index.html")), Some(InternalPage::Chrome));
+        assert_eq!(page_of(&format!("https://{PROTOCOL_SCHEME}.chrome/index.html")), Some(InternalPage::Chrome));
         assert_eq!(page_of(&s("://history")), Some(InternalPage::History));
         assert_eq!(page_of(&s("://stats")), Some(InternalPage::Stats));
         assert_eq!(page_of(&s("://overlay/")), Some(InternalPage::Overlay));
@@ -527,7 +628,6 @@ mod tests {
             ".com/?q=1",
             ".site/privacy",
             ".settings.example.com/",
-            ".settings:8443/",
             ".settings@evil.com/",
             ".settings.invalid/",
             ".invalid/",
@@ -542,6 +642,45 @@ mod tests {
                 assert_eq!(to_display_url(&url), url);
                 assert_eq!(to_load_url(&url), url);
             }
+        }
+    }
+
+    /// Each of them would load a page of ours in an engine that has our scheme, or looks like it.
+    #[test]
+    fn other_ways_to_write_our_addresses_are_ours_and_no_page() {
+        let name = PROTOCOL_SCHEME;
+        let (half, rest) = name.split_at(3);
+        for url in [
+            format!("https://evil.com@{name}.settings/"),
+            format!("https://evil.com:secret@{name}.settings/"),
+            format!("https://{name}.settings:8443/"),
+            format!("https://{name}.settings./"),
+            format!("http://{name}.settings/"),
+            format!("http://{name}.settings:443/"),
+            format!("{name}://settings:443/"),
+            format!("{name}://evil.com@settings/"),
+            format!("{name}://settings\\@evil.com/"),
+            format!("{name}://set tings/"),
+            format!("{name}://%73ettings/"),
+            format!("{name}:settings"),
+            format!("{name}://"),
+        ] {
+            assert!(is_internal(&url), "a website could load {url}");
+            assert_eq!(page_of(&url), None, "{url}");
+            assert!(!loads_in_internal_view(&to_load_url(&url)) || page_of(&to_load_url(&url)).is_none(), "{url}");
+        }
+        // The engines read these as the plain address, and so do we.
+        for url in [
+            format!("https://{name}.settings:443/"),
+            format!("https://{name}.%73ettings/"),
+            format!("https:\\\\{name}.settings\\"),
+            format!("https://{name}.sett\tings/"),
+            format!(" \t https://{name}.settings/"),
+            format!("HTTPS://{}.SETTINGS/", name.to_ascii_uppercase()),
+            format!("{half}\t{rest}://settings"),
+        ] {
+            assert!(is_internal(&url), "a website could load {url:?}");
+            assert_eq!(page_of(&url), Some(InternalPage::Settings), "{url:?}");
         }
     }
 
@@ -665,6 +804,7 @@ mod tests {
             ("pages/downloads.js", DOWNLOADS_JS),
             ("pages/lists.js", LISTS_JS),
             ("shared/common.js", COMMON_JS),
+            ("shared/newtab.js", NEW_TAB_JS),
             ("shared/motion.css", MOTION_CSS),
             ("pages/notfound.html", NOT_FOUND_HTML),
             ("pages/notfound.js", NOT_FOUND_JS),
@@ -696,7 +836,7 @@ mod tests {
         assert_eq!(res.headers()[header::CONTENT_TYPE], "image/svg+xml");
         assert!(res.headers()["Content-Security-Policy"].to_str().unwrap().contains("sandbox"));
         assert_eq!(favicon_response(None).status(), StatusCode::NOT_FOUND);
-        assert!(csp().contains(&favicon_origin()));
+        assert!(csp(None).contains(&favicon_origin()));
     }
 
     #[test]

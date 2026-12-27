@@ -14,8 +14,10 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{Config, NewTabPrefs, QuickLink};
 use crate::migration::{DuplicatePolicy, HistoryRange};
+use crate::navigation::SearchEngine;
 use crate::protocol::{self, InternalPage};
 use crate::tabs::{DraftField, SplitOrientation, TabGroupColor, TabGroupId, TabId};
+use crate::timemachine::ask::Ask;
 use crate::updater::UpdateChannel;
 use crate::userscripts::UserScriptRule;
 use crate::vault::{ContactProfile, DocumentEntry, PasswordEntry, PaymentMethod};
@@ -57,13 +59,21 @@ pub enum Capability {
     ErrorPage,
     /// `scheme://stats`: local privacy, browsing, memory and download statistics.
     Stats,
+    /// `scheme://timemachine`: saved pages and sessions.
+    TimeMachine,
     /// Any website: keyboard shortcuts and token-verified login events only.
     Web,
 }
 
 impl Capability {
+    /// What a view may ask. A tab has the rights of a page of ours only when Rust made its view for one
+    /// (`ours`): a view for websites is a website, whatever address it reports.
+    pub fn of_view(source: Source, url: &str, ours: bool) -> Capability {
+        if matches!(source, Source::Tab(_)) && !ours { Capability::Web } else { Self::of(source, url) }
+    }
+
     /// Classify a sender. `url` is the URL the engine reports for the message.
-    pub fn of(source: Source, url: &str) -> Capability {
+    fn of(source: Source, url: &str) -> Capability {
         match source {
             // The top bar view only ever loads the chrome page (its navigation
             // handler blocks everything else), but verify anyway.
@@ -86,6 +96,9 @@ impl Capability {
                 Some(InternalPage::Passwords) => Capability::Passwords,
                 Some(InternalPage::Error) => Capability::ErrorPage,
                 Some(InternalPage::Stats) => Capability::Stats,
+                // A saved page has the same host, and no rights at all.
+                Some(InternalPage::TimeMachine) if protocol::saved_page_of(url).is_none() => Capability::TimeMachine,
+                Some(InternalPage::TimeMachine) => Capability::Web,
                 // A tab can never hold chrome or overlay privileges, even if
                 // it somehow managed to load those pages. The New Tab page is
                 // drawn by the top bar, never inside a tab.
@@ -95,7 +108,7 @@ impl Capability {
     }
 }
 
-/// Keyboard shortcuts. Names match `ui/shared/common.js` and the init script.
+/// What a keyboard shortcut does. The keys are in [`crate::keys`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Shortcut {
@@ -138,13 +151,35 @@ pub enum Shortcut {
     OpenBookmarks,
     OpenDownloads,
     ToggleSidebar,
+    ToggleBookmarksBar,
     TabSearch,
     ToggleSplit,
+    Home,
+    DuplicateTab,
+    PinTab,
+    MuteTab,
+    SleepTab,
+    CapturePage,
+    OpenStats,
+    OpenPasswords,
+    OpenTimeMachine,
+    SaveSnapshot,
+    SearchSettings,
+    CloseWindow,
     /// Escape: closes the find bar / popovers.
     Escape,
 }
 
 impl Shortcut {
+    /// As in messages and in the settings file: `new-tab`.
+    pub fn name(self) -> String {
+        serde_json::to_value(self).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        serde_json::from_value(name.into()).ok()
+    }
+
     /// 1-based tab index for `Ctrl+1..8`.
     pub fn tab_number(self) -> Option<usize> {
         Some(match self {
@@ -176,49 +211,6 @@ pub enum TabAction {
     OpenInSplit,
 }
 
-impl TabAction {
-    pub const ALL: [TabAction; 9] = [
-        Self::Duplicate,
-        Self::TogglePin,
-        Self::ToggleMute,
-        Self::Sleep,
-        Self::Close,
-        Self::CloseOthers,
-        Self::AddToNewGroup,
-        Self::RemoveFromGroup,
-        Self::OpenInSplit,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Duplicate => "duplicate",
-            Self::TogglePin => "toggle-pin",
-            Self::ToggleMute => "toggle-mute",
-            Self::Sleep => "sleep",
-            Self::Close => "close",
-            Self::CloseOthers => "close-others",
-            Self::AddToNewGroup => "add-to-new-group",
-            Self::RemoveFromGroup => "remove-from-group",
-            Self::OpenInSplit => "open-in-split",
-        }
-    }
-
-    /// Encode as a native menu item id: `tab:<action>:<id>`.
-    pub fn menu_id(self, tab: TabId) -> String {
-        format!("tab:{}:{tab}", self.as_str())
-    }
-
-    pub fn parse_menu_id(id: &str) -> Option<(TabAction, TabId)> {
-        let mut parts = id.splitn(3, ':');
-        if parts.next()? != "tab" {
-            return None;
-        }
-        let action = parts.next()?;
-        let tab = parts.next()?.parse().ok()?;
-        Self::ALL.into_iter().find(|a| a.as_str() == action).map(|a| (a, tab))
-    }
-}
-
 /// Every message a web UI can send.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
@@ -229,6 +221,12 @@ pub enum IpcMessage {
     NewTab {
         #[serde(default)]
         url: Option<String>,
+    },
+    /// A bookmark or a link of the New Tab page, in a tab of its own.
+    OpenLink {
+        url: String,
+        #[serde(default)]
+        shift: bool,
     },
     ActivateTab {
         id: TabId,
@@ -364,8 +362,11 @@ pub enum IpcMessage {
     SaveQuickLinks {
         links: Vec<QuickLink>,
     },
+    /// `section`: the part of Settings to show.
     OpenPage {
         page: PageName,
+        #[serde(default)]
+        section: String,
     },
     /// Open a new isolated Private Browsing window.
     NewPrivateWindow,
@@ -386,8 +387,18 @@ pub enum IpcMessage {
     WindowMinimize,
     WindowToggleMaximize,
     WindowClose,
+    /// The answer to the question about closing a window with several tabs (overlay only).
+    CloseWindowNow {
+        ask_again: bool,
+    },
     WindowDrag,
     ToggleSidebar,
+    /// Save a picture of the page to the downloads folder.
+    CapturePage,
+    /// The pointer rests on the narrow sidebar, or has left it.
+    OpenSidebar {
+        on: bool,
+    },
     SetSidebarWidth {
         width: u32,
     },
@@ -409,6 +420,14 @@ pub enum IpcMessage {
         data_url: String,
     },
     ClearNewTabWallpaper,
+    /// The New Tab page shows what was blocked and saved so far.
+    GetNewTabSummary,
+    /// The engine picked in the search box of the New Tab page. `url`: the template of a custom one.
+    SetSearchEngine {
+        engine: SearchEngine,
+        #[serde(default)]
+        url: String,
+    },
     // --- tab groups, split view, tab search, hover card ---------------------
     CreateTabGroup {
         tab_id: TabId,
@@ -576,11 +595,17 @@ pub enum IpcMessage {
     },
     /// Shield popover one-click button: pause protections on site & reload.
     ReloadWithoutProtections,
+    /// Shield popover: open the window that the site tried to open by itself.
+    OpenRefusedWindow,
     // --- keyboard shortcuts (any sender; websites need the token) ----------
     Shortcut {
         action: Shortcut,
         #[serde(default)]
         token: Option<String>,
+    },
+    /// Settings waits for the new keys of a command (`on`), or not any more.
+    RecordShortcut {
+        on: bool,
     },
     /// The page of a tab that was hidden has drawn a frame (any tab, with its token).
     PageDrawn {
@@ -590,11 +615,26 @@ pub enum IpcMessage {
     PageUsed {
         token: String,
     },
+    /// The person wrote in a field of the page, for the first time since it opened (any tab, with its
+    /// token).
+    PageTyped {
+        token: String,
+    },
+    /// The person clicked in the page with the middle button or with Ctrl: the engine asks for the
+    /// tab of the link next (any tab, with its token).
+    LinkClicked {
+        token: String,
+        #[serde(default)]
+        shift: bool,
+    },
     // --- internal pages ----------------------------------------------------
     /// Ask for the page's state (config, stats, quick links...).
     GetState,
     SaveConfig {
         config: Box<Config>,
+        /// Counts the changes of the page: the answer repeats it.
+        #[serde(default)]
+        edit: u32,
     },
     ResetConfig,
     ClearBrowsingData {
@@ -610,6 +650,12 @@ pub enum IpcMessage {
         favicons: bool,
         #[serde(default)]
         site_prefs: bool,
+        /// What was typed in the forms of websites.
+        #[serde(default)]
+        forms: bool,
+        /// The snapshots and sessions of the Time Machine.
+        #[serde(default)]
+        snapshots: bool,
         #[serde(default)]
         range: ClearRange,
     },
@@ -623,16 +669,6 @@ pub enum IpcMessage {
     },
     /// Scan installed browsers for migration.
     DetectBrowsers,
-    /// Import data from a detected browser profile.
-    ImportFromBrowser {
-        browser_id: String,
-        #[serde(default = "default_true")]
-        bookmarks: bool,
-        #[serde(default)]
-        history: bool,
-        #[serde(default)]
-        quick_links: bool,
-    },
     /// Preview real item counts before importing from a browser profile.
     PreviewBrowser {
         browser_id: String,
@@ -640,7 +676,7 @@ pub enum IpcMessage {
         history_range: HistoryRange,
     },
     /// Import data with full folder hierarchy, history filter, search engines & batch undo.
-    ImportFromBrowserV3 {
+    ImportFromBrowser {
         browser_id: String,
         #[serde(default = "default_true")]
         bookmarks: bool,
@@ -674,10 +710,15 @@ pub enum IpcMessage {
     ExportPortableConfig,
     /// Save the colours of the custom theme as a file.
     ExportTheme { theme: crate::config::CustomTheme },
-    /// Import portable settings + rules JSON.
-    ImportPortableConfig {
-        json: String,
-    },
+    /// Say what a file with settings would change (`import_preview`). `whole`: everything of a backup, or
+    /// only the customization in it. Nothing changes yet.
+    PreviewImport { json: String, whole: bool },
+    /// The answer to that question, by its number: use the file, or forget it.
+    AnswerImport { number: u64, accept: bool },
+    /// Save themes, layout, New Tab page, search engines and shortcuts as a file (see `customization`).
+    ExportCustomization,
+    /// Themes, layout and toolbar as they came. The rest of the customization stays.
+    ResetAppearance,
     /// Load per-site userscript & custom CSS rules.
     GetUserscripts,
     /// Save per-site userscript & custom CSS rules.
@@ -767,6 +808,10 @@ pub enum IpcMessage {
     CancelDownload {
         id: String,
     },
+    /// The person wants a file that SmartScreen said nothing about.
+    KeepDownload {
+        id: String,
+    },
     ToggleOpenWhenDone {
         id: String,
     },
@@ -776,6 +821,12 @@ pub enum IpcMessage {
     OpenDownloadsFolder,
     PauseAllDownloads,
     ClearDownloads,
+    /// The answer repeats `n`.
+    TimeMachine {
+        #[serde(default)]
+        n: u32,
+        ask: Ask,
+    },
 }
 
 fn default_true() -> bool {
@@ -826,6 +877,7 @@ pub enum Panel {
     TabSearch,
     HoverCard,
     PasswordAutofill,
+    TimeMachine,
 }
 
 /// Internal pages that can be opened from the UI.
@@ -839,6 +891,7 @@ pub enum PageName {
     About,
     Passwords,
     Stats,
+    TimeMachine,
 }
 
 impl PageName {
@@ -851,6 +904,7 @@ impl PageName {
             Self::About => InternalPage::About,
             Self::Passwords => InternalPage::Passwords,
             Self::Stats => InternalPage::Stats,
+            Self::TimeMachine => InternalPage::TimeMachine,
         }
     }
 }
@@ -859,15 +913,20 @@ impl IpcMessage {
     /// The person did something. Pages also send some messages by themselves, or while the pointer
     /// only passes over them.
     pub fn is_action(&self) -> bool {
+        if let Self::TimeMachine { ask, .. } = self {
+            return ask.is_action();
+        }
         !matches!(
             self,
             Self::Ready
                 | Self::PageDrawn { .. }
                 // Counts once its token is checked.
                 | Self::PageUsed { .. }
+                | Self::PageTyped { .. }
                 | Self::NewTabShown { .. }
                 | Self::TabHover { .. }
                 | Self::TabHoverEnd
+                | Self::OpenSidebar { .. }
                 | Self::DetectBrowsers
                 | Self::VaultList
                 | Self::SetTitlebarMetrics { .. }
@@ -884,9 +943,196 @@ impl IpcMessage {
                 | Self::GetBookmarkFolders
                 | Self::GetLatestImportBatch
                 | Self::GetDownloads
+                | Self::GetNewTabSummary
                 | Self::RestartForUpdate
                 | Self::UpdateLater
         )
+    }
+}
+
+impl IpcMessage {
+    /// Whether a private window may do this. Its own settings last until it closes, so it can change
+    /// them. What would change, erase or save something of the normal profile, or of the whole
+    /// browser, takes a normal window. No `_` here: a new command has to be put on one side.
+    pub fn allowed_in_private(&self) -> bool {
+        match self {
+            Self::ResetConfig
+            | Self::ClearBrowsingData { .. }
+            | Self::DeleteAllBookmarks { .. }
+            | Self::FactoryReset { .. }
+            | Self::UninstallApp { .. }
+            | Self::ResetStats { .. }
+            | Self::DeleteHistory { .. }
+            | Self::SaveBookmark { .. }
+            | Self::RemoveBookmark { .. }
+            | Self::RenameBookmark { .. }
+            | Self::CreateBookmarkFolder { .. }
+            | Self::RenameBookmarkFolder { .. }
+            | Self::DeleteBookmarkFolder { .. }
+            | Self::MoveBookmarkToFolder { .. }
+            | Self::ExportBookmarksHtml
+            | Self::ImportBookmarksHtml { .. }
+            | Self::ExportPortableConfig
+            | Self::PreviewImport { .. }
+            | Self::AnswerImport { .. }
+            | Self::ExportCustomization
+            | Self::ResetAppearance
+            | Self::ImportFromBrowser { .. }
+            | Self::UndoImportBatch { .. }
+            | Self::SaveUserscripts { .. }
+            | Self::SaveQuickLinks { .. }
+            | Self::SaveNotes { .. }
+            | Self::SetNewTabWallpaper { .. }
+            | Self::ClearNewTabWallpaper
+            | Self::UseOpenPagesForStartup
+            | Self::SetAutostart { .. }
+            | Self::RecordShortcut { .. }
+            | Self::UpdateAdblockLists
+            | Self::InstallUpdate
+            | Self::RestartForUpdate
+            | Self::SkipUpdateVersion { .. }
+            | Self::VaultSavePassword { .. }
+            | Self::VaultDeletePassword { .. }
+            | Self::VaultClearPasswords { .. }
+            | Self::VaultExportPasswordsCsv
+            | Self::VaultImportPasswordsCsv { .. }
+            | Self::VaultSavePayment { .. }
+            | Self::VaultDeletePayment { .. }
+            | Self::VaultSaveContact { .. }
+            | Self::VaultDeleteContact { .. }
+            | Self::VaultSaveDocument { .. }
+            | Self::VaultDeleteDocument { .. }
+            | Self::VaultWipeAll { .. }
+            | Self::PasswordPromptAction { .. }
+            // Neither saves nor shows anything there.
+            | Self::TimeMachine { .. } => false,
+
+            // The window, its tabs and its panels.
+            Self::Ready
+            | Self::NewTab { .. }
+            | Self::OpenLink { .. }
+            | Self::LinkClicked { .. }
+            | Self::ActivateTab { .. }
+            | Self::CloseTab { .. }
+            | Self::ReopenClosedTab
+            | Self::ReopenClosedAt { .. }
+            | Self::MoveTab { .. }
+            | Self::TabAction { .. }
+            | Self::TabHover { .. }
+            | Self::TabHoverEnd
+            | Self::SearchTabs { .. }
+            | Self::CreateTabGroup { .. }
+            | Self::RenameTabGroup { .. }
+            | Self::SetTabGroupColor { .. }
+            | Self::ToggleTabGroup { .. }
+            | Self::SetTabGroupPinned { .. }
+            | Self::SetTabGroup { .. }
+            | Self::MoveTabToGroup { .. }
+            | Self::NewTabInGroup { .. }
+            | Self::UngroupTabs { .. }
+            | Self::CloseTabGroup { .. }
+            | Self::EnterSplitView { .. }
+            | Self::ExitSplitView
+            | Self::SwapSplitView
+            | Self::SetSplitRatio { .. }
+            | Self::SleepInactiveTabs
+            | Self::TabContextMenu { .. }
+            | Self::TabGroupContextMenu { .. }
+            | Self::NewTabContextMenu { .. }
+            | Self::ToolbarContextMenu { .. }
+            | Self::ContextMenuAction { .. }
+            | Self::NewPrivateWindow
+            | Self::WindowMinimize
+            | Self::WindowToggleMaximize
+            | Self::WindowClose
+            | Self::CloseWindowNow { .. }
+            | Self::WindowDrag
+            | Self::SetTitlebarMetrics { .. }
+            | Self::OpenPanel { .. }
+            | Self::PrepareOverlay
+            | Self::OverlayReady
+            | Self::OverlaySize { .. }
+            | Self::CloseOverlay { .. }
+            | Self::Shortcut { .. }
+            | Self::PageDrawn { .. }
+            | Self::PageUsed { .. }
+            | Self::PageTyped { .. }
+            | Self::NewTabShown { .. }
+            | Self::FocusPage => true,
+
+            // Going to a page, and what is on it.
+            Self::Back
+            | Self::Forward
+            | Self::Reload
+            | Self::Stop
+            | Self::Home
+            | Self::Navigate { .. }
+            | Self::Suggest { .. }
+            | Self::SuggestSelect { .. }
+            | Self::SaveDraft { .. }
+            | Self::OpenPage { .. }
+            | Self::OpenSettings
+            | Self::Find { .. }
+            | Self::FindClose
+            | Self::ZoomReset
+            | Self::ReloadWithoutProtections
+            | Self::OpenRefusedWindow
+            | Self::ErrorPageAction { .. }
+            | Self::HttpsWarningAction { .. }
+            | Self::LoginEvent { .. } => true,
+
+            // Settings of this window only.
+            Self::SaveConfig { .. }
+            | Self::SaveNewTabPrefs { .. }
+            | Self::SetSearchEngine { .. }
+            | Self::SetMemorySaver { .. }
+            | Self::SetSitePaused { .. }
+            | Self::SetSiteException { .. }
+            | Self::ToggleSidebar
+            | Self::OpenSidebar { .. }
+            | Self::CapturePage
+            | Self::SetSidebarWidth { .. }
+            | Self::PickDownloadFolder
+            | Self::CompleteOnboarding
+            | Self::CheckUpdatesChannel { .. }
+            | Self::UpdateLater
+            | Self::DismissUpdate { .. } => true,
+
+            // Only reads, or opens something of the system. Each answers for a private window.
+            Self::GetState
+            | Self::GetStats { .. }
+            | Self::GetNewTabSummary
+            | Self::GetPowerStatus
+            | Self::GetHistory { .. }
+            | Self::GetBookmarks { .. }
+            | Self::GetBookmarkFolders
+            | Self::GetDownloads
+            | Self::GetUserscripts
+            | Self::GetLatestImportBatch
+            | Self::DetectBrowsers
+            | Self::PreviewBrowser { .. }
+            | Self::VaultList
+            | Self::CopySecret { .. }
+            | Self::ExportTheme { .. }
+            | Self::OpenDefaultApps
+            | Self::CheckForUpdates
+            | Self::ShowUpdate
+            | Self::OpenUpdateRelease => true,
+
+            // The downloads of this window.
+            Self::OpenDownload { .. }
+            | Self::ShowDownload { .. }
+            | Self::RemoveDownload { .. }
+            | Self::PauseDownload { .. }
+            | Self::ResumeDownload { .. }
+            | Self::CancelDownload { .. }
+            | Self::KeepDownload { .. }
+            | Self::ToggleOpenWhenDone { .. }
+            | Self::RetryDownload { .. }
+            | Self::OpenDownloadsFolder
+            | Self::PauseAllDownloads
+            | Self::ClearDownloads => true,
+        }
     }
 }
 
@@ -905,7 +1151,7 @@ pub const IMPORT_LIMIT: usize = 16 * 1024 * 1024;
 /// Whether the message carries a whole file. The command is always its first field.
 pub fn is_import(body: &str) -> bool {
     let start = &body.as_bytes()[..body.len().min(48)];
-    ["importBookmarksHtml", "importPortableConfig", "vaultImportPasswordsCsv"]
+    ["importBookmarksHtml", "previewImport", "vaultImportPasswordsCsv"]
         .iter()
         .any(|cmd| start.windows(cmd.len()).any(|part| part == cmd.as_bytes()))
 }
@@ -919,6 +1165,8 @@ pub fn authorize(cap: Capability, body: &str, tab_token: Option<&str>) -> Result
         // Quotes and line ends take two bytes each in a message.
         Capability::Settings | Capability::Passwords if is_import(body) => 2 * IMPORT_LIMIT,
         Capability::Settings | Capability::Welcome | Capability::Passwords => 4 * 1024 * 1024,
+        // A block of text to copy.
+        Capability::TimeMachine => 1024 * 1024,
         // The New Tab page takes pictures of up to 8 MB, a third more as text.
         Capability::Chrome if body.contains("\"setNewTabWallpaper\"") => 12 * 1024 * 1024,
         _ => 64 * 1024,
@@ -935,7 +1183,9 @@ pub fn authorize(cap: Capability, body: &str, tab_token: Option<&str>) -> Result
             IpcMessage::Shortcut { token, .. } => token.as_deref(),
             IpcMessage::LoginEvent { token, .. }
             | IpcMessage::PageDrawn { token }
-            | IpcMessage::PageUsed { token } => Some(token.as_str()),
+            | IpcMessage::PageUsed { token }
+            | IpcMessage::PageTyped { token }
+            | IpcMessage::LinkClicked { token, .. } => Some(token.as_str()),
             _ => return Err(Denied::NotAllowed),
         };
         // The login detector has a secret of its own: one that leaks there opens nothing else.
@@ -959,14 +1209,22 @@ pub fn login_token(tab_token: &str) -> String {
 /// The capability table.
 pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
     use IpcMessage as M;
-    if matches!(msg, M::PageDrawn { .. } | M::PageUsed { .. }) {
+    if let M::TimeMachine { ask, .. } = msg {
+        return ask.is_allowed(cap);
+    }
+    if matches!(msg, M::PageDrawn { .. } | M::PageUsed { .. } | M::PageTyped { .. } | M::LinkClicked { .. }) {
         return !matches!(cap, Capability::Chrome | Capability::Overlay);
+    }
+    // The program sees the keys before a page does (`crate::keys`). Only Escape comes from there.
+    if let M::Shortcut { action, .. } = msg {
+        return *action == Shortcut::Escape || matches!(cap, Capability::Chrome | Capability::Overlay);
     }
     match cap {
         Capability::Chrome => matches!(
             msg,
             M::Ready
                 | M::NewTab { .. }
+                | M::OpenLink { .. }
                 | M::NewPrivateWindow
                 | M::ShowUpdate
                 | M::RestartForUpdate
@@ -1005,9 +1263,13 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::WindowClose
                 | M::WindowDrag
                 | M::ToggleSidebar
+                | M::OpenSidebar { .. }
+                | M::CapturePage
                 | M::SetSidebarWidth { .. }
                 | M::SetTitlebarMetrics { .. }
                 | M::SaveNewTabPrefs { .. }
+                | M::GetNewTabSummary
+                | M::SetSearchEngine { .. }
                 | M::SaveNotes { .. }
                 | M::SetNewTabWallpaper { .. }
                 | M::ClearNewTabWallpaper
@@ -1027,7 +1289,6 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::SetSplitRatio { .. }
                 | M::TabHover { .. }
                 | M::TabHoverEnd
-                | M::Shortcut { .. }
         ),
         Capability::Overlay => matches!(
             msg,
@@ -1042,12 +1303,14 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::SetSitePaused { .. }
                 | M::SetSiteException { .. }
                 | M::ReloadWithoutProtections
+                | M::OpenRefusedWindow
                 | M::OpenDownload { .. }
                 | M::ShowDownload { .. }
                 | M::RemoveDownload { .. }
                 | M::PauseDownload { .. }
                 | M::ResumeDownload { .. }
                 | M::CancelDownload { .. }
+                | M::KeepDownload { .. }
                 | M::ToggleOpenWhenDone { .. }
                 | M::RetryDownload { .. }
                 | M::OpenDownloadsFolder
@@ -1060,7 +1323,7 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::ReopenClosedAt { .. }
                 | M::ContextMenuAction { .. }
                 | M::PasswordPromptAction { .. }
-                | M::Shortcut { .. }
+                | M::CloseWindowNow { .. }
         ),
         Capability::Settings => matches!(
             msg,
@@ -1077,14 +1340,16 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::DetectBrowsers
                 | M::PreviewBrowser { .. }
                 | M::ImportFromBrowser { .. }
-                | M::ImportFromBrowserV3 { .. }
                 | M::GetLatestImportBatch
                 | M::UndoImportBatch { .. }
                 | M::ExportBookmarksHtml
                 | M::ImportBookmarksHtml { .. }
                 | M::ExportPortableConfig
                 | M::ExportTheme { .. }
-                | M::ImportPortableConfig { .. }
+                | M::PreviewImport { .. }
+                | M::AnswerImport { .. }
+                | M::ExportCustomization
+                | M::ResetAppearance
                 | M::GetUserscripts
                 | M::SaveUserscripts { .. }
                 | M::UpdateAdblockLists
@@ -1101,6 +1366,7 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::SetAutostart { .. }
                 | M::UseOpenPagesForStartup
                 | M::GetPowerStatus
+                | M::RecordShortcut { .. }
                 | M::OpenPage { .. }
                 | M::ClearDownloads
                 | M::VaultList
@@ -1118,10 +1384,9 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::VaultWipeAll { .. }
                 | M::CopySecret { .. }
                 | M::UninstallApp { .. }
-                | M::Shortcut { .. }
         ),
         Capability::History => {
-            matches!(msg, M::GetState | M::GetHistory { .. } | M::DeleteHistory { .. } | M::Shortcut { .. })
+            matches!(msg, M::GetState | M::GetHistory { .. } | M::DeleteHistory { .. })
         }
         Capability::Bookmarks => matches!(
             msg,
@@ -1135,7 +1400,6 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::RenameBookmark { .. }
                 | M::RemoveBookmark { .. }
                 | M::OpenPage { .. }
-                | M::Shortcut { .. }
         ),
         Capability::Downloads => matches!(
             msg,
@@ -1147,12 +1411,12 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::PauseDownload { .. }
                 | M::ResumeDownload { .. }
                 | M::CancelDownload { .. }
+                | M::KeepDownload { .. }
                 | M::ToggleOpenWhenDone { .. }
                 | M::RetryDownload { .. }
                 | M::OpenDownloadsFolder
                 | M::PauseAllDownloads
                 | M::ClearDownloads
-                | M::Shortcut { .. }
         ),
         Capability::About => matches!(
             msg,
@@ -1161,10 +1425,9 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::CheckForUpdates
                 | M::ShowUpdate
                 | M::OpenPage { .. }
-                | M::Shortcut { .. }
         ),
         Capability::HttpsWarning => {
-            matches!(msg, M::GetState | M::HttpsWarningAction { .. } | M::Shortcut { .. })
+            matches!(msg, M::GetState | M::HttpsWarningAction { .. })
         }
         Capability::Welcome => matches!(
             msg,
@@ -1172,14 +1435,13 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::SaveConfig { .. }
                 | M::DetectBrowsers
                 | M::PreviewBrowser { .. }
-                | M::ImportFromBrowserV3 { .. }
+                | M::ImportFromBrowser { .. }
                 | M::GetLatestImportBatch
                 | M::UndoImportBatch { .. }
                 | M::CompleteOnboarding
                 | M::OpenDefaultApps
                 | M::OpenPage { .. }
                 | M::GetPowerStatus
-                | M::Shortcut { .. }
         ),
         Capability::Passwords => matches!(
             msg,
@@ -1192,18 +1454,18 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::VaultImportPasswordsCsv { .. }
                 | M::CopySecret { .. }
                 | M::OpenPage { .. }
-                | M::Shortcut { .. }
         ),
         Capability::ErrorPage => {
-            matches!(msg, M::Ready | M::GetState | M::ErrorPageAction { .. } | M::Shortcut { .. })
+            matches!(msg, M::Ready | M::GetState | M::ErrorPageAction { .. })
         }
         Capability::Stats => {
             matches!(
                 msg,
-                M::Ready | M::GetState | M::GetStats { .. } | M::ResetStats { .. } | M::OpenPage { .. } | M::Shortcut { .. }
+                M::Ready | M::GetState | M::GetStats { .. } | M::ResetStats { .. } | M::OpenPage { .. }
             )
         }
-        Capability::Web => matches!(msg, M::Shortcut { .. } | M::LoginEvent { .. }),
+        Capability::TimeMachine => matches!(msg, M::GetState | M::OpenPage { .. }),
+        Capability::Web => matches!(msg, M::LoginEvent { .. }),
     }
 }
 
@@ -1222,8 +1484,15 @@ mod tests {
 
     #[test]
     fn whole_files_can_be_imported() {
-        let message = |cmd: &str, field: &str, bytes: usize| format!(r#"{{"cmd":"{cmd}","{field}":"{}"}}"#, "x".repeat(bytes));
-        let files = [("importBookmarksHtml", "html"), ("importPortableConfig", "json"), ("vaultImportPasswordsCsv", "csv")];
+        let message = |cmd: &str, field: &str, bytes: usize| {
+            let whole = if cmd == "previewImport" { r#","whole":true"# } else { "" };
+            format!(r#"{{"cmd":"{cmd}"{whole},"{field}":"{}"}}"#, "x".repeat(bytes))
+        };
+        let files = [
+            ("importBookmarksHtml", "html"),
+            ("previewImport", "json"),
+            ("vaultImportPasswordsCsv", "csv"),
+        ];
         for (cmd, field) in files {
             let body = message(cmd, field, 9 * 1024 * 1024);
             assert!(authorize(Capability::Settings, &body, None).is_ok(), "{cmd}");
@@ -1235,6 +1504,15 @@ mod tests {
         let other = message("saveNotes", "importBookmarksHtml", 5 * 1024 * 1024);
         assert!(!is_import(&other[..10]) && authorize(Capability::About, &other, None).is_err());
         assert!(!is_import("é".repeat(40).as_str()));
+    }
+
+    /// A file used to change everything as soon as it was chosen.
+    #[test]
+    fn no_command_imports_settings_without_a_question() {
+        for cmd in ["importPortableConfig", "importCustomization"] {
+            let body = format!(r#"{{"cmd":"{cmd}","json":"{{}}"}}"#);
+            assert_eq!(authorize(Capability::Settings, &body, None), Err(Denied::Malformed), "{cmd}");
+        }
     }
 
     #[test]
@@ -1261,6 +1539,30 @@ mod tests {
             let url = format!("https://{PROTOCOL_SCHEME}.{site}/");
             assert_eq!(Capability::of(Source::Tab(1), &url), Capability::Web, "{url}");
         }
+    }
+
+    #[test]
+    fn a_view_for_websites_never_gets_the_rights_of_a_page() {
+        for page in InternalPage::ALL {
+            for url in [page.load_url(), page.display_url()] {
+                assert_eq!(Capability::of_view(Source::Tab(1), &url, false), Capability::Web, "{url}");
+            }
+        }
+        let name = PROTOCOL_SCHEME;
+        for url in [
+            format!("https://evil.com@{name}.settings/"),
+            format!("https://{name}.settings:443/"),
+            format!("https://{name}.%73ettings/"),
+            format!("https:\\\\{name}.settings\\"),
+            format!("https://{name}.set\ttings/"),
+        ] {
+            assert_eq!(Capability::of_view(Source::Tab(1), &url, false), Capability::Web, "{url:?}");
+            assert!(protocol::is_internal(&url), "and no website goes there: {url:?}");
+        }
+        assert_eq!(Capability::of_view(Source::Tab(1), &internal("settings"), true), Capability::Settings);
+        assert_eq!(Capability::of_view(Source::Tab(1), "https://example.com/", true), Capability::Web);
+        // The bar and the panels have no kind of view: their address decides, as before.
+        assert_eq!(Capability::of_view(Source::Chrome, &internal("chrome"), false), Capability::Chrome);
     }
 
     #[test]
@@ -1295,6 +1597,7 @@ mod tests {
             r#"{"cmd":"removeDownload","id":"d1"}"#,
             r#"{"cmd":"clearDownloads"}"#,
             r#"{"cmd":"setSitePaused","paused":true}"#,
+            r#"{"cmd":"openRefusedWindow"}"#,
             r#"{"cmd":"find","text":"password"}"#,
             r#"{"cmd":"findClose"}"#,
             r#"{"cmd":"zoomReset"}"#,
@@ -1342,6 +1645,36 @@ mod tests {
         assert_eq!(authorize(Capability::Bookmarks, mv, None), Err(Denied::NotAllowed));
     }
 
+    /// B71-2: "Reset…" and "Clear data…" of a private window reached for the normal profile.
+    #[test]
+    fn a_private_window_never_touches_the_normal_profile() {
+        for body in [
+            r#"{"cmd":"resetConfig"}"#,
+            r#"{"cmd":"clearBrowsingData"}"#,
+            r#"{"cmd":"clearBrowsingData","cookies":true,"sitePrefs":true}"#,
+            r#"{"cmd":"deleteAllBookmarks","confirm":"DELETE"}"#,
+            r#"{"cmd":"factoryReset","confirm":"RESET"}"#,
+            r#"{"cmd":"vaultWipeAll","confirm":"RESET"}"#,
+            r#"{"cmd":"vaultExportPasswordsCsv"}"#,
+            r#"{"cmd":"previewImport","json":"{}","whole":true}"#,
+            r#"{"cmd":"answerImport","number":1,"accept":true}"#,
+            r#"{"cmd":"exportPortableConfig"}"#,
+            r#"{"cmd":"exportCustomization"}"#,
+            r#"{"cmd":"resetAppearance"}"#,
+            r#"{"cmd":"setAutostart","enabled":true}"#,
+            r#"{"cmd":"uninstallApp","deleteData":true}"#,
+            r#"{"cmd":"useOpenPagesForStartup"}"#,
+        ] {
+            let msg = authorize(Capability::Settings, body, None).unwrap();
+            assert!(!msg.allowed_in_private(), "{body}");
+        }
+        let reset = authorize(Capability::Stats, r#"{"cmd":"resetStats","confirm":true}"#, None).unwrap();
+        assert!(!reset.allowed_in_private());
+        for body in [r#"{"cmd":"getState"}"#, r#"{"cmd":"saveConfig","config":{}}"#, r#"{"cmd":"checkForUpdates"}"#] {
+            assert!(authorize(Capability::Settings, body, None).unwrap().allowed_in_private(), "{body}");
+        }
+    }
+
     #[test]
     fn clear_browsing_data_defaults() {
         let msg = authorize(Capability::Settings, r#"{"cmd":"clearBrowsingData"}"#, None).unwrap();
@@ -1354,7 +1687,9 @@ mod tests {
                 downloads: false,
                 favicons: false,
                 site_prefs: false,
+                forms: false,
                 range: ClearRange::All,
+                snapshots: false,
             }
         );
     }
@@ -1389,7 +1724,10 @@ mod tests {
             r#"{"cmd":"importBookmarksHtml","html":"<a href='https://a.com'>a</a>"}"#,
             r#"{"cmd":"exportPortableConfig"}"#,
             r##"{"cmd":"exportTheme","theme":{"baseColor":"#101010","surfaceColor":"#202020","accentColor":"#303030"}}"##,
-            r#"{"cmd":"importPortableConfig","json":"{}"}"#,
+            r#"{"cmd":"previewImport","json":"{}","whole":false}"#,
+            r#"{"cmd":"answerImport","number":1,"accept":true}"#,
+            r#"{"cmd":"exportCustomization"}"#,
+            r#"{"cmd":"resetAppearance"}"#,
             r#"{"cmd":"getUserscripts"}"#,
             r#"{"cmd":"saveUserscripts","rules":[]}"#,
             r#"{"cmd":"checkForUpdates"}"#,
@@ -1432,6 +1770,11 @@ mod tests {
             r#"{"cmd":"windowClose"}"#,
             r#"{"cmd":"windowDrag"}"#,
             r#"{"cmd":"toggleSidebar"}"#,
+            r#"{"cmd":"openSidebar","on":true}"#,
+            r#"{"cmd":"capturePage"}"#,
+            r#"{"cmd":"recordShortcut","on":true}"#,
+            r#"{"cmd":"getNewTabSummary"}"#,
+            r#"{"cmd":"setSearchEngine","engine":"brave"}"#,
             r#"{"cmd":"setSidebarWidth","width":240}"#,
             r#"{"cmd":"setTitlebarMetrics","dragHeight":40,"leftReserved":200,"rightReserved":140}"#,
             r#"{"cmd":"saveNewTabPrefs","prefs":{}}"#,
@@ -1442,7 +1785,6 @@ mod tests {
             r#"{"cmd":"clearNewTabWallpaper"}"#,
             r#"{"cmd":"reloadWithoutProtections"}"#,
             r#"{"cmd":"previewBrowser","browserId":"chrome:Default"}"#,
-            r#"{"cmd":"importFromBrowserV3","browserId":"chrome:Default"}"#,
             r#"{"cmd":"getLatestImportBatch"}"#,
             r#"{"cmd":"undoImportBatch","batchId":"b1"}"#,
             r#"{"cmd":"updateAdblockLists"}"#,
@@ -1471,24 +1813,29 @@ mod tests {
     }
 
     #[test]
-    fn website_shortcuts_need_the_right_token() {
-        let ok = r#"{"cmd":"shortcut","action":"new-tab","token":"secret"}"#;
+    fn a_page_can_only_say_that_escape_was_pressed() {
+        let ok = r#"{"cmd":"shortcut","action":"escape","token":"secret"}"#;
         assert!(matches!(
             authorize(Capability::Web, ok, Some("secret")),
-            Ok(IpcMessage::Shortcut { action: Shortcut::NewTab, .. })
+            Ok(IpcMessage::Shortcut { action: Shortcut::Escape, .. })
         ));
         assert_eq!(authorize(Capability::Web, ok, Some("other")), Err(Denied::BadToken));
         assert_eq!(authorize(Capability::Web, ok, None), Err(Denied::BadToken));
-        let missing = r#"{"cmd":"shortcut","action":"new-tab"}"#;
+        let missing = r#"{"cmd":"shortcut","action":"escape"}"#;
         assert_eq!(authorize(Capability::Web, missing, Some("secret")), Err(Denied::BadToken));
+        let new_tab = r#"{"cmd":"shortcut","action":"new-tab","token":"secret"}"#;
+        for cap in [Capability::Web, Capability::Settings, Capability::ErrorPage] {
+            assert_eq!(authorize(cap, new_tab, Some("secret")), Err(Denied::NotAllowed));
+        }
+        assert!(authorize(Capability::Chrome, new_tab, None).is_ok());
     }
 
     #[test]
     fn a_page_of_a_tab_tells_about_itself_with_its_token() {
-        // That it was drawn, and that the person used it.
-        for cmd in ["pageDrawn", "pageUsed"] {
+        // That it was drawn, that the person used it, and how they clicked on a link.
+        for (cmd, is_action) in [("pageDrawn", false), ("pageUsed", false), ("linkClicked", true)] {
             let msg = &format!(r#"{{"cmd":"{cmd}","token":"secret"}}"#);
-            assert!(authorize(Capability::Web, msg, Some("secret")).is_ok_and(|msg| !msg.is_action()));
+            assert!(authorize(Capability::Web, msg, Some("secret")).is_ok_and(|msg| msg.is_action() == is_action));
             assert_eq!(authorize(Capability::Web, msg, Some("other")), Err(Denied::BadToken));
             assert_eq!(authorize(Capability::Web, msg, None), Err(Denied::BadToken));
             let bare = format!(r#"{{"cmd":"{cmd}"}}"#);
@@ -1537,16 +1884,6 @@ mod tests {
         let s: Shortcut = serde_json::from_str("\"open-downloads\"").unwrap();
         assert_eq!(s, Shortcut::OpenDownloads);
         assert_eq!(Shortcut::LastTab.tab_number(), None);
-    }
-
-    #[test]
-    fn menu_ids_round_trip() {
-        for action in TabAction::ALL {
-            assert_eq!(TabAction::parse_menu_id(&action.menu_id(42)), Some((action, 42)));
-        }
-        assert_eq!(TabAction::parse_menu_id("tab:explode:1"), None);
-        assert_eq!(TabAction::parse_menu_id("other:close:1"), None);
-        assert_eq!(TabAction::parse_menu_id("tab:close:x"), None);
     }
 
     #[test]
@@ -1704,6 +2041,7 @@ mod tests {
             r#"{"cmd":"pauseDownload","id":"s1"}"#,
             r#"{"cmd":"resumeDownload","id":"s1"}"#,
             r#"{"cmd":"cancelDownload","id":"s1"}"#,
+            r#"{"cmd":"keepDownload","id":"s1"}"#,
             r#"{"cmd":"toggleOpenWhenDone","id":"s1"}"#,
             r#"{"cmd":"retryDownload","id":"s1"}"#,
             r#"{"cmd":"openDownloadsFolder"}"#,
@@ -1807,9 +2145,10 @@ mod tests {
             assert_eq!(authorize(Capability::Stats, denied_for_stats, None), Err(Denied::NotAllowed));
         }
 
-        // ContextMenuAction and PasswordPromptAction are Overlay ONLY.
+        // ContextMenuAction, PasswordPromptAction and CloseWindowNow are Overlay ONLY.
         for ov_cmd in [
             r#"{"cmd":"contextMenuAction","action":"reload"}"#,
+            r#"{"cmd":"closeWindowNow","askAgain":false}"#,
             r#"{"cmd":"passwordPromptAction","action":"notNow","origin":"https://a.com"}"#,
         ] {
             assert!(authorize(Capability::Overlay, ov_cmd, None).is_ok(), "{ov_cmd}");

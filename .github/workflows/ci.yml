@@ -65,6 +65,20 @@ jobs:
           cargo clippy --all-targets --features store -- -D warnings
           cargo test --features store
 
+      # A test copy with a name of its own, for this user and for everyone.
+      - name: Install, update and uninstall
+        if: runner.os == 'Windows'
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path -LiteralPath $makensis)) {
+            choco install nsis -y --no-progress
+          }
+          cargo build
+          python packaging/windows/test_installer.py $makensis target/debug/gunwale.exe
+          exit $LASTEXITCODE
+
       # Opens a window with the engine of the system. Its result is for reading: it depends on
       # the desktop and the engine version of the runner, so it does not decide the build.
       - name: Engine checks (scroll bars, theme, clipboard, page menu)
@@ -73,6 +87,14 @@ jobs:
         timeout-minutes: 5
         shell: bash
         run: MB_ENGINE_TESTS=1 cargo test --test engine
+
+      - name: Engine checks on Linux (also links, addresses and the windows of sites)
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        timeout-minutes: 6
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb dbus-x11 xclip
+          MB_ENGINE_TESTS=1 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" cargo test --test engine
 
       - name: Verify every locale against en.json
         if: runner.os == 'Linux'

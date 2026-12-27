@@ -60,6 +60,9 @@ pub struct PrivacySettings {
     pub block_webgl: bool,
     pub block_webgpu: bool,
     pub webrtc_ip_protection: bool,
+    /// Calls go only through a relay, so that they tell nobody the public address. Off by default: few
+    /// services have a relay, and calls don't start in the others.
+    pub webrtc_relay_only: bool,
     pub block_hardware_sensors: bool,
     pub block_beacon_ping: bool,
     pub clipboard_permissions_guard: bool,
@@ -95,6 +98,7 @@ impl PrivacySettings {
             block_webgl: false,
             block_webgpu: false,
             webrtc_ip_protection: true,
+            webrtc_relay_only: false,
             block_hardware_sensors: false,
             block_beacon_ping: true,
             clipboard_permissions_guard: false,
@@ -119,6 +123,7 @@ impl PrivacySettings {
             block_webgl: true,
             block_webgpu: true,
             webrtc_ip_protection: true,
+            webrtc_relay_only: true,
             block_hardware_sensors: true,
             block_beacon_ping: true,
             clipboard_permissions_guard: true,
@@ -146,6 +151,7 @@ impl PrivacySettings {
             block_webgl: false,
             block_webgpu: false,
             webrtc_ip_protection: true,
+            webrtc_relay_only: true,
             block_hardware_sensors: true,
             block_beacon_ping: true,
             clipboard_permissions_guard: true,
@@ -191,12 +197,14 @@ impl PrivacySettings {
         }
     }
 
-    fn toggles_match(&self, other: &Self) -> bool {
+    /// Whether both have the same protections on, whatever they allow for single sites.
+    pub fn toggles_match(&self, other: &Self) -> bool {
         self.ad_blocker == other.ad_blocker
             && self.resist_fingerprinting == other.resist_fingerprinting
             && self.block_webgl == other.block_webgl
             && self.block_webgpu == other.block_webgpu
             && self.webrtc_ip_protection == other.webrtc_ip_protection
+            && self.webrtc_relay_only == other.webrtc_relay_only
             && self.block_hardware_sensors == other.block_hardware_sensors
             && self.block_beacon_ping == other.block_beacon_ping
             && self.clipboard_permissions_guard == other.clipboard_permissions_guard
@@ -327,6 +335,12 @@ impl PrivacySettings {
     /// True if fingerprinting protection should be injected for `host`.
     pub fn is_fingerprinting_protected(&self, host: Option<&str>) -> bool {
         self.resist_fingerprinting && !host.is_some_and(|h| self.exception_for(h).allow_fingerprinting)
+    }
+
+    /// True if calls on `host` go only through a relay. A site that may see the details of the device
+    /// may also connect directly.
+    pub fn is_relay_only(&self, host: Option<&str>) -> bool {
+        self.webrtc_relay_only && !host.is_some_and(|h| self.exception_for(h).allow_fingerprinting)
     }
 
     /// True if WebGL should be blocked for `host`.
@@ -539,6 +553,13 @@ pub fn referrer_for_navigation(from_url: &str, to_url: &str, strict: bool) -> Op
     Some(format!("{}/", origin.ascii_serialization()))
 }
 
+/// The page where people sign in to Google and YouTube. It refuses the sign-in ("This browser or app
+/// may not be secure") when details of the device look made up, and there the person says who they are
+/// anyway. So the details stay as they are, but only while that page is the one of the tab or window:
+/// many sites have a frame of it, which learns nothing more than before. The script of each page looks
+/// where it is, because a view keeps its script when it goes from one site to another.
+pub const SIGN_IN_OF_GOOGLE: &str = "accounts.google.com";
+
 /// Build the minimal JavaScript protection payload for `settings` and `host`.
 ///
 /// Only blocks that are enabled (and not exempted on `host`) are emitted. When
@@ -579,9 +600,13 @@ pub fn build_protection_script(settings: &PrivacySettings, host: Option<&str>, s
     if resist_fp {
         let seed_lo = (session_seed & 0xffff_ffff) as u32;
         let seed_hi = (session_seed >> 32) as u32;
+        // An empty frame has the origin of its page, but no address of its own. A frame can't read where
+        // the page around it is when that is another site.
         body.push_str(&format!(
-            "var seedA={seed_lo}>>>0,seedB={seed_hi}>>>0;\
-var org=(typeof location!==\"undefined\"&&location.origin)||\"\";\
+            "var org=(typeof origin===\"string\"&&origin)||(typeof location!==\"undefined\"&&location.origin)||\"\",page=\"\";\
+try{{page=top.location.origin;}}catch(e){{}}\
+if(page!==\"https://{SIGN_IN_OF_GOOGLE}\"){{\
+var seedA={seed_lo}>>>0,seedB={seed_hi}>>>0;\
 var h1=(seedA^0x9e3779b9)>>>0,h2=(seedB^0x85ebca6b)>>>0;\
 for(var i=0;i<org.length;i++){{var ch=org.charCodeAt(i);h1=Math.imul(h1^ch,0x5bd1e995)>>>0;h2=Math.imul(h2^ch,0x27d4eb2d)>>>0;}}\
 h1=(h1^(h1>>>13))>>>0;h2=(h2^(h2>>>15))>>>0;\
@@ -594,6 +619,7 @@ function noiseBit(n){{return prng(n)<0.5?-1:1;}}"
         if !block_webgl {
             body.push_str(JS_FP_WEBGL_MASK);
         }
+        body.push('}');
     }
 
     if block_webgl {
@@ -605,6 +631,7 @@ function noiseBit(n){{return prng(n)<0.5?-1:1;}}"
     }
 
     if webrtc_ip {
+        body.push_str(if settings.is_relay_only(host) { "var relayOnly=true;" } else { "var relayOnly=false;" });
         body.push_str(JS_WEBRTC_PROTECT);
     }
 
@@ -641,7 +668,9 @@ const JS_FP_CANVAS: &str = r#"try{if(typeof CanvasRenderingContext2D!=="undefine
 
 const JS_FP_AUDIO: &str = r#"try{if(typeof AudioBuffer!=="undefined"&&AudioBuffer.prototype&&typeof AudioBuffer.prototype.getChannelData==="function"){var origGCD=AudioBuffer.prototype.getChannelData;var seenBuf=typeof WeakMap!=="undefined"?new WeakMap():null;AudioBuffer.prototype.getChannelData=function(ch){var data=origGCD.apply(this,arguments);try{var mask=seenBuf?(seenBuf.get(this)||0):0;var bit=1<<(ch&30);if(!(mask&bit)&&data&&data.length){if(seenBuf)seenBuf.set(this,mask|bit);var step=Math.max(1,Math.floor(data.length/64));for(var i=0;i<data.length;i+=step){data[i]+=(prng(i+((ch|0)*31))-0.5)*1e-6;}}}catch(_){}return data;};}}catch(_){}try{if(typeof AnalyserNode!=="undefined"&&AnalyserNode.prototype){if(typeof AnalyserNode.prototype.getFloatFrequencyData==="function"){var origGFF=AnalyserNode.prototype.getFloatFrequencyData;AnalyserNode.prototype.getFloatFrequencyData=function(arr){var r=origGFF.apply(this,arguments);try{if(arr&&arr.length){var step=Math.max(1,Math.floor(arr.length/32));for(var i=0;i<arr.length;i+=step){if(isFinite(arr[i]))arr[i]+=(prng(i+101)-0.5)*1e-6;}}}catch(_){}return r;};}if(typeof AnalyserNode.prototype.getByteFrequencyData==="function"){var origGBF=AnalyserNode.prototype.getByteFrequencyData;AnalyserNode.prototype.getByteFrequencyData=function(arr){var r=origGBF.apply(this,arguments);try{if(arr&&arr.length){var step=Math.max(1,Math.floor(arr.length/32));for(var i=0;i<arr.length;i+=step){var v=arr[i];if(v>0&&v<255)arr[i]=v+noiseBit(i+211);}}}catch(_){}return r;};}}}catch(_){}"#;
 
-const JS_FP_HARDWARE: &str = r#"try{var emptyList=function(){var o={length:0,item:function(){return null;},namedItem:function(){return null;},refresh:function(){}};if(typeof Symbol!=="undefined"&&Symbol.iterator){o[Symbol.iterator]=function(){return{next:function(){return{done:true,value:undefined};}};};}return Object.freeze(o);};defNav("hardwareConcurrency",4);defNav("deviceMemory",8);defNav("plugins",emptyList());defNav("mimeTypes",emptyList());if(typeof Screen!=="undefined"&&Screen.prototype){defVal(Screen.prototype,"colorDepth",24);defVal(Screen.prototype,"pixelDepth",24);}else if(typeof screen!=="undefined"){defVal(screen,"colorDepth",24);defVal(screen,"pixelDepth",24);}if(typeof Performance!=="undefined"&&Performance.prototype&&typeof Performance.prototype.now==="function"){var origNow=Performance.prototype.now;Performance.prototype.now=function(){return Math.round(origNow.call(this)*10)/10;};}else if(typeof performance!=="undefined"&&typeof performance.now==="function"){var origPerfNow=performance.now.bind(performance);performance.now=function(){return Math.round(origPerfNow()*10)/10;};}}catch(_){}"#;
+/// `navigator.plugins` stays as it is. Every browser that shows PDF files gives the same five names, so
+/// it tells nobody apart, and sites take an empty list for a program without a person.
+const JS_FP_HARDWARE: &str = r#"try{defNav("hardwareConcurrency",4);defNav("deviceMemory",8);if(typeof Screen!=="undefined"&&Screen.prototype){defVal(Screen.prototype,"colorDepth",24);defVal(Screen.prototype,"pixelDepth",24);}else if(typeof screen!=="undefined"){defVal(screen,"colorDepth",24);defVal(screen,"pixelDepth",24);}if(typeof Performance!=="undefined"&&Performance.prototype&&typeof Performance.prototype.now==="function"){var origNow=Performance.prototype.now;Performance.prototype.now=function(){return Math.round(origNow.call(this)*10)/10;};}else if(typeof performance!=="undefined"&&typeof performance.now==="function"){var origPerfNow=performance.now.bind(performance);performance.now=function(){return Math.round(origPerfNow()*10)/10;};}}catch(_){}"#;
 
 const JS_FP_WEBGL_MASK: &str = r#"try{var maskGL=function(Ctor){if(!Ctor||!Ctor.prototype||typeof Ctor.prototype.getParameter!=="function")return;var origGP=Ctor.prototype.getParameter;Ctor.prototype.getParameter=function(p){if(p===0x9245)return "Generic";if(p===0x9246)return "Generic Renderer";return origGP.apply(this,arguments);};};if(typeof WebGLRenderingContext!=="undefined")maskGL(WebGLRenderingContext);if(typeof WebGL2RenderingContext!=="undefined")maskGL(WebGL2RenderingContext);}catch(_){}"#;
 
@@ -649,7 +678,9 @@ const JS_BLOCK_WEBGL: &str = r#"try{var blockGL=function(Ctor){if(!Ctor||!Ctor.p
 
 const JS_BLOCK_WEBGPU: &str = r#"try{defNav("gpu",undefined);}catch(_){}"#;
 
-const JS_WEBRTC_PROTECT: &str = r#"try{var localCand=/(?:typ\s+host\b|\.local\b|\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|f[cd][0-9a-f]{2}:|fe80:))/i;var isBlockedCand=function(c){return !!(c&&typeof c.candidate==="string"&&c.candidate.length>0&&localCand.test(c.candidate));};var stripSdp=function(desc){if(!desc||typeof desc.sdp!=="string")return desc;var sdp=desc.sdp.split("\r\n").filter(function(l){return !(l.indexOf("a=candidate:")===0&&localCand.test(l));}).join("\r\n");return {type:desc.type,sdp:sdp};};var patchedProtos=typeof WeakSet!=="undefined"?new WeakSet():null;var wrapPC=function(name){var Orig=window[name];if(typeof Orig!=="function")return;var WrappedPC=function(cfg,constraints){var next=cfg&&typeof cfg==="object"?Object.assign({},cfg):{};next.iceTransportPolicy="relay";return arguments.length>1?new Orig(next,constraints):new Orig(next);};WrappedPC.prototype=Orig.prototype;try{Object.setPrototypeOf(WrappedPC,Orig);}catch(_){}if(!patchedProtos||!patchedProtos.has(Orig.prototype)){if(patchedProtos)patchedProtos.add(Orig.prototype);if(typeof Orig.prototype.setConfiguration==="function"){var origSC=Orig.prototype.setConfiguration;Orig.prototype.setConfiguration=function(cfg){var next=cfg&&typeof cfg==="object"?Object.assign({},cfg):{};next.iceTransportPolicy="relay";return origSC.call(this,next);};}if(typeof Orig.prototype.addEventListener==="function"){var origAEL=Orig.prototype.addEventListener;Orig.prototype.addEventListener=function(type,fn,opts){if(type==="icecandidate"&&typeof fn==="function"){var wrapped=function(ev){if(ev&&isBlockedCand(ev.candidate))return;return fn.call(this,ev);};return origAEL.call(this,type,wrapped,opts);}return origAEL.apply(this,arguments);};}var desc=Object.getOwnPropertyDescriptor(Orig.prototype,"onicecandidate");if(desc&&desc.set){Object.defineProperty(Orig.prototype,"onicecandidate",{get:desc.get,set:function(fn){if(typeof fn!=="function")return desc.set.call(this,fn);return desc.set.call(this,function(ev){if(ev&&isBlockedCand(ev.candidate))return;return fn.call(this,ev);});},configurable:true});}["localDescription","currentLocalDescription","pendingLocalDescription"].forEach(function(prop){var d=Object.getOwnPropertyDescriptor(Orig.prototype,prop);if(d&&d.get){Object.defineProperty(Orig.prototype,prop,{get:function(){return stripSdp(d.get.call(this));},configurable:true});}});}try{Object.defineProperty(window,name,{value:WrappedPC,writable:true,configurable:true});}catch(_){}};wrapPC("RTCPeerConnection");wrapPC("webkitRTCPeerConnection");}catch(_){}"#;
+/// Leaves out of what a page learns the addresses of this computer in the local network. The calls
+/// themselves go on using them.
+const JS_WEBRTC_PROTECT: &str = r#"try{var localCand=/(?:typ\s+host\b|\.local\b)/i;var localAddr=/(?:\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|f[cd][0-9a-f]{2}:|fe80:))/i;var clean=function(l){return l.replace(/ raddr \S+ rport \d+/i," raddr 0.0.0.0 rport 0");};var hideCand=function(ev){var c=ev&&ev.candidate;if(!c||typeof c.candidate!=="string"||!c.candidate)return true;if(localCand.test(c.candidate))return false;var text=clean(c.candidate);if(text!==c.candidate){try{Object.defineProperty(ev,"candidate",{value:new RTCIceCandidate({candidate:text,sdpMid:c.sdpMid,sdpMLineIndex:c.sdpMLineIndex,usernameFragment:c.usernameFragment})});}catch(_){return false;}}return true;};var stripSdp=function(desc){if(!desc||typeof desc.sdp!=="string")return desc;var sdp=desc.sdp.split("\r\n").filter(function(l){return !(l.indexOf("a=candidate:")===0&&localCand.test(l));}).map(function(l){return l.indexOf("a=candidate:")===0?clean(l):/^(?:c=|a=rtcp:)/.test(l)&&localAddr.test(l)?l.replace(/IP[46] \S+/,"IP4 0.0.0.0"):l;}).join("\r\n");return {type:desc.type,sdp:sdp};};var patchedProtos=typeof WeakSet!=="undefined"?new WeakSet():null;var wrapPC=function(name){var Orig=window[name];if(typeof Orig!=="function")return;var WrappedPC=function(cfg,constraints){var next=cfg&&typeof cfg==="object"?Object.assign({},cfg):{};if(relayOnly)next.iceTransportPolicy="relay";return arguments.length>1?new Orig(next,constraints):new Orig(next);};WrappedPC.prototype=Orig.prototype;try{Object.setPrototypeOf(WrappedPC,Orig);}catch(_){}if(!patchedProtos||!patchedProtos.has(Orig.prototype)){if(patchedProtos)patchedProtos.add(Orig.prototype);if(typeof Orig.prototype.setConfiguration==="function"){var origSC=Orig.prototype.setConfiguration;Orig.prototype.setConfiguration=function(cfg){var next=cfg&&typeof cfg==="object"?Object.assign({},cfg):{};if(relayOnly)next.iceTransportPolicy="relay";return origSC.call(this,next);};}if(typeof Orig.prototype.addEventListener==="function"){var origAEL=Orig.prototype.addEventListener;Orig.prototype.addEventListener=function(type,fn,opts){if(type==="icecandidate"&&typeof fn==="function"){var wrapped=function(ev){if(!hideCand(ev))return;return fn.call(this,ev);};return origAEL.call(this,type,wrapped,opts);}return origAEL.apply(this,arguments);};}var desc=Object.getOwnPropertyDescriptor(Orig.prototype,"onicecandidate");if(desc&&desc.set){Object.defineProperty(Orig.prototype,"onicecandidate",{get:desc.get,set:function(fn){if(typeof fn!=="function")return desc.set.call(this,fn);return desc.set.call(this,function(ev){if(!hideCand(ev))return;return fn.call(this,ev);});},configurable:true});}["localDescription","currentLocalDescription","pendingLocalDescription"].forEach(function(prop){var d=Object.getOwnPropertyDescriptor(Orig.prototype,prop);if(d&&d.get){Object.defineProperty(Orig.prototype,prop,{get:function(){return stripSdp(d.get.call(this));},configurable:true});}});}try{Object.defineProperty(window,name,{value:WrappedPC,writable:true,configurable:true});}catch(_){}};wrapPC("RTCPeerConnection");wrapPC("webkitRTCPeerConnection");}catch(_){}"#;
 
 const JS_BLOCK_SENSORS: &str = r#"try{var rejectSensor=function(){try{return Promise.reject(new DOMException("Blocked by privacy policy","NotAllowedError"));}catch(_){return Promise.reject(new Error("Blocked by privacy policy"));}};defNav("getBattery",rejectSensor);defNav("getGamepads",function(){return [];});defNav("usb",undefined);defNav("bluetooth",undefined);defNav("serial",undefined);defNav("hid",undefined);if(typeof window!=="undefined")defVal(window,"IdleDetector",undefined);var blockedEv={deviceorientation:1,deviceorientationabsolute:1,devicemotion:1};var wrapSensorAdd=function(target){if(!target||typeof target.addEventListener!=="function")return;var orig=target.addEventListener;target.addEventListener=function(type){if(typeof type==="string"&&blockedEv[type.toLowerCase()])return;return orig.apply(this,arguments);};};if(typeof EventTarget!=="undefined"&&EventTarget.prototype)wrapSensorAdd(EventTarget.prototype);if(typeof window!=="undefined"&&typeof window.addEventListener==="function"&&(typeof EventTarget==="undefined"||!EventTarget.prototype||window.addEventListener!==EventTarget.prototype.addEventListener))wrapSensorAdd(window);if(typeof window!=="undefined"){["ondeviceorientation","ondeviceorientationabsolute","ondevicemotion"].forEach(function(ev){try{Object.defineProperty(window,ev,{get:function(){return null;},set:function(){},configurable:true});}catch(_){}});}}catch(_){}"#;
 
@@ -676,6 +707,7 @@ mod tests {
             block_webgl: false,
             block_webgpu: false,
             webrtc_ip_protection: false,
+            webrtc_relay_only: false,
             block_hardware_sensors: false,
             block_beacon_ping: false,
             clipboard_permissions_guard: false,
@@ -808,6 +840,7 @@ mod tests {
         assert!(fp_script.contains("toDataURL"));
         assert!(fp_script.contains("getChannelData"));
         assert!(fp_script.contains("hardwareConcurrency"));
+        assert!(!fp_script.contains("plugins"), "an empty list looks like a program without a person");
         assert!(fp_script.contains("0x9245"));
         assert!(!fp_script.contains("/webgl/i"));
         assert!(!fp_script.contains("OffscreenCanvas"));
@@ -882,6 +915,7 @@ mod tests {
         assert!(!std_cfg.https_only);
         assert!(!std_cfg.clipboard_permissions_guard, "sites may ask");
         assert!(std_cfg.webrtc_ip_protection);
+        assert!(!std_cfg.webrtc_relay_only, "calls connect");
         assert!(std_cfg.strip_tracking_params);
 
         let strict_cfg = PrivacySettings::strict();
@@ -893,6 +927,7 @@ mod tests {
         assert!(strict_cfg.https_only);
         assert!(strict_cfg.clipboard_permissions_guard);
         assert!(strict_cfg.do_not_track);
+        assert!(strict_cfg.webrtc_relay_only);
 
         let priv_cfg = PrivacySettings::private_window_defaults();
         assert_eq!(priv_cfg.detect_profile(), PrivacyProfile::Custom);
@@ -902,6 +937,7 @@ mod tests {
         assert!(priv_cfg.clipboard_permissions_guard);
         assert!(priv_cfg.block_hardware_sensors);
         assert!(priv_cfg.do_not_track);
+        assert!(priv_cfg.webrtc_relay_only);
         assert!(!priv_cfg.block_webgl);
         assert!(!priv_cfg.block_webgpu);
 

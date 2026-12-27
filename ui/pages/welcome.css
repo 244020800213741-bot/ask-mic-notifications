@@ -10,7 +10,7 @@
 
 .welcome-card {
   width: min(680px, 100%);
-  height: min(600px, 100%);
+  height: min(668px, 100%);
   display: flex;
   flex-direction: column;
   border: 1px solid var(--border-subtle);
@@ -196,15 +196,71 @@
   visibility: visible;
 }
 
+.welcome-mode {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.welcome-mode h3 {
+  margin: 0;
+}
+
+.welcome-mode .segmented label {
+  min-width: 84px;
+}
+
+.welcome-mode .segmented span {
+  width: 100%;
+}
+
+.welcome-follow {
+  justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+/* Five in a row, and what is left over stands in the middle of the last one. */
 .welcome-theme-grid {
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(10, minmax(0, 1fr));
   gap: 8px;
 }
 
 .welcome-theme-grid .theme-card {
-  gap: 4px;
-  padding: 6px;
+  grid-column: span 2;
+  gap: 5px;
+  padding: 5px 5px 6px;
   border-radius: var(--radius);
+}
+
+.welcome-theme-grid .theme-card:nth-child(5n + 1):nth-last-child(4) {
+  grid-column: 2 / span 2;
+}
+
+.welcome-theme-grid .theme-card:nth-child(5n + 1):nth-last-child(3) {
+  grid-column: 3 / span 2;
+}
+
+.welcome-theme-grid .theme-card:nth-child(5n + 1):nth-last-child(2) {
+  grid-column: 4 / span 2;
+}
+
+.welcome-theme-grid .theme-card:nth-child(5n + 1):nth-last-child(1) {
+  grid-column: 5 / span 2;
+}
+
+.welcome-theme-grid .theme-name {
+  margin: 0 -4px;
+  overflow: hidden;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ---------- Rows: name on the left, control on the right ---------- */
@@ -246,6 +302,10 @@
 
   .welcome-theme-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .welcome-theme-grid .theme-card:nth-child(n) {
+    grid-column: auto;
   }
 
   .welcome-row {

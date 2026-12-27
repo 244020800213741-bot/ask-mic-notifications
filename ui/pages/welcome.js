@@ -23,32 +23,10 @@
   var detectedBrowsers = [];
   var selectedBrowserId = "";
   var currentPreview = null;
+  var previewWarning = "";
   var loadingPreview = false;
   var importing = false;
-
-  var THEMES = [
-    "default-dark",
-    "oled-black",
-    "graphite",
-    "midnight",
-    "nord-dark",
-    "clean-light",
-    "catppuccin-mocha",
-    "tokyo-night",
-    "rose-pine",
-    "warm-charcoal",
-  ];
-
-  var ACCENTS = [
-    "#5e8bff",
-    "#8b7bff",
-    "#c678dd",
-    "#ff6b8b",
-    "#f5a524",
-    "#4cc38a",
-    "#2ec4b6",
-    "#9aa4b2",
-  ];
+  var systemDark = true;
 
   var PRIVACY_KEYS = [
     "adBlocker",
@@ -56,6 +34,7 @@
     "blockWebgl",
     "blockWebgpu",
     "webrtcIpProtection",
+    "webrtcRelayOnly",
     "blockHardwareSensors",
     "blockBeaconPing",
     "clipboardPermissionsGuard",
@@ -73,6 +52,7 @@
     blockWebgl: false,
     blockWebgpu: false,
     webrtcIpProtection: true,
+    webrtcRelayOnly: false,
     blockHardwareSensors: false,
     blockBeaconPing: true,
     clipboardPermissionsGuard: false,
@@ -90,6 +70,7 @@
     blockWebgl: true,
     blockWebgpu: true,
     webrtcIpProtection: true,
+    webrtcRelayOnly: true,
     blockHardwareSensors: true,
     blockBeaconPing: true,
     clipboardPermissionsGuard: true,
@@ -101,9 +82,10 @@
     blockThirdPartyCookies: true,
   };
 
+  var saver = MB.saver();
+
   function saveConfig() {
-    if (!config) return;
-    MB.send({ cmd: "saveConfig", config: config });
+    if (config) saver.send(config);
   }
 
   function ensureConfig(c) {
@@ -285,109 +267,75 @@
   // Step 2: Themes, Accents & Layout
   // ------------------------------------------------------------------
 
-  function createMiniThemePreview(id) {
-    var preview = document.createElement("span");
-    preview.className = "theme-preview";
-    preview.setAttribute("data-theme-preview", id);
-    preview.setAttribute("aria-hidden", "true");
-
-    var tabs = document.createElement("span");
-    tabs.className = "tp-tabs";
-
-    var dots = document.createElement("span");
-    dots.className = "tp-dots";
-    dots.appendChild(document.createElement("i"));
-    dots.appendChild(document.createElement("i"));
-    dots.appendChild(document.createElement("i"));
-
-    var tab = document.createElement("span");
-    tab.className = "tp-tab";
-    var tabIcon = document.createElement("span");
-    tabIcon.className = "tp-tab-icon";
-    var tabBar = document.createElement("span");
-    tabBar.className = "tp-tab-bar";
-    var tabX = document.createElement("span");
-    tabX.className = "tp-tab-x";
-    tab.appendChild(tabIcon);
-    tab.appendChild(tabBar);
-    tab.appendChild(tabX);
-
-    var plus = document.createElement("span");
-    plus.className = "tp-plus";
-
-    tabs.appendChild(dots);
-    tabs.appendChild(tab);
-    tabs.appendChild(plus);
-
-    var nav = document.createElement("span");
-    nav.className = "tp-nav";
-
-    var arrows = document.createElement("span");
-    arrows.className = "tp-arrows";
-    arrows.appendChild(document.createElement("i"));
-    arrows.appendChild(document.createElement("i"));
-
-    var omni = document.createElement("span");
-    omni.className = "tp-omni";
-
-    var tools = document.createElement("span");
-    tools.className = "tp-tools";
-    tools.appendChild(document.createElement("i"));
-    tools.appendChild(document.createElement("i"));
-
-    nav.appendChild(arrows);
-    nav.appendChild(omni);
-    nav.appendChild(tools);
-
-    preview.appendChild(tabs);
-    preview.appendChild(nav);
-    return preview;
+  // The theme on the screen, as `Appearance::resolved_theme` in Rust says it.
+  function shownFamily() {
+    var mode = config.appearance.colorMode;
+    return mode === "light" || (mode === "system" && !systemDark) ? "light" : "dark";
   }
 
-  function buildThemeGrid() {
-    var grid = $("w-theme-grid");
-    grid.textContent = "";
-    THEMES.forEach(function (id) {
-      var btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "theme-card";
-      btn.dataset.themeId = id;
-      btn.setAttribute("role", "radio");
-      btn.setAttribute("aria-checked", "false");
+  function applyLook() {
+    var a = config.appearance;
+    MB.applyAppearance(Object.assign({}, a, { resolvedTheme: shownFamily() === "light" ? a.lightTheme : a.theme }));
+  }
 
-      var preview = createMiniThemePreview(id);
+  function changeLook(change) {
+    if (!config) return;
+    Object.assign(config.appearance, change);
+    applyLook();
+    renderAppearance();
+    saveConfig();
+  }
 
-      var name = document.createElement("span");
-      name.className = "theme-name";
-      name.textContent = MB.t("settings.appearance.themes." + id);
+  // Each family has its own theme, so going back and forth keeps both choices.
+  var FAMILIES = { dark: "theme", light: "lightTheme" };
 
-      btn.appendChild(preview);
-      btn.appendChild(name);
-      btn.addEventListener("click", function () {
-        if (!config) return;
-        config.appearance.theme = id;
-        MB.applyAppearance(config.appearance);
-        renderAppearance();
-        saveConfig();
+  function buildThemeGrids() {
+    Object.keys(FAMILIES).forEach(function (family) {
+      var grid = $("w-themes-" + family);
+      MB.THEMES[family].forEach(function (id) {
+        var card = document.createElement("button");
+        card.type = "button";
+        card.className = "theme-card";
+        card.dataset.themeId = id;
+        card.setAttribute("role", "radio");
+        card.innerHTML = '<span class="theme-preview" data-theme-preview="' + id + '" aria-hidden="true">' + MB.THEME_PREVIEW +
+          '</span><span class="theme-name" data-i18n="settings.appearance.themes.' + id + '"></span>';
+        card.addEventListener("click", function () {
+          var change = {};
+          change[FAMILIES[family]] = id;
+          changeLook(change);
+        });
+        grid.appendChild(card);
       });
-      grid.appendChild(btn);
+      MB.applyI18n(grid);
     });
   }
+
+  document.querySelectorAll('input[name="w-mode"]').forEach(function (el) {
+    el.addEventListener("change", function () { if (el.checked) changeLook({ colorMode: el.value }); });
+  });
+  $("w-follow").addEventListener("change", function () {
+    changeLook({ colorMode: this.checked ? "system" : systemDark ? "dark" : "light" });
+  });
 
   function buildSwatches() {
     var box = $("w-swatches");
     box.textContent = "";
-    ACCENTS.forEach(function (color) {
+    Object.keys(MB.ACCENTS).forEach(function (name) {
+      var color = MB.ACCENTS[name];
       var b = document.createElement("button");
       b.type = "button";
       b.className = "swatch";
       b.dataset.color = color;
       b.style.setProperty("--c", color);
-      b.setAttribute("aria-label", color);
+      b.setAttribute("data-i18n-title", "settings.appearance.accents." + name);
+      b.title = MB.t(b.dataset.i18nTitle);
+      b.setAttribute("aria-label", b.title);
       b.addEventListener("click", function () {
         if (!config) return;
         config.appearance.accentColor = color;
-        MB.applyAppearance(config.appearance);
+        config.appearance.accentFromTheme = false;
+        applyLook();
         renderAppearance();
         saveConfig();
       });
@@ -399,22 +347,27 @@
     el.addEventListener("change", function () {
       if (!config || !el.checked) return;
       config.appearance.layout = el.value;
-      MB.applyAppearance(config.appearance);
+      applyLook();
       saveConfig();
     });
   });
 
   function renderAppearance() {
-    var theme = (config && config.appearance && config.appearance.theme) || "default-dark";
-    var accent = ((config && config.appearance && config.appearance.accentColor) || "#5e8bff").toLowerCase();
-    var layout = (config && config.appearance && config.appearance.layout) || "standard";
+    var look = (config && config.appearance) || {};
+    var shown = config ? shownFamily() : "dark";
+    var accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim().toLowerCase();
+    var layout = look.layout || "standard";
 
-    document.querySelectorAll("#w-theme-grid .theme-card").forEach(function (card) {
-      var on = card.dataset.themeId === theme;
-      card.classList.toggle("selected", on);
-      card.setAttribute("aria-checked", on ? "true" : "false");
-      var label = card.querySelector(".theme-name");
-      if (label) label.textContent = MB.t("settings.appearance.themes." + card.dataset.themeId);
+    document.querySelectorAll('input[name="w-mode"]').forEach(function (el) { el.checked = el.value === shown; });
+    $("w-follow").checked = look.colorMode === "system";
+    Object.keys(FAMILIES).forEach(function (family) {
+      var grid = $("w-themes-" + family);
+      grid.hidden = family !== shown;
+      grid.querySelectorAll(".theme-card").forEach(function (card) {
+        var on = card.dataset.themeId === (look[FAMILIES[family]] || (family === "dark" ? "default-dark" : "clean-light"));
+        card.classList.toggle("selected", on);
+        card.setAttribute("aria-checked", String(on));
+      });
     });
     document.querySelectorAll("#w-swatches .swatch").forEach(function (sw) {
       sw.classList.toggle("selected", sw.dataset.color === accent);
@@ -539,10 +492,10 @@
     MB.send({ cmd: "previewBrowser", browserId: b.id, historyRange: "days90" });
   }
 
-  function setHint(key) {
+  function setHint(text) {
     var hint = $("w-browsers-hint");
-    hint.hidden = !key;
-    hint.textContent = key ? MB.t(key) : "";
+    hint.hidden = !text;
+    hint.textContent = text || "";
   }
 
   function number(n) {
@@ -550,11 +503,11 @@
   }
 
   function renderPreview() {
-    if (loadingPreview) setHint("settings.migration.previewLoading");
-    var p = currentPreview;
-    $("w-preview-grid").hidden = !p || loadingPreview;
-    if (!p || loadingPreview) return;
-    setHint(null);
+    var p = loadingPreview ? null : currentPreview;
+    $("w-preview-grid").hidden = !p;
+    if (scanningBrowsers || !selectedBrowser()) return;
+    setHint(loadingPreview ? MB.t("settings.migration.previewLoading") : p && previewWarning);
+    if (!p) return;
     $("w-count-bookmarks").textContent = number(p.bookmarksCount);
     $("w-count-folders").textContent = number(p.foldersCount);
     $("w-count-history").textContent = number(p.historyCount);
@@ -570,14 +523,14 @@
       scanBtn.disabled = true;
       cards.hidden = true;
       importBtn.disabled = true;
-      setHint("settings.migration.detecting");
+      setHint(MB.t("settings.migration.detecting"));
       return;
     }
     scanBtn.disabled = false;
     if (!detectedBrowsers.length) {
       cards.hidden = true;
       importBtn.disabled = true;
-      setHint(browsersScanned ? "settings.migration.noBrowsers" : null);
+      setHint(browsersScanned ? MB.t("settings.migration.noBrowsers") : "");
       return;
     }
     if (!selectedBrowser()) {
@@ -585,7 +538,7 @@
     }
     cards.hidden = false;
     importBtn.disabled = importing || !selectedBrowser();
-    if (!loadingPreview) setHint(null);
+    renderPreview();
 
     detectedBrowsers.forEach(function (b) {
       var card = document.createElement("button");
@@ -633,7 +586,7 @@
     $("w-import-progress-label").textContent = MB.t("settings.migration.progressReading");
     $("w-import-progress-bar").style.transform = "scaleX(0.05)";
     MB.send({
-      cmd: "importFromBrowserV3",
+      cmd: "importFromBrowser",
       browserId: b.id,
       bookmarks: true,
       preserveFolders: true,
@@ -689,15 +642,18 @@
       scanningBrowsers = false;
       detectedBrowsers = Array.isArray(msg.browsers) ? msg.browsers : [];
       renderBrowsers();
-      if (detectedBrowsers.length && !currentPreview) {
+      if (detectedBrowsers.length && (!currentPreview || currentPreview.browserId !== selectedBrowserId)) {
         requestPreview();
       }
       return;
     }
 
     if (msg.type === "browserPreview") {
+      // The answer about the browser chosen before can come last.
+      if (msg.preview.browserId !== selectedBrowserId) return;
       loadingPreview = false;
-      currentPreview = msg.preview || null;
+      currentPreview = msg.preview;
+      previewWarning = msg.warning || "";
       renderPreview();
       return;
     }
@@ -707,8 +663,8 @@
       var pct = Math.max(0, Math.min(100, Number(msg.percent) || 0));
       var key = "settings.migration.progressReading";
       if (msg.stage === "history") key = "settings.migration.progressHistory";
-      else if (msg.stage === "searchEngines") key = "settings.migration.progressSearch";
-      else if (msg.stage === "saving" || msg.stage === "done") key = "settings.migration.progressSaving";
+      else if (msg.stage === "search") key = "settings.migration.progressSearch";
+      else if (msg.stage === "saving") key = "settings.migration.progressSaving";
       $("w-import-progress-label").textContent = MB.t(key);
       $("w-import-progress-bar").style.transform = "scaleX(" + (pct / 100) + ")";
       return;
@@ -720,14 +676,14 @@
       $("w-import-btn").disabled = !selectedBrowser();
       var status = $("w-import-status");
       status.hidden = false;
-      if (msg.ok === false) {
+      if (msg.ok !== true) {
         status.textContent = MB.t("settings.migration.importFailed", { error: msg.error || "" });
       } else {
         status.textContent = MB.t("settings.migration.importDone", {
           bookmarks: number(msg.bookmarksImported != null ? msg.bookmarksImported : msg.bookmarksAdded),
           history: number(msg.historyImported != null ? msg.historyImported : msg.historyAdded),
           links: number(msg.quickLinksAdded),
-        });
+        }) + (msg.warning ? " " + msg.warning : "");
       }
       return;
     }
@@ -741,17 +697,21 @@
 
     if (msg.type !== "state") return;
 
-    config = msg.config;
+    var knowsAll = saver.knowsAll(msg);
+    if (!config || knowsAll) config = msg.config;
     ensureConfig(config);
     if (msg.powerStatus) powerStatus = msg.powerStatus;
     if (Array.isArray(msg.availableEnergyModes)) availableEnergyModes = msg.availableEnergyModes;
-    MB.applyAppearance(msg.appearance || config.appearance);
+    if (msg.appearance) systemDark = msg.appearance.systemDark !== false;
+    // An older answer must not bring back what was changed meanwhile.
+    if (knowsAll) MB.applyAppearance(msg.appearance || config.appearance);
+    else applyLook();
     renderAllText();
   };
 
   MB.applyI18n();
   document.title = MB.t("welcome.title");
-  buildThemeGrid();
+  buildThemeGrids();
   buildSwatches();
   renderLanguages();
   renderAppearance();

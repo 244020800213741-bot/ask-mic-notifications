@@ -25,16 +25,16 @@ use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
-use tao::dpi::LogicalPosition;
 use tao::platform::unix::WindowExtUnix;
 use tao::window::{Window, WindowBuilder};
 use webkit2gtk::ffi as wk;
 use webkit2gtk::{
     CacheModel, ContextMenuExt, CookieAcceptPolicy, CookieManagerExt, DownloadExt, HardwareAccelerationPolicy,
     HitTestResultExt, LoadEvent,
-    NavigationType, NetworkError, PermissionRequestExt, PluginError, PolicyDecisionExt, PolicyDecisionType,
+    NavigationPolicyDecision, NavigationPolicyDecisionExt, NavigationType, NetworkError, PermissionRequestExt, PluginError, PolicyDecisionExt, PolicyDecisionType,
     PolicyError, ResponsePolicyDecision, ResponsePolicyDecisionExt, ScriptDialogType, SettingsExt, URIRequestExt, URIResponseExt,
-    UserContentManagerExt, UserMediaPermissionRequestExt, UserMessage, WebContextExt,
+    UserContentInjectedFrames, UserContentManagerExt, UserMediaPermissionRequestExt, UserMessage, UserMessageExt,
+    UserScript, UserScriptInjectionTime, WebContextExt,
     WebProcessTerminationReason,
     WebViewExt, WebsiteDataManagerExtManual, WebsiteDataTypes, WindowPropertiesExt,
 };
@@ -42,21 +42,36 @@ use wry::{WebView, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
 
 use super::update::as_launched;
 use super::{
-    ClearKinds, DownloadHooks, EngineOptions, NativeFilterFn, PrivacyRequestPolicy, TabHooks, TabSignal,
+    AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, Enough, FilesDone, LinkClick, MemoryDone, NativeFilterFn, PageText,
+    PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal,
     TitlebarMetrics, WebContextMenuInfo, WindowEventSignal, WindowThemeColors, linux_chooser, linux_egl,
 };
 use crate::adblock::NativeFilter;
 use crate::config::Paths;
 use crate::dialogs::{self, Dialog, DialogGuard};
+use crate::drawer;
 use crate::energy::PowerStatus;
+use crate::keys::{self, Combo, Key};
 use crate::loads::{LoadEnd, LoadTracker};
+use crate::memory::{PageMemory, Pressure};
+use crate::timemachine::files::PageFiles;
 
 /// WebKitGTK popups are created natively (see [`Engine::attach_tab`]).
 pub const NATIVE_POPUPS: bool = true;
 /// Downloads are handled natively on the shared context.
 pub const NATIVE_DOWNLOADS: bool = true;
+
+/// Whether the downloads of the engine go on when their window closed and others are open. Their end is
+/// told all the same, so the file is not lost.
+pub const DOWNLOADS_GO_ON: bool = true;
 /// Permission requests are answered natively (see [`Engine::attach_tab`]).
 pub const NATIVE_PERMISSIONS: bool = true;
+/// See [`decide_navigation`].
+pub const NATIVE_NAVIGATION: bool = true;
+/// The engine says how a link was clicked.
+pub const TELLS_LINK_CLICKS: bool = true;
+/// The key of the shortcuts, in texts.
+pub const COMMAND_KEY: &str = "Ctrl";
 /// Whether the engine has to be told that the window is minimized.
 pub const DRAWS_WHEN_MINIMIZED: bool = false;
 /// Web views have no window of their own inside the `gtk::Fixed`: they are
@@ -65,6 +80,8 @@ pub const DRAWS_WHEN_MINIMIZED: bool = false;
 pub const CAN_RAISE: bool = false;
 /// Whether a view shows an empty area until its page, hidden and maybe suspended, draws again.
 pub const SHOWS_BEFORE_DRAWING: bool = false;
+/// Whether [`page_files`] gives everything the page has, whatever it is asked for.
+pub const FILES_AT_ONCE: bool = true;
 pub const NEW_VIEW_MIXES_KEYS: bool = false;
 /// Ads and trackers are blocked natively (WebKit content filters).
 pub const CONTENT_BLOCKING: bool = true;
@@ -100,6 +117,86 @@ impl WebViewHost {
     pub fn build<'a>(&'a self, _window: &'a Window, builder: WebViewBuilder<'a>) -> wry::Result<WebView> {
         builder.build_gtk(&self.fixed)
     }
+}
+
+/// Where the page of a view keeps what is left out of it.
+const CUT: &str = "gw-cut";
+
+/// Let the open sidebar, which the top bar draws under the page, show through it: the page leaves that
+/// part out, and draws the edge and the shadow of the sidebar beside it.
+fn leave_room(wv: &webkit2gtk::WebView) {
+    let room = Rc::new(Cell::new((0.0, 0.0)));
+    // SAFETY: only this file uses the key, always with this type.
+    unsafe { wv.set_data(CUT, Rc::clone(&room)) };
+    let clip = Rc::clone(&room);
+    wv.connect_draw(move |wv, cr| {
+        let (left, right) = clip.get();
+        if left + right > 0.0 {
+            let (width, height) = (f64::from(wv.allocated_width()), f64::from(wv.allocated_height()));
+            cr.rectangle(left, 0.0, (width - left - right).max(0.0), height);
+            cr.clip();
+        }
+        glib::Propagation::Proceed
+    });
+    let wv = wv.clone();
+    let weak = wv.downgrade();
+    wv.connect_local("draw", true, move |args| {
+        let (left, right) = room.get();
+        if left + right > 0.0
+            && let Some(wv) = weak.upgrade()
+            && let Some(cr) = args.get(1).and_then(|cr| cr.get::<gtk::cairo::Context>().ok())
+        {
+            let (edge, way) = if left > 0.0 { (left, 1.0) } else { (f64::from(wv.allocated_width()) - right, -1.0) };
+            let shadow = gtk::cairo::LinearGradient::new(edge, 0.0, edge + way * drawer::SHADE, 0.0);
+            for step in 0..=6 {
+                let part = f64::from(step) / 6.0;
+                shadow.add_color_stop_rgba(part, 0.0, 0.0, 0.0, drawer::shade(part * drawer::SHADE));
+            }
+            let _ = cr.set_source(&shadow).and_then(|()| cr.paint());
+            cr.set_source_rgba(0.5, 0.5, 0.5, 0.45);
+            cr.rectangle(if way > 0.0 { edge } else { edge - 1.0 }, 0.0, 1.0, f64::from(wv.allocated_height()));
+            let _ = cr.fill();
+        }
+        Some(false.to_value())
+    });
+}
+
+/// Leave out a part of a view: the sidebar under it shows there and gets the pointer.
+pub fn cut(view: &WebView, cut: Cut) {
+    let wv = view.webview();
+    let scale = f64::from(wv.scale_factor().max(1));
+    let (left, right) = (f64::from(cut.left) / scale, f64::from(cut.right) / scale);
+    // SAFETY: see `leave_room`, which put it there with this type.
+    if let Some(room) = unsafe { wv.data::<Rc<Cell<(f64, f64)>>>(CUT) } {
+        // SAFETY: the view holds it, and is alive here.
+        unsafe { room.as_ref() }.set((left, right));
+    }
+    if let Some(window) = wv.window() {
+        if cut == Cut::default() {
+            // SAFETY: a live window; without a region all of it gets the pointer again.
+            unsafe {
+                gtk::gdk::ffi::gdk_window_input_shape_combine_region(window.as_ptr(), std::ptr::null_mut(), 0, 0);
+            }
+        } else {
+            let (width, height) = (f64::from(cut.width) / scale, f64::from(cut.height) / scale);
+            let part = gtk::cairo::Region::create_rectangle(&gtk::cairo::RectangleInt::new(
+                left.round() as i32,
+                0,
+                (width - left - right).round() as i32,
+                height.round() as i32,
+            ));
+            window.input_shape_combine_region(&part, 0, 0);
+        }
+    }
+    wv.queue_draw();
+}
+
+/// Call `tell` once for each picture of the screen, for `lasts`, or until it returns false.
+pub fn each_frame(window: &Window, lasts: Duration, tell: impl Fn() -> bool + Send + 'static) {
+    let end = Instant::now() + lasts;
+    window.gtk_window().add_tick_callback(move |_, _| {
+        if tell() && Instant::now() < end { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+    });
 }
 
 /// How long a page may take to answer when its tab closes.
@@ -287,27 +384,58 @@ pub fn configure_window_builder(wb: WindowBuilder) -> WindowBuilder {
     wb.with_decorations(false)
 }
 
-/// Shortcuts to leave a page, answered before the page sees the key: one that is stuck in a script
-/// or behind a message can't. The others go through the page (`ui/shared/shortcuts.js`).
-fn shortcut_for(event: &gdk::EventKey) -> Option<&'static str> {
-    use gdk::keys::constants as key;
-    let mods = event.state() & gtk::accelerator_get_default_mod_mask();
-    let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
-    if mods - gdk::ModifierType::SHIFT_MASK != gdk::ModifierType::CONTROL_MASK {
-        return None;
-    }
-    let pressed = event.keyval();
-    match pressed {
-        key::Tab | key::ISO_Left_Tab | key::KP_Tab => Some(if shift { "previous-tab" } else { "next-tab" }),
-        key::Page_Down | key::KP_Page_Down if !shift => Some("next-tab"),
-        key::Page_Up | key::KP_Page_Up if !shift => Some("previous-tab"),
-        // With Caps Lock on it arrives as a capital.
-        key::w | key::W if !shift => Some("close-tab"),
-        _ => None,
-    }
+/// What the key with this number writes on an American keyboard.
+fn on_american_keyboard(code: u16) -> Option<char> {
+    const ROWS: [(u16, &str); 4] = [(10, "1234567890-="), (24, "qwertyuiop[]"), (38, "asdfghjkl;'`"), (51, "\\zxcvbnm,./")];
+    ROWS.iter().find_map(|(first, keys)| keys.chars().nth(code.checked_sub(*first)?.into()))
 }
 
-/// Connect GTK window signals for the shortcuts that must always work, mouse back/forward buttons
+fn key_of(event: &gdk::EventKey) -> Option<Key> {
+    use gdk::keys::constants as key;
+    let value = event.keyval();
+    let digits = *key::KP_0..=*key::KP_9;
+    let functions = *key::F1..=*key::F24;
+    Some(match value {
+        key::Tab | key::ISO_Left_Tab | key::KP_Tab => Key::Tab,
+        key::Page_Up | key::KP_Page_Up => Key::PageUp,
+        key::Page_Down | key::KP_Page_Down => Key::PageDown,
+        key::Home | key::KP_Home => Key::Home,
+        key::End | key::KP_End => Key::End,
+        key::Insert | key::KP_Insert => Key::Insert,
+        key::Delete | key::KP_Delete => Key::Delete,
+        key::Left | key::KP_Left => Key::Left,
+        key::Right | key::KP_Right => Key::Right,
+        key::Up | key::KP_Up => Key::Up,
+        key::Down | key::KP_Down => Key::Down,
+        key::KP_Add => Key::Char('+'),
+        key::KP_Subtract => Key::Char('-'),
+        _ if digits.contains(&*value) => Key::Char(char::from_digit(*value - *key::KP_0, 10)?),
+        _ if functions.contains(&*value) => Key::F((*value - *key::F1) as u8 + 1),
+        _ => {
+            let code = event.hardware_keycode();
+            let keymap = gdk::Keymap::for_display(&gdk::Display::default()?)?;
+            let nothing = gdk::ModifierType::empty();
+            let alone = keymap.translate_keyboard_state(code.into(), nothing, event.group().into());
+            let plain = alone.and_then(|(value, ..)| gdk::keys::Key::from(value).to_unicode());
+            return Key::on_layout(plain, on_american_keyboard(code));
+        }
+    })
+}
+
+/// What the browser does with the keys of this event.
+fn keys_pressed(event: &gdk::EventKey) -> Option<keys::Pressed> {
+    use gdk::ModifierType as Held;
+    let held = event.state();
+    // The right Alt key writes letters on many keyboards, and the desktop has the key with the logo.
+    if held.intersects(Held::MOD5_MASK | Held::SUPER_MASK | Held::HYPER_MASK) {
+        return None;
+    }
+    let has = |key| held.contains(key);
+    let (main, alt, shift) = (has(Held::CONTROL_MASK), has(Held::MOD1_MASK), has(Held::SHIFT_MASK));
+    keys::pressed(Combo::new(main, false, alt, shift, key_of(event)?))
+}
+
+/// Connect GTK window signals for the shortcuts, before the page sees the key, mouse back/forward buttons
 /// (8/9), maximize/restore state changes, and window focus activation.
 pub fn install_window_hooks(window: &Window, proxy_cb: Rc<dyn Fn(WindowEventSignal)>) {
     let gtk_window: &gtk::Window = window.gtk_window().upcast_ref();
@@ -316,9 +444,9 @@ pub fn install_window_hooks(window: &Window, proxy_cb: Rc<dyn Fn(WindowEventSign
     let cb = Rc::clone(&proxy_cb);
     gtk_window.connect_key_press_event(move |_, event| {
         super::note_input();
-        match shortcut_for(event) {
-            Some(action) => {
-                cb(WindowEventSignal::Shortcut(action.to_string()));
+        match keys_pressed(event) {
+            Some(pressed) => {
+                cb(WindowEventSignal::Keys(pressed));
                 glib::Propagation::Stop
             }
             None => glib::Propagation::Proceed,
@@ -392,17 +520,37 @@ pub fn set_default_background(view: &WebView, rgba: (u8, u8, u8, u8)) {
     view.webview().set_background_color(&color);
 }
 
-/// Pages follow the GTK setting of [`apply_window_theme`].
+/// From now on `script` runs at the start of every document and frame of the view, after those that
+/// it has.
+pub fn run_at_start(view: &WebView, script: &str) {
+    if let Some(manager) = view.webview().user_content_manager() {
+        manager.add_script(&UserScript::new(
+            script,
+            UserContentInjectedFrames::AllFrames,
+            UserScriptInjectionTime::Start,
+            &[],
+            &[],
+        ));
+    }
+}
+
+/// Pages follow GTK, see [`apply_window_theme`].
+pub const PAGE_THEME_PER_VIEW: bool = false;
 pub fn set_page_theme(_view: &WebView, _dark: bool) {}
 
+/// WebKit keeps nothing of what is typed in forms.
+pub const TYPED_TEXT_FILE: Option<&str> = None;
+
+pub fn remember_forms(_view: &WebView, _on: bool) {}
+
 pub fn apply_window_theme(_window: &Window, colors: WindowThemeColors) {
-    // Dark/light GTK variant: affects the title bar (CSD), the lists of drop-down
-    // fields and the system's dialogs.
+    // Dark/light GTK variant: affects what pages are told, the lists of their drop-down fields and
+    // the system's dialogs. The title bar is ours.
     if let Some(settings) = gtk::Settings::default() {
         settings.reset_property("gtk-theme-name");
-        settings.set_gtk_application_prefer_dark_theme(colors.dark);
+        settings.set_gtk_application_prefer_dark_theme(colors.dark_pages);
         // Many themes come in one variant only: use GTK's own instead, which has both.
-        if gtk_theme_is_dark().is_some_and(|dark| dark != colors.dark) {
+        if gtk_theme_is_dark().is_some_and(|dark| dark != colors.dark_pages) {
             settings.set_gtk_theme_name(Some("Adwaita"));
         }
     }
@@ -449,6 +597,75 @@ pub fn stop_loading(view: &WebView) {
     view.webview().stop_loading();
 }
 
+/// The engine draws it here; another thread makes the file (PNG).
+pub fn take_picture(view: &WebView, sharp: bool, done: PictureDone) {
+    let options = webkit2gtk::SnapshotOptions::NONE;
+    let region = webkit2gtk::SnapshotRegion::Visible;
+    view.webview().snapshot(region, options, gio::Cancellable::NONE, move |drawn| {
+        let pixels = drawn.map_err(|e| tracing::warn!("no picture of the page: {e}")).ok().and_then(pixels_of);
+        std::thread::spawn(move || {
+            let pixels = pixels.map(|page| if sharp { page } else { crate::pictures::small(page) });
+            done(pixels.as_ref().and_then(png_of));
+        });
+    });
+}
+
+/// Run a script that only reads, in a world of its own.
+pub fn read_page(view: &WebView, script: &'static str, done: PageText) {
+    use javascriptcore::ValueExt;
+    view.webview().evaluate_javascript(script, Some(super::OWN_WORLD), None, gio::Cancellable::NONE, move |answer| {
+        let answer = answer.map_err(|e| tracing::warn!("the page can't be read: {e}")).ok();
+        done(answer.filter(|value| value.is_string()).map(|value| ValueExt::to_str(&value).to_string()));
+    });
+}
+
+/// The files of the page as WebKit has them in its memory. It only gives all of them at once.
+pub fn page_files(view: &WebView, _urls: Vec<String>, _again: usize, done: FilesDone) -> Enough {
+    let done = Rc::new(Cell::new(Some(done)));
+    let enough = Rc::clone(&done);
+    view.webview().save(webkit2gtk::SaveMode::Mhtml, gio::Cancellable::NONE, move |archive| {
+        let Some(done) = done.take() else { return };
+        let mut bytes = Vec::new();
+        match archive {
+            // It is in memory already, so this doesn't wait.
+            Ok(stream) => {
+                while let Ok(part) = stream.read_bytes(1 << 20, gio::Cancellable::NONE)
+                    && !part.is_empty()
+                {
+                    bytes.extend_from_slice(&part);
+                }
+            }
+            Err(e) => tracing::warn!("no files of the page: {e}"),
+        }
+        done(PageFiles::Mhtml(bytes));
+    });
+    Box::new(move || {
+        if let Some(done) = enough.take() {
+            done(PageFiles::none());
+        }
+    })
+}
+
+fn pixels_of(surface: gtk::cairo::Surface) -> Option<image::RgbImage> {
+    let mut surface = gtk::cairo::ImageSurface::try_from(surface).ok()?;
+    let (width, height) = (u32::try_from(surface.width()).ok()?, u32::try_from(surface.height()).ok()?);
+    let stride = usize::try_from(surface.stride()).ok()?;
+    let data = surface.data().ok()?;
+    // Four bytes per pixel, blue first on every computer we support. A page is never see-through.
+    let row = |y: usize| data.get(y * stride..)?.get(..width as usize * 4);
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    for y in 0..height as usize {
+        rgb.extend(row(y)?.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]));
+    }
+    image::RgbImage::from_raw(width, height, rgb)
+}
+
+fn png_of(pixels: &image::RgbImage) -> Option<Vec<u8>> {
+    let mut file = std::io::Cursor::new(Vec::new());
+    pixels.write_to(&mut file, image::ImageFormat::Png).ok()?;
+    Some(file.into_inner())
+}
+
 /// Ask for the first page of a view again.
 pub fn load_again(view: &WebView, url: &str) -> wry::Result<()> {
     view.load_url(url)
@@ -465,18 +682,15 @@ pub fn paste_from_menu(_view: &WebView) -> bool {
     false
 }
 
-pub fn show_context_menu(menu: &muda::Menu, window: &Window, position: LogicalPosition<f64>) {
-    use muda::ContextMenu;
-    let gtk_window: &gtk::Window = window.gtk_window().upcast_ref();
-    menu.show_context_menu_for_gtk_window(gtk_window, Some(position.into()));
-}
-
 pub fn set_background(_view: &WebView, _background: bool, _can_suspend: bool) {
     // WebKitGTK throttles hidden views on its own.
 }
 
 /// Not needed: see [`DRAWS_WHEN_MINIMIZED`].
 pub fn set_drawn(_view: &WebView, _drawn: bool) {}
+
+/// Not needed: see [`DRAWS_WHEN_MINIMIZED`].
+pub fn trim_working_set() {}
 
 /// Bring a child web view above its siblings (the overlay).
 pub fn raise(_view: &WebView) {
@@ -522,28 +736,42 @@ pub fn open_path(path: &Path) -> bool {
     spawn_detached("xdg-open", &[path.as_os_str()])
 }
 
-/// Show a downloaded file in the file manager (its folder, at least).
+/// Show a downloaded file in the file manager: selected there, where the file manager can do it.
 pub fn reveal_path(path: &Path) -> bool {
-    // org.freedesktop.FileManager1 selects the file where supported.
-    let uri = format!("file://{}", path.display());
-    let ok = as_launched(&mut std::process::Command::new("dbus-send"))
-        .args([
-            "--session",
-            "--dest=org.freedesktop.FileManager1",
-            "--type=method_call",
-            "/org/freedesktop/FileManager1",
-            "org.freedesktop.FileManager1.ShowItems",
-            &format!("array:string:{uri}"),
-            "string:",
-        ])
-        .status()
-        .is_ok_and(|s| s.success());
-    ok || path.parent().is_some_and(|dir| spawn_detached("xdg-open", &[dir.as_os_str()]))
+    const FILES: &str = "org.freedesktop.FileManager1";
+    let (question, folder) = (files_to_show(path), path.parent().map(Path::to_path_buf));
+    let open_folder = move || {
+        if let Some(folder) = &folder {
+            open_path(folder);
+        }
+    };
+    gio::bus_get(gio::BusType::Session, gio::Cancellable::NONE, move |bus| {
+        let Ok(bus) = bus else { return open_folder() };
+        let (place, wait) = ("/org/freedesktop/FileManager1", 5_000);
+        let none = gio::Cancellable::NONE;
+        let flags = gio::DBusCallFlags::NONE;
+        bus.call(Some(FILES), place, FILES, "ShowItems", Some(&question), None, flags, wait, none, move |answer| {
+            if let Err(e) = answer {
+                tracing::debug!("no file manager can select a file: {e}");
+                open_folder();
+            }
+        });
+    });
+    true
+}
+
+/// The addresses of the files and the token of the launch, which the browser doesn't have.
+fn files_to_show(path: &Path) -> glib::Variant {
+    (vec![gio::File::for_path(path).uri().to_string()], "").to_variant()
 }
 
 fn spawn_detached(program: &str, args: &[&std::ffi::OsStr]) -> bool {
     match as_launched(&mut std::process::Command::new(program)).args(args).spawn() {
-        Ok(_) => true,
+        Ok(child) => {
+            // Once it ends, somebody has to ask how. Until then the system keeps it in its list.
+            glib::child_watch_add_local(glib::Pid(child.id().cast_signed()), |_, _| {});
+            true
+        }
         Err(e) => {
             tracing::warn!("could not run {program}: {e}");
             false
@@ -601,8 +829,88 @@ impl Drop for PowerWatch {
     }
 }
 
-/// Detect whether the active GTK theme prefers dark mode; defaults to `true`.
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const PORTAL_SETTINGS: &str = "org.freedesktop.portal.Settings";
+const APPEARANCE: &str = "org.freedesktop.appearance";
+
+/// The mode of the desktop, from the portal that all of the current ones have. `None` also when it has
+/// no preference.
+fn desktop_prefers_dark() -> Option<bool> {
+    let question = (APPEARANCE, "color-scheme").to_variant();
+    let answer = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
+        .and_then(|bus| {
+            bus.call_sync(
+                Some(PORTAL),
+                PORTAL_PATH,
+                PORTAL_SETTINGS,
+                "Read",
+                Some(&question),
+                None,
+                gio::DBusCallFlags::NONE,
+                500,
+                gio::Cancellable::NONE,
+            )
+        })
+        .inspect_err(|e| tracing::debug!("the desktop doesn't tell its colours: {e}"))
+        .ok()?;
+    scheme_in(&answer)
+}
+
+/// The number is wrapped in one or more variants, which differs between versions of the portal.
+fn scheme_in(answer: &glib::Variant) -> Option<bool> {
+    let mut value = answer.clone();
+    while matches!(value.type_().as_str(), "v" | "(v)") {
+        value = if value.is_container() && value.type_().as_str() == "(v)" { value.child_value(0) } else { value.as_variant()? };
+    }
+    match value.get::<u32>()? {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+/// Tells when the desktop goes from light to dark, or back, while it lives.
+pub struct ThemeWatch {
+    subscription: Rc<RefCell<Option<gio::SignalSubscription>>>,
+    cancel: gio::Cancellable,
+}
+
+impl ThemeWatch {
+    pub fn start(on_change: Rc<dyn Fn()>) -> Self {
+        let watch = Self { subscription: Rc::default(), cancel: gio::Cancellable::new() };
+        let slot = Rc::clone(&watch.subscription);
+        gio::bus_get(gio::BusType::Session, Some(&watch.cancel), move |bus| {
+            let bus = match bus {
+                Ok(bus) => bus,
+                Err(e) => return tracing::debug!("no changes of the desktop's colours: {e}"),
+            };
+            *slot.borrow_mut() = Some(bus.subscribe_to_signal(
+                Some(PORTAL),
+                Some(PORTAL_SETTINGS),
+                Some("SettingChanged"),
+                Some(PORTAL_PATH),
+                Some(APPEARANCE),
+                gio::DBusSignalFlags::NONE,
+                move |_| on_change(),
+            ));
+        });
+        watch
+    }
+}
+
+impl Drop for ThemeWatch {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.subscription.borrow_mut().take();
+    }
+}
+
+/// Whether the desktop is dark: what its portal says, else the GTK theme. Defaults to `true`.
 pub fn system_prefers_dark() -> bool {
+    if let Some(dark) = desktop_prefers_dark() {
+        return dark;
+    }
     let Some(settings) = gtk::Settings::default() else {
         return true;
     };
@@ -638,19 +946,31 @@ pub fn pick_save_file_off_thread(
     None
 }
 
-pub fn complete_blob_download(_token: u64, _chosen_path: Option<PathBuf>) {}
-
 /// Open the system save dialog parented to `window`.
 pub fn pick_save_file(window: &Window, default_dir: Option<&Path>, suggested_name: &str) -> Option<PathBuf> {
     let parent: &gtk::Window = window.gtk_window().upcast_ref();
     linux_chooser::pick(Some(parent), gtk::FileChooserAction::Save, default_dir, suggested_name)
 }
 
-/// On-demand per-tab renderer memory estimate in MiB.
-/// WebKitGTK does not expose a per-tab web process PID on `WebView`, so this
-/// returns `None`.
-pub fn tab_memory_mb(_view: &WebView) -> Option<f32> {
-    None
+/// What the web process of the page takes. Only that process knows its number, and
+/// `linux_extension.c` answers for it. Our own pages (`ours`) share the one of the top bar.
+pub fn tab_memory(view: &WebView, ours: bool, done: MemoryDone) {
+    let question = UserMessage::new("process", None);
+    view.webview().send_message_to_page(&question, gio::Cancellable::NONE, move |answer| {
+        let process = answer.ok().and_then(|m| m.parameters()).and_then(|p| p.get::<i32>());
+        // Adding up the pages of a large process takes some milliseconds.
+        std::thread::spawn(move || {
+            let mb = process.and_then(|id| proportional_mb(&format!("/proc/{id}")));
+            done(mb.map(|mb| PageMemory { mb, shared: ours }));
+        });
+    });
+}
+
+/// The memory of a process, with its part of what it shares with others.
+fn proportional_mb(process: &str) -> Option<f32> {
+    let all = std::fs::read_to_string(format!("{process}/smaps_rollup")).ok()?;
+    let kb: f32 = all.lines().find_map(|line| line.strip_prefix("Pss:"))?.split_whitespace().next()?.parse().ok()?;
+    Some(kb / 1024.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -959,13 +1279,13 @@ unsafe extern "C" fn on_identifiers(
         let name = unsafe { CStr::from_ptr(id) };
         if !name.to_str().is_ok_and(|name| ctx.keep.owns_list(name)) {
             tracing::debug!("removing old content filter {name:?}");
-            // SAFETY: fire-and-forget removal; no callback data.
+            // SAFETY: the store is alive and copies the name; the callback takes no data.
             unsafe {
                 wk::webkit_user_content_filter_store_remove(
                     ctx.store.0,
                     id,
                     std::ptr::null_mut(),
-                    None,
+                    Some(on_removed),
                     std::ptr::null_mut(),
                 )
             };
@@ -974,6 +1294,22 @@ unsafe extern "C" fn on_identifiers(
     }
     // SAFETY: frees the strv returned above.
     unsafe { glib::ffi::g_strfreev(ids) };
+}
+
+/// The removal needs somebody to tell its end to: WebKit does nothing without it.
+unsafe extern "C" fn on_removed(
+    store: *mut glib::gobject_ffi::GObject,
+    result: *mut gio::ffi::GAsyncResult,
+    _data: glib::ffi::gpointer,
+) {
+    let mut error = std::ptr::null_mut();
+    // SAFETY: called by the store, with a result of its own.
+    unsafe { wk::webkit_user_content_filter_store_remove_finish(store.cast(), result, &mut error) };
+    if !error.is_null() {
+        // SAFETY: the error is a valid GError we own.
+        let error: glib::Error = unsafe { glib::translate::from_glib_full(error) };
+        tracing::debug!("an old content filter stays: {error}");
+    }
 }
 
 fn start_filter_load(filters_dir: &Path, state: SharedFilter, rules: NativeFilter) {
@@ -1038,12 +1374,25 @@ pub struct Engine {
     /// See [`header_flags`]. Web processes get it when they start.
     header_flags: Rc<Cell<u32>>,
     permissions: PermissionAnswers,
-    _downloads: Rc<RunningDownloads>,
+    downloads: Rc<RunningDownloads>,
+    /// The engine goes on when this window closes before another one of the same profile.
+    on_download: Option<glib::SignalHandlerId>,
 }
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let (Some(context), Some(handler)) = (&self.context, self.on_download.take()) {
+            context.disconnect(handler);
+        }
+    }
+}
+
+/// The id that a download of the engine gets once it has a place on disk.
+type DownloadId = Rc<Cell<Option<u64>>>;
 
 /// The engine's downloads of every window. Some may have ended already.
 #[derive(Default)]
-struct RunningDownloads(RefCell<Vec<glib::WeakRef<webkit2gtk::Download>>>);
+struct RunningDownloads(RefCell<Vec<(DownloadId, glib::WeakRef<webkit2gtk::Download>)>>);
 
 impl RunningDownloads {
     /// One list for all windows, for as long as one is open.
@@ -1058,10 +1407,18 @@ impl RunningDownloads {
         })
     }
 
-    fn add(&self, download: &webkit2gtk::Download) {
+    fn add(&self, id: DownloadId, download: &webkit2gtk::Download) {
         let mut list = self.0.borrow_mut();
-        list.retain(|d| d.upgrade().is_some());
-        list.push(download.downgrade());
+        list.retain(|(_, d)| d.upgrade().is_some());
+        list.push((id, download.downgrade()));
+    }
+
+    fn cancel(&self, id: u64) {
+        let found = self.0.borrow().iter().find(|(of, _)| of.get() == Some(id)).and_then(|(_, d)| d.upgrade());
+        // Outside of the borrow: the engine reports the end right here.
+        if let Some(download) = found {
+            download.cancel();
+        }
     }
 }
 
@@ -1069,7 +1426,7 @@ impl Drop for RunningDownloads {
     /// The last window closed. Told to stop, the engine removes the unfinished file; ended in the
     /// middle of it, it may not.
     fn drop(&mut self) {
-        for download in self.0.take() {
+        for (_, download) in self.0.take() {
             if let Some(download) = download.upgrade() {
                 download.cancel();
             }
@@ -1088,14 +1445,28 @@ impl Engine {
         let filter: Rc<RefCell<FilterState>> = Rc::default();
         let header_flags: Rc<Cell<u32>> = Rc::default();
         let running = RunningDownloads::shared();
-        if let Some(ctx) = &context {
+        let on_download = context.as_ref().map(|ctx| {
             connect_web_extension(ctx, paths.data_dir.join("web-extension"), Rc::clone(&header_flags));
             ctx.set_cache_model(cache_model());
-            connect_downloads(ctx, downloads, Rc::clone(&filter), Rc::downgrade(&running));
-        }
+            connect_downloads(ctx, &chrome_wv, downloads, Rc::clone(&filter), Rc::downgrade(&running))
+        });
         // Lazy content filter loading: avoid filter I/O and compilation at
         // 0-tab startup or when the blocker is turned off.
-        Self { context, filter, filters_dir: paths.filters_dir(), rules, header_flags, permissions: Rc::default(), _downloads: running }
+        Self {
+            context,
+            filter,
+            filters_dir: paths.filters_dir(),
+            rules,
+            header_flags,
+            permissions: Rc::default(),
+            downloads: running,
+            on_download,
+        }
+    }
+
+    /// Stop a download of the engine at once, also when nothing arrives any more.
+    pub fn cancel_download(&self, id: u64) {
+        self.downloads.cancel(id);
     }
 
     /// Use these request headers from now on, also in the pages that are open.
@@ -1110,6 +1481,9 @@ impl Engine {
 
     /// No-op on Linux (window signals come from [`install_window_hooks`]).
     pub fn set_window_signal_handler(&self, _handler: Rc<dyn Fn(WindowEventSignal)>) {}
+
+    /// The window gets the keys before its views: see [`install_window_hooks`].
+    pub fn watch_keys(&self, _view: &WebView) {}
 
     /// Load the filter for the current settings and lists, unless it is the one in use.
     fn ensure_filter_loaded(&self) {
@@ -1126,6 +1500,7 @@ impl Engine {
     /// Show the browser's own menu in a page instead of WebKit's, which ignores
     /// the theme and the language of the browser.
     pub fn attach_menu(&self, view: &WebView, signal: Rc<dyn Fn(TabSignal)>) {
+        leave_room(&view.webview());
         view.webview().connect_context_menu(move |_, menu, event, hit| {
             // Opened with the keyboard there is no pointer to follow.
             let (x, y) = event.coords().unwrap_or((8.0, 8.0));
@@ -1151,6 +1526,7 @@ impl Engine {
         let options = LAST_OPTIONS.with(Cell::take);
         let wv = view.webview();
         tune_settings(&wv, options);
+        leave_room(&wv);
         draw_when_ready(&wv);
         swipe_when_used(&wv);
         if let Some(opts) = options
@@ -1200,19 +1576,7 @@ impl Engine {
 
         // Permission guard: silently deny invasive permission requests when enabled, else ask.
         // (WebKitGTK has no prompt of its own: what nobody answers is refused.)
-        let privacy_policy = Rc::clone(&hooks.privacy_policy);
-        let text = Rc::clone(&hooks.text);
-        let answers = Rc::clone(&self.permissions);
-        wv.connect_permission_request(move |wv, request| {
-            // The engine decides the rest: the pointer lock of games works, the others are refused.
-            let Some(question) = permission_question(request) else { return false };
-            if (privacy_policy)().clipboard_permissions_guard {
-                request.deny();
-            } else {
-                ask_permission(wv, request, question, &text, &answers);
-            }
-            true
-        });
+        guard_permissions(&wv, &hooks, &self.permissions);
 
         // Our own error page on TLS or load errors.
         // WebKit has no ids for loads: count the ones that start. It reports the main frame only.
@@ -1243,12 +1607,12 @@ impl Engine {
         };
         let tls_failed = failed.clone();
         let signal = Rc::clone(&hooks.signal);
-        wv.connect_load_failed_with_tls_errors(move |_, failing_uri, _, _| {
+        wv.connect_load_failed_with_tls_errors(move |_, failing_uri, _, problems| {
             if failing_uri.starts_with("https://") {
                 if let Some((_, load)) = tls_failed(LoadEnd::Failed) {
                     signal(TabSignal::NavigationFailed {
                         url: failing_uri.to_string(),
-                        code: "ERR_CERT_AUTHORITY_INVALID".to_string(),
+                        code: certificate_error_code(problems).to_string(),
                         load,
                     });
                 }
@@ -1358,8 +1722,8 @@ impl Engine {
         wv.connect_close(move |_| signal(TabSignal::CloseRequested));
 
         // New windows: links open as tabs; scripted popups get a real window.
-        let (signal, text) = (Rc::clone(&hooks.signal), Rc::clone(&hooks.text));
-        wv.connect_create(move |wv, action| on_create(wv, action, &signal, &text));
+        let answers = Rc::clone(&self.permissions);
+        wv.connect_create(move |wv, action| on_create(wv, action, &hooks, &answers));
     }
 
     /// Re-evaluate the content filter on every tab (blocker switched on/off, a
@@ -1382,19 +1746,22 @@ impl Engine {
 
     /// Remove engine data. `done(success)` may run on another thread.
     pub fn clear_data(&self, _chrome: &WebView, kinds: ClearKinds, done: Box<dyn FnOnce(bool) + Send>) {
+        if kinds.permissions || kinds.everything {
+            self.permissions.borrow_mut().clear();
+        }
         let Some(manager) = self.context.as_ref().and_then(|c| c.website_data_manager()) else {
             done(false);
             return;
         };
         let mut types = WebsiteDataTypes::empty();
-        if kinds.cache {
+        if kinds.cache || kinds.everything {
             types |= WebsiteDataTypes::MEMORY_CACHE
                 | WebsiteDataTypes::DISK_CACHE
                 | WebsiteDataTypes::OFFLINE_APPLICATION_CACHE
                 | WebsiteDataTypes::DOM_CACHE
                 | WebsiteDataTypes::SERVICE_WORKER_REGISTRATIONS;
         }
-        if kinds.cookies {
+        if kinds.cookies || kinds.everything {
             types |= WebsiteDataTypes::COOKIES
                 | WebsiteDataTypes::LOCAL_STORAGE
                 | WebsiteDataTypes::SESSION_STORAGE
@@ -1582,37 +1949,89 @@ fn swipe_when_used(wv: &webkit2gtk::WebView) {
     });
 }
 
+fn guard_permissions(wv: &webkit2gtk::WebView, hooks: &TabHooks, answers: &PermissionAnswers) {
+    let (policy, text, answers) = (Rc::clone(&hooks.privacy_policy), Rc::clone(&hooks.text), Rc::clone(answers));
+    wv.connect_permission_request(move |wv, request| {
+        // The engine decides the rest: the pointer lock of games works, the others are refused.
+        let Some(question) = permission_question(request) else { return false };
+        if (policy)().clipboard_permissions_guard {
+            request.deny();
+        } else {
+            ask_permission(wv, request, question, &text, &answers);
+        }
+        true
+    });
+}
+
 /// `create` signal: `target="_blank"` links become tabs; `window.open()`
 /// becomes a small window if the page asked for a sized popup (sign-in
 /// flows), otherwise a tab.
 fn on_create(
     opener: &webkit2gtk::WebView,
     action: &webkit2gtk::NavigationAction,
-    signal: &Rc<dyn Fn(TabSignal)>,
-    text: &Rc<dyn Fn(&str) -> String>,
+    hooks: &TabHooks,
+    answers: &PermissionAnswers,
 ) -> Option<gtk::Widget> {
     let action = action.clone();
     let url = action.request().and_then(|r| r.uri()).map(|u| u.to_string()).unwrap_or_default();
     if action.navigation_type() == NavigationType::LinkClicked {
         if !url.is_empty() {
-            signal(TabSignal::OpenTab(url));
+            (hooks.signal)(TabSignal::OpenTab(url));
         }
         return None;
     }
-    Some(create_popup(opener, Rc::clone(signal), Rc::clone(text), url).upcast())
+    if !crate::navigation::may_open_window(&url) {
+        return None;
+    }
+    Some(create_popup(opener, hooks.clone(), Rc::clone(answers), url).upcast())
 }
 
 /// A scripted popup. It shares the opener's web process (and content filter),
 /// so `window.opener` keeps working. Shown once WebKit knows the requested
 /// window features; a plain `window.open(url)` turns into a tab instead.
+///
+/// It has no address bar, so its title starts with the site, and permissions, messages and
+/// certificates are treated as in a tab.
 fn create_popup(
     opener: &webkit2gtk::WebView,
-    signal: Rc<dyn Fn(TabSignal)>,
-    text: Rc<dyn Fn(&str) -> String>,
+    hooks: TabHooks,
+    answers: PermissionAnswers,
     requested: String,
 ) -> webkit2gtk::WebView {
     let popup = webkit2gtk::WebView::with_related_view(opener);
-    linux_chooser::attach(&popup, Rc::clone(&text));
+    linux_chooser::attach(&popup, Rc::clone(&hooks.text));
+    guard_permissions(&popup, &hooks, &answers);
+    limit_dialogs(&popup, &hooks);
+    let text = Rc::clone(&hooks.text);
+    popup.connect_load_failed_with_tls_errors(move |popup, url, _, _| {
+        let host = crate::navigation::host_of(url).unwrap_or_default();
+        let part = |key: &str| glib::markup_escape_text(&text(key).replace("{host}", &host)).to_string();
+        let (title, body) = (part("errorPage.certTitle"), part("errorPage.certBody"));
+        let page = format!(
+            "<!doctype html><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light dark\">\
+             <title>{title}</title><body style=\"font:15px sans-serif;margin:32px;line-height:1.5\">\
+             <h1 style=\"font-size:20px\">{title}</h1><p>{body}</p>"
+        );
+        popup.load_alternate_html(&page, url, None);
+        true
+    });
+    // The address of a load that has shown nothing yet would name a site next to the page of another.
+    let shown = Rc::new(RefCell::new(String::new()));
+    let name = move |popup: &webkit2gtk::WebView, shown: &str| {
+        if let Some(window) = popup.toplevel().and_then(|w| w.downcast::<gtk::Window>().ok()) {
+            window.set_title(&crate::navigation::window_title(shown, popup.title().as_deref().unwrap_or("")));
+        }
+    };
+    let address = Rc::clone(&shown);
+    popup.connect_load_changed(move |popup, event| {
+        if event == LoadEvent::Committed {
+            address.replace(popup.uri().unwrap_or_default().to_string());
+            name(popup, &address.borrow());
+        }
+    });
+    let address = Rc::clone(&shown);
+    popup.connect_title_notify(move |popup| name(popup, &address.borrow()));
+    let signal = Rc::clone(&hooks.signal);
     let toplevel = opener.toplevel().and_then(|w| w.downcast::<gtk::Window>().ok());
     let opener_size = (opener.allocated_width(), opener.allocated_height());
     let tab_signal = Rc::clone(&signal);
@@ -1652,13 +2071,13 @@ fn create_popup(
         window.add(popup);
         let w = window.clone();
         popup.connect_close(move |_| w.close());
-        let w = window.clone();
-        popup.connect_title_notify(move |p| w.set_title(p.title().as_deref().unwrap_or("")));
+        name(popup, &shown.borrow());
         window.show_all();
         tab_signal(TabSignal::PopupOpened);
     });
     // Nested popups from the popup itself.
-    popup.connect_create(move |p, action| on_create(p, action, &signal, &text));
+    decide_navigation_of(&popup, Rc::new(|url| !crate::protocol::is_internal(url)), signal);
+    popup.connect_create(move |p, action| on_create(p, action, &hooks, &answers));
     popup
 }
 
@@ -1667,6 +2086,68 @@ fn create_popup(
 // `decide-destination`), so the name is passed along to `download-started`.
 thread_local! {
     static SUGGESTED_NAMES: RefCell<std::collections::HashMap<String, String>> = RefCell::default();
+}
+
+/// Tell when a page gets another address, or another place in its history, without a load.
+pub fn watch_address(view: &WebView, signal: Rc<dyn Fn(TabSignal)>) -> AddressWatch {
+    let view = view.webview();
+    let moved = Rc::clone(&signal);
+    view.connect_uri_notify(move |_| moved(TabSignal::AddressChanged));
+    if let Some(list) = view.back_forward_list() {
+        list.connect_local("changed", false, move |_| {
+            signal(TabSignal::AddressChanged);
+            None
+        });
+    }
+    AddressWatch
+}
+
+/// Answers what a view may load. `wry` would do it, but only tells the address: WebKit follows a link
+/// in the same tab whatever the button and the keys were.
+pub fn decide_navigation(view: &WebView, may_load: Rc<dyn Fn(&str) -> bool>, signal: Rc<dyn Fn(TabSignal)>) {
+    decide_navigation_of(&view.webview(), may_load, signal);
+}
+
+fn decide_navigation_of(
+    view: &webkit2gtk::WebView,
+    may_load: Rc<dyn Fn(&str) -> bool>,
+    signal: Rc<dyn Fn(TabSignal)>,
+) {
+    view.connect_decide_policy(move |_, decision, kind| {
+        if !matches!(kind, PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction) {
+            return false;
+        }
+        let action = decision.downcast_ref::<NavigationPolicyDecision>().and_then(|d| d.navigation_action());
+        let Some((action, url)) = action.and_then(|a| Some((a.request()?.uri()?, a))).map(|(url, a)| (a, url)) else {
+            return false;
+        };
+        // A page can make up a click with any key, but not the person who clicks.
+        if action.navigation_type() == NavigationType::LinkClicked && action.is_user_gesture() && super::opens_in_tab(&url)
+        {
+            let keys = gdk::ModifierType::from_bits_truncate(action.modifiers());
+            let shift = keys.contains(gdk::ModifierType::SHIFT_MASK);
+            let command = keys.contains(gdk::ModifierType::CONTROL_MASK);
+            let own_tab = match LinkClick::of(action.mouse_button() == 2, command, shift) {
+                Some(click) => Some(TabSignal::OpenLink { url: url.to_string(), click }),
+                // As in the other engines: a tab on screen.
+                None => shift.then(|| TabSignal::OpenTab(url.to_string())),
+            };
+            if let Some(own_tab) = own_tab {
+                decision.ignore();
+                signal(own_tab);
+                return true;
+            }
+        }
+        if kind == PolicyDecisionType::NewWindowAction {
+            return false; // `on_create` answers
+        }
+        if may_load(&url) {
+            decision.use_();
+        } else {
+            decision.ignore();
+        }
+        true
+    });
 }
 
 /// WebKitGTK ignores responses it can't display (the page stays blank) and
@@ -1701,6 +2182,23 @@ fn route_downloads(wv: &webkit2gtk::WebView) {
     });
 }
 
+/// What is wrong with a certificate, in the words of the other engines. Of several problems the
+/// gravest one, in the order of Chromium.
+fn certificate_error_code(problems: gio::TlsCertificateFlags) -> &'static str {
+    use gio::TlsCertificateFlags as Problem;
+    [
+        (Problem::REVOKED, "ERR_CERT_REVOKED"),
+        (Problem::UNKNOWN_CA, "ERR_CERT_AUTHORITY_INVALID"),
+        (Problem::BAD_IDENTITY, "ERR_CERT_COMMON_NAME_INVALID"),
+        (Problem::INSECURE, "ERR_CERT_WEAK_SIGNATURE_ALGORITHM"),
+        (Problem::EXPIRED, "ERR_CERT_DATE_INVALID"),
+        (Problem::NOT_ACTIVATED, "ERR_CERT_DATE_INVALID"),
+    ]
+    .into_iter()
+    .find(|(problem, _)| problems.contains(*problem))
+    .map_or("ERR_CERT_INVALID", |(_, code)| code)
+}
+
 /// Map a failed load to the error codes shared with the other engines. The error type comes
 /// first: messages are translated to the language of the system.
 fn load_error_code(err: &glib::Error) -> &'static str {
@@ -1710,8 +2208,13 @@ fn load_error_code(err: &glib::Error) -> &'static str {
     if err.kind::<gio::ResolverError>().is_some() {
         return "ERR_NAME_NOT_RESOLVED";
     }
-    if err.kind::<gio::TlsError>().is_some() {
-        return "ERR_CERT_AUTHORITY_INVALID";
+    match err.kind::<gio::TlsError>() {
+        Some(gio::TlsError::BadCertificate) => return "ERR_CERT_AUTHORITY_INVALID",
+        Some(gio::TlsError::CertificateRequired) => return "ERR_BAD_SSL_CLIENT_AUTH_CERT",
+        Some(gio::TlsError::Eof) => return "ERR_CONNECTION_CLOSED",
+        // Also what a server without TLS answers.
+        Some(_) => return "ERR_SSL_PROTOCOL_ERROR",
+        None => {}
     }
     match err.kind::<gio::IOErrorEnum>() {
         // A load that was stopped has WebKit's own error: this one got no answer.
@@ -1732,8 +2235,10 @@ fn load_error_code(err: &glib::Error) -> &'static str {
         "ERR_CONNECTION_REFUSED"
     } else if msg.contains("network") || msg.contains("unreachable") {
         "ERR_INTERNET_DISCONNECTED"
-    } else if msg.contains("tls") || msg.contains("ssl") || msg.contains("cert") {
+    } else if msg.contains("cert") {
         "ERR_CERT_AUTHORITY_INVALID"
+    } else if msg.contains("tls") || msg.contains("ssl") {
+        "ERR_SSL_PROTOCOL_ERROR"
     } else {
         "ERR_FAILED"
     }
@@ -1822,8 +2327,8 @@ fn show_dialog(
         view.connect_map(move |_| shown.upgrade().iter().for_each(|d| d.show())),
         view.connect_destroy(move |_| gone.upgrade().iter().for_each(|d| d.response(gtk::ResponseType::DeleteEvent))),
     ]));
-    // The shortcuts to leave the tab work from here too.
-    dialog.connect_key_press_event(move |_, event| match (&window, shortcut_for(event)) {
+    // The shortcuts work from here too: the window gets the keys again.
+    dialog.connect_key_press_event(move |_, event| match (&window, keys_pressed(event)) {
         (Some(window), Some(_)) => {
             window.event(event);
             glib::Propagation::Stop
@@ -1967,17 +2472,25 @@ fn connect_web_extension(context: &webkit2gtk::WebContext, dir: PathBuf, flags: 
     });
 }
 
+/// The windows of a profile have one engine: `chrome` tells which of their downloads are for this one.
 fn connect_downloads(
     context: &webkit2gtk::WebContext,
+    chrome: &webkit2gtk::WebView,
     hooks: DownloadHooks,
     tabs: Rc<RefCell<FilterState>>,
     running: Weak<RunningDownloads>,
-) {
+) -> glib::SignalHandlerId {
+    let chrome = chrome.downgrade();
     context.connect_download_started(move |_, download| {
-        if let Some(running) = running.upgrade() {
-            running.add(download);
+        let window = |view: webkit2gtk::WebView| view.toplevel();
+        let asking = download.web_view().and_then(window);
+        if asking.is_some() && asking != chrome.upgrade().and_then(window) {
+            return;
         }
-        let id: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
+        let id = DownloadId::default();
+        if let Some(running) = running.upgrade() {
+            running.add(Rc::clone(&id), download);
+        }
         let failed = Rc::new(Cell::new(false));
 
         // wry answers `decide-destination` for every download with the folder the program was
@@ -1997,8 +2510,7 @@ fn connect_downloads(
                 }
                 let name = announced.as_deref().unwrap_or(suggested);
                 let target = if (hooks.ask_before_download)() {
-                    ask_where_to_save(&(hooks.folder)(), name)
-                        .map(|path| ((hooks.start_at)(&url, path.clone()), path))
+                    ask_where_to_save(&(hooks.folder)(), name).map(|path| (hooks.start_at)(&url, path))
                 } else {
                     (hooks.start)(&url, name)
                 };
@@ -2061,7 +2573,7 @@ fn connect_downloads(
                 finish(local, true, path);
             }
         });
-    });
+    })
 }
 
 /// The size that the server gave for the file as it is saved. A compressed answer is counted
@@ -2074,9 +2586,54 @@ fn download_size(download: &webkit2gtk::Download) -> Option<u64> {
     Some(response.content_length()).filter(|&length| length > 0 && !packed)
 }
 
+/// How much memory the computer still has. The kernel's own estimate counts what it can take back
+/// from its caches.
+pub fn memory_pressure() -> Pressure {
+    std::fs::read_to_string("/proc/meminfo").map(|text| pressure_in(&text)).unwrap_or_default()
+}
+
+fn pressure_in(meminfo: &str) -> Pressure {
+    let value = |name: &str| {
+        let line = meminfo.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))?;
+        line.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024)
+    };
+    match (value("MemAvailable"), value("MemTotal")) {
+        (Some(available), Some(total)) => Pressure::of(available, total),
+        _ => Pressure::default(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn american_keys_by_number() {
+        let keys: String = [10, 19, 24, 28, 33, 38, 47, 51, 52, 58, 59, 61].into_iter().filter_map(on_american_keyboard).collect();
+        assert_eq!(keys, "10qtpa;\\zm,/");
+        assert_eq!([9, 22, 23, 36, 37, 50, 62, 65].map(on_american_keyboard), [None; 8]);
+    }
+
+    #[test]
+    fn the_desktop_tells_its_colours_in_one_box_or_two() {
+        for (scheme, dark) in [(0u32, None), (1, Some(true)), (2, Some(false)), (7, None)] {
+            let one = (scheme.to_variant(),).to_variant();
+            let two = (scheme.to_variant().to_variant(),).to_variant();
+            assert_eq!([scheme_in(&one), scheme_in(&two)], [dark, dark], "{one} {two}");
+        }
+        assert_eq!(scheme_in(&("dark".to_variant(),).to_variant()), None);
+    }
+
+    #[test]
+    fn the_kernel_tells_how_much_memory_there_is() {
+        const MEMINFO: &str = "MemTotal:       16384000 kB\nMemFree:          100000 kB\nMemAvailable:    1000000 kB\n";
+        assert_eq!(pressure_in(MEMINFO), Pressure::Low);
+        assert_eq!(pressure_in(&MEMINFO.replace("1000000", "9000000")), Pressure::Fine);
+        assert_eq!(pressure_in(&MEMINFO.replace("1000000", "500000")), Pressure::VeryLow);
+        // Older kernels have no estimate, and a container may have no such file.
+        assert_eq!(pressure_in("MemTotal: 16384000 kB\nMemFree: 1 kB\n"), Pressure::Fine);
+        assert_eq!(pressure_in(""), Pressure::Fine);
+    }
 
     #[test]
     fn signals_the_parent_ignores_are_read_from_the_process_status() {
@@ -2101,12 +2658,30 @@ mod tests {
     }
 
     #[test]
+    fn a_certificate_error_says_what_is_wrong() {
+        use gio::TlsCertificateFlags as Problem;
+        assert_eq!(certificate_error_code(Problem::EXPIRED), "ERR_CERT_DATE_INVALID");
+        assert_eq!(certificate_error_code(Problem::BAD_IDENTITY | Problem::EXPIRED), "ERR_CERT_COMMON_NAME_INVALID");
+        assert_eq!(certificate_error_code(Problem::VALIDATE_ALL), "ERR_CERT_REVOKED");
+        assert_eq!(certificate_error_code(Problem::GENERIC_ERROR), "ERR_CERT_INVALID");
+    }
+
+    #[test]
+    fn a_file_is_shown_whatever_its_name_has() {
+        let question = files_to_show(Path::new("/home/a/100% #1, é.pdf"));
+        assert_eq!(question.type_().as_str(), "(ass)", "what the file managers expect");
+        let address = question.child_value(0).child_value(0);
+        assert_eq!(address.str(), Some("file:///home/a/100%25%20%231,%20%C3%A9.pdf"));
+    }
+
+    #[test]
     fn load_errors_are_named_by_type_not_by_translated_text() {
         let code = |e: glib::Error| load_error_code(&e);
         assert_eq!(code(glib::Error::new(gio::ResolverError::NotFound, "Erro ao resolver")), "ERR_NAME_NOT_RESOLVED");
         assert_eq!(code(glib::Error::new(gio::IOErrorEnum::ConnectionRefused, "recusada")), "ERR_CONNECTION_REFUSED");
         assert_eq!(code(glib::Error::new(gio::IOErrorEnum::TimedOut, "tempo")), "ERR_CONNECTION_TIMED_OUT");
         assert_eq!(code(glib::Error::new(gio::TlsError::BadCertificate, "x")), "ERR_CERT_AUTHORITY_INVALID");
+        assert_eq!(code(glib::Error::new(gio::TlsError::NotTls, "certificado")), "ERR_SSL_PROTOCOL_ERROR");
         let reset = "Error receiving data: Connection reset by peer";
         assert_eq!(code(glib::Error::new(gio::IOErrorEnum::BrokenPipe, reset)), "ERR_CONNECTION_RESET");
         let closed = "Connection terminated unexpectedly";

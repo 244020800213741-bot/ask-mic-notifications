@@ -83,6 +83,10 @@ Object.assign(Element.prototype, {
   appendChild: function (c) { return this.insertBefore(c, null); },
   append: function () { for (var i = 0; i < arguments.length; i++) this.appendChild(arguments[i]); },
   insertBefore: function (c, before) {
+    if (c.tagName === "FRAGMENT") {
+      c.children.slice().forEach(function (child) { this.insertBefore(child, before); }, this);
+      return c;
+    }
     if (c.remove) c.remove();
     var at = before ? this.children.indexOf(before) : -1;
     this.children.splice(at < 0 ? this.children.length : at, 0, c);
@@ -90,6 +94,7 @@ Object.assign(Element.prototype, {
     return c;
   },
   replaceChildren: function () { this.children = []; this.append.apply(this, arguments); },
+  insertAdjacentElement: function (where, el) { ids[el.id] = el; return el; },
   remove: function () {
     var p = this.parentNode;
     if (p) p.children = p.children.filter(function (c) { return c !== this; }, this);
@@ -203,7 +208,7 @@ window.clearInterval = function () {};
 window.requestAnimationFrame = function (fn) { return setTimeout(fn, 16); };
 window.cancelAnimationFrame = clearTimeout;
 window.matchMedia = function () { return { matches: false, addEventListener: function () {} }; };
-window.getComputedStyle = function () { return { getPropertyValue: function () { return ""; } }; };
+window.getComputedStyle = function () { return { colorScheme: "dark", getPropertyValue: function () { return ""; } }; };
 window.navigator = { platform: "Linux" };
 window.innerWidth = 1280;
 window.innerHeight = 800;

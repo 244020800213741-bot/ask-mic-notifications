@@ -14,14 +14,20 @@
 //! * `overlay.rs` — address bar suggestions, find bar and popovers;
 //! * `pages.rs` — internal pages, storage answers, downloads, migration,
 //!   userscripts, updater, and double-confirmed data clearing;
-//! * `render.rs` — the top bar state snapshot.
+//! * `render.rs` — the top bar state snapshot;
+//! * `timemachine.rs` — snapshots of pages and sessions;
+//! * `windows.rs` — what several normal windows have in common.
 
+mod lists;
 mod overlay;
 mod pages;
 mod render;
+mod timemachine;
+mod titles;
 mod updates;
+mod windows;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
@@ -34,30 +40,33 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 use tao::window::{Fullscreen, WindowId};
 
-use crate::adblock::{self, AdBlocker, ListUpdateResult};
+use crate::adblock::{self, AdBlockTier, AdBlocker, ResourceType};
 use crate::autofill;
 use crate::branding;
 use crate::config::{
-    ColorMode, Config, LayoutMode, NewTabPlacement, Paths, QuickLink, Session, SessionGroup, SessionTab, StartupBehavior, Theme,
+    Config, LayoutMode, NewTabPage, NewTabPlacement, NewTabPrefs, Paths, Session, SessionGroup, SessionSplit, SessionTab, Search, StartupBehavior, Theme,
     ToolbarButtons, WebFontSize, WebFonts,
 };
 use crate::downloader::DownloadControl;
 use crate::downloads::{self, Downloads};
+use crate::drawer::Drawer;
 use crate::energy::{self, PowerStatus};
 use crate::favicons::{self, SharedFavicons};
 use crate::i18n;
+use crate::import_preview;
 use crate::ipc::{self, Capability, HttpsWarningAction, IpcMessage, Shortcut, Source, TabAction};
+use crate::keys::{self, Combo, Pressed};
 use crate::launch::LaunchRequest;
+use crate::link_preview;
 use crate::loads::{LoadId, LoadSeq};
-use crate::memory::{self, SleepAfter};
-use crate::migration::{
-    AdvancedImportOptions, BrowserPreview, DetectedBrowser, DetectedSearchEngine, DuplicatePolicy, ImportOptions,
-};
+use crate::memory;
+use crate::migration::{BrowserPreview, DetectedBrowser, DuplicatePolicy, Found, ImportOptions};
 use crate::navigation::{self, HistoryMove, OmniboxTarget, SearchEngine};
-use crate::page_scripts::{self, SleepProbe};
+use crate::page_scripts::{self, Hiding, SleepProbe};
+use crate::pictures;
 use crate::platform::{
-    self, DownloadHooks, EngineSwitches, PrivacyRequestPolicy, TabHooks, TabSignal, TitlebarMetrics, WebContextMenuInfo,
-    WindowEventSignal, WindowThemeColors,
+    self, MenuChoice, DownloadHooks, EngineSwitches, LinkClick, PendingDownload, PrivacyRequestPolicy, TabHooks, TabSignal, TitlebarMetrics,
+    WebContextMenuInfo, WindowEventSignal, WindowThemeColors,
 };
 use crate::preload;
 use crate::privacy::{self, PrivacySettings};
@@ -65,30 +74,48 @@ use crate::private_mode::{PrivateProfile, StoragePolicy};
 use crate::protocol::{self, InternalPage};
 use crate::stats::{StatsRange, StatsRecorder};
 use crate::storage::{
-    Bookmark, BookmarkFolder, DownloadRecord, HistoryEntry, ImportBatchSummary, ImportBookmark, ImportFolder, Job,
+    Bookmark, BookmarkFolder, DownloadRecord, ImportBatchSummary, Job,
     Query, StorageEvent, StorageHandle, Tag, unix_now,
 };
 use crate::tabs::{
     self, Activation, DraftField, Placement, SplitOrientation, TabGroupColor, TabGroupId, TabId, TabManager, TabState,
 };
+use crate::uninstaller::UninstallError;
 use crate::update_install;
 use crate::updater::{self, UpdateOutcome};
+use crate::timemachine::library::Handle;
 use crate::userscripts::UserScriptStore;
 use crate::vault::{PasswordEntry, Vault};
-use crate::webview::{Layout, SidebarSide, TabPrivacyOptions, ViewError, ViewId, ViewKind, Views};
+use crate::video_ads;
+use crate::webview::{Layout, Owner, SidebarSide, TabPrivacyOptions, ViewError, ViewId, ViewKind, Views};
 use crate::zoom;
 
 use overlay::{FindState, OverlayState};
+use timemachine::Machine;
+pub use timemachine::MachineEvent;
+pub use windows::News;
+use windows::SharedWindows;
 use updates::Updates;
 
-/// Minimum time between two session writes.
 /// How often to look at the battery where the system may not report changes.
 const POWER_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+/// Minimum time between two session writes.
 const SESSION_SAVE_DELAY: Duration = Duration::from_secs(3);
 /// Minimum interval between batched local statistics flushes to SQLite.
-const STATS_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+const STATS_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a tab may take to report its scroll position before sleeping.
 const SLEEP_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+/// Where the engine has the blocker's rules itself, ours leave memory when they were not used for this
+/// long (8 MB with the Standard lists, 11 MB with the Full ones).
+const RULES_KEPT_FOR: Duration = Duration::from_secs(60);
+/// A page that plays something, or holds text that would be lost, stays awake for this long.
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(5 * 60);
+/// Pictures and frames that the blocker stops come in groups: their boxes are hidden together.
+const HIDE_BOXES_IN: Duration = Duration::from_millis(300);
+/// See [`Browser::settle_soon`].
+const SETTLES_IN: Duration = Duration::from_millis(1500);
+/// From a click that asks for a tab until the engine, or the page itself, opens it.
+const CLICK_OPENS_WITHIN: Duration = Duration::from_secs(1);
 
 /// Longest time the previous tab stays on screen while the next one is drawn.
 const LEAVING_LIMIT: Duration = Duration::from_millis(250);
@@ -111,7 +138,7 @@ pub enum ScriptKind {
     /// `platform::BLOCK_COUNT_PROBE`).
     BlockProbe,
     /// How many elements the ad-hiding style sheet matched.
-    CosmeticHidden,
+    Hidden,
     /// Whether a restart would lose something the person wrote (automatic updates).
     Unsaved,
     /// The title of the page that stayed.
@@ -124,6 +151,8 @@ struct Leaving {
     /// Still on screen, oldest (the one the person sees) first, until the active one is drawn.
     /// Without this the empty window would flash in between.
     tabs: Vec<TabId>,
+    /// Or the New Tab page is, which the top bar draws: it goes on covering the window.
+    new_tab: bool,
     until: Option<Instant>,
     /// Under the active one and still drawn, newest last, with the time to hide them.
     warm: Vec<(TabId, Instant)>,
@@ -137,11 +166,20 @@ impl Leaving {
         self.warm.retain(|&(t, _)| t != to);
         self.tabs.extend(from);
         self.tabs.retain(|&t| t != to);
-        if drawn || !wait || self.tabs.is_empty() {
+        if drawn || !wait || self.new_tab || self.tabs.is_empty() {
             return self.take();
         }
         self.until.get_or_insert(now + LEAVING_LIMIT);
         Vec::new()
+    }
+
+    /// The New Tab page is replaced, and stays until the next one is drawn. Nobody saw the tabs that it
+    /// covers.
+    fn switch_from_new_tab(&mut self, from: impl IntoIterator<Item = TabId>, now: Instant) -> Vec<TabId> {
+        self.new_tab = true;
+        self.until.get_or_insert(now + LEAVING_LIMIT);
+        self.tabs.extend(from);
+        std::mem::take(&mut self.tabs)
     }
 
     fn hurry(&mut self, until: Instant) {
@@ -149,7 +187,7 @@ impl Leaving {
     }
 
     fn take(&mut self) -> Vec<TabId> {
-        self.until = None;
+        (self.until, self.new_tab) = (None, false);
         std::mem::take(&mut self.tabs)
     }
 
@@ -176,34 +214,34 @@ impl Leaving {
     }
 }
 
-/// Metadata for an HTTP(S) download intercepted natively and queued for the Rust downloader.
-#[derive(Debug, Clone, Default)]
-pub struct PendingDownloadRequest {
-    pub url: String,
-    pub suggested_name: String,
-    pub referer: Option<String>,
-    pub user_agent: Option<String>,
-    pub cookies: Option<String>,
-    pub total_bytes: Option<u64>,
-}
-
 /// Download progress and lifecycle events delivered into the event loop.
 #[derive(Debug, Clone)]
 pub enum DownloadNotice {
+    /// A picture of a page was written, with its size, or why not.
+    Picture {
+        url: String,
+        saved: Result<(PathBuf, u64), String>,
+    },
     Started(u64),
     Progress(u64),
+    /// The person has to say whether to keep the file.
+    Unsure(u64),
     Finished(u64),
     /// The downloads folder takes no files.
     NoFolder {
-        request: PendingDownloadRequest,
+        request: PendingDownload,
     },
     SaveChosen {
-        request: PendingDownloadRequest,
+        request: PendingDownload,
         chosen_path: Option<PathBuf>,
     },
-    BlobSaveChosen {
-        token: u64,
-        chosen_path: Option<PathBuf>,
+    /// Our own downloader has the file that the web engine holds.
+    AccelAccepted {
+        id: u64,
+    },
+    /// It got another answer, or none: the web engine writes the file.
+    AccelRefused {
+        id: u64,
     },
     AccelProgress {
         id: u64,
@@ -238,16 +276,9 @@ pub(super) struct TabErrorInfo {
 /// Extracted data returned from the off-UI migration thread.
 #[derive(Debug, Clone)]
 pub struct MigrationPayload {
-    pub batch_id: Option<String>,
     pub source_name: String,
-    pub folders: Vec<ImportFolder>,
-    pub bookmarks_v3: Vec<ImportBookmark>,
-    pub bookmarks: Vec<(String, String, i64)>,
-    pub history: Vec<HistoryEntry>,
-    pub quick_links: Vec<QuickLink>,
-    pub search_engines: Vec<DetectedSearchEngine>,
+    pub found: Found,
     pub duplicate_policy: DuplicatePolicy,
-    pub errors: Vec<String>,
 }
 
 /// Events delivered to the event loop from web view callbacks, the storage
@@ -277,6 +308,7 @@ pub enum UserEvent {
         window: WindowId,
         opener: TabId,
         url: String,
+        click: Option<LinkClick>,
     },
     /// An internal page's view wants to show a website or the New Tab page
     /// (or the other way round): the tab needs a view of the other kind.
@@ -301,6 +333,30 @@ pub enum UserEvent {
         window: WindowId,
         notice: DownloadNotice,
     },
+    /// The small picture of a page that left the screen, for the card of its tab.
+    CardPicture {
+        window: WindowId,
+        tab: TabId,
+        url: String,
+        picture: Vec<u8>,
+    },
+    /// What the process of a page takes, for the card of its tab.
+    TabMemory {
+        window: WindowId,
+        tab: TabId,
+        memory: Option<memory::PageMemory>,
+    },
+    /// The next picture of the screen, while the sidebar opens or closes.
+    DrawerMoves {
+        window: WindowId,
+    },
+    /// The softened copy of the New Tab picture, for the `task` that asked for it.
+    WallpaperSoftened {
+        window: WindowId,
+        task: u64,
+        blur: u8,
+        picture: Vec<u8>,
+    },
     DataCleared {
         window: WindowId,
         ok: bool,
@@ -310,7 +366,7 @@ pub enum UserEvent {
         window: WindowId,
         unlocked: bool,
     },
-    Menu(String),
+    Menu(MenuChoice),
     /// The system asked the program to end: close every window as if the person had.
     Quit,
     /// Open a new isolated Private Browsing window inside the event loop, showing `urls`.
@@ -358,15 +414,18 @@ pub enum UserEvent {
     AdblockLoaded {
         window: WindowId,
     },
-    AdblockUpdated {
+    /// The filter lists of `tier` were asked for.
+    ListsChecked {
         window: WindowId,
-        reply: Option<(TabId, Capability)>,
-        result: Result<ListUpdateResult, String>,
+        tier: AdBlockTier,
+        checked: crate::filter_lists::Checked,
     },
     /// On-demand network diagnostics finished for the native error page.
     DiagnosticsReady {
         window: WindowId,
         tab: TabId,
+        /// The address that failed.
+        url: String,
         payload: serde_json::Value,
     },
     /// Deferred `ERR_CONNECTION_ABORTED` grace timer expired; show error unless a download took over.
@@ -376,6 +435,25 @@ pub enum UserEvent {
         url: String,
         code: String,
         load: LoadId,
+    },
+    /// What removes the browser waits for every window to close, or it could not be started.
+    UninstallStarted {
+        window: WindowId,
+        reply: Option<(TabId, Capability)>,
+        result: Result<(), UninstallError>,
+    },
+    TimeMachine {
+        window: WindowId,
+        event: MachineEvent,
+    },
+    /// Open these tabs in a window of their own.
+    OpenWindow {
+        session: Box<Session>,
+    },
+    /// For the other normal windows.
+    News {
+        from: WindowId,
+        news: News,
     },
     /// Native OS window events (frameless controls, focus, mouse back/forward, shortcuts).
     WindowSignal {
@@ -400,15 +478,11 @@ enum QueryTarget {
     ImportReply {
         tab: TabId,
         cap: Capability,
-        quick_links_added: usize,
-    },
-    ImportReplyV3 {
-        tab: TabId,
-        cap: Capability,
         source_name: String,
         quick_links_added: usize,
         search_engines_found: usize,
-        errors: Vec<String>,
+        /// What the person must know about an import that brought only a part.
+        warning: Option<String>,
     },
 }
 
@@ -435,6 +509,13 @@ struct ClearJob {
     is_factory_reset: bool,
 }
 
+/// A page that has just come.
+struct Settling {
+    at: Instant,
+    /// It came without a load, so nothing has counted it yet.
+    visit: bool,
+}
+
 pub struct Browser {
     views: Views,
     tabs: TabManager,
@@ -443,10 +524,14 @@ pub struct Browser {
     proxy: EventLoopProxy<UserEvent>,
     storage: StorageHandle,
     storage_policy: StoragePolicy,
+    /// This window closed: what the engine still tells of its downloads goes to the stored list.
+    gone: Rc<std::cell::Cell<bool>>,
     private_profile: Option<PrivateProfile>,
     adblock: Rc<AdBlocker>,
     shared_privacy: Rc<RefCell<PrivacySettings>>,
     session_seed: u64,
+    /// See [`video_ads::script`].
+    video_mark: u64,
     /// Hosts allowed to load HTTP for this session ("Continue to HTTP once").
     temp_http_allowed: HashSet<String>,
     /// Tabs whose navigation was auto-upgraded from HTTP to HTTPS: `tab -> (orig_http, upgraded_https)`.
@@ -461,6 +546,9 @@ pub struct Browser {
     engine_errors: HashSet<TabId>,
     /// Tabs whose web view has not shown any page yet.
     blank_views: HashSet<TabId>,
+    /// Tabs whose web view was made before the protections were changed. A view keeps those it was
+    /// made with, so these get another one when they are loaded again.
+    old_protections: HashSet<TabId>,
     /// Tabs that went back or forward: the page they load is not a new visit.
     history_moves: HashMap<TabId, HistoryMove>,
     downloads: Rc<RefCell<Downloads>>,
@@ -468,8 +556,10 @@ pub struct Browser {
     ask_before_download: Rc<std::cell::Cell<bool>>,
     /// Active pause/resume/cancel handles for Rust-managed accelerated downloads.
     active_downloads: HashMap<u64, DownloadControl>,
+    /// The ones of `active_downloads` whose file the web engine still holds.
+    offered: HashMap<u64, pages::Offered>,
     /// Bounded in-memory retry metadata for session downloads (never persisted in Private Mode).
-    download_requests: HashMap<u64, PendingDownloadRequest>,
+    download_requests: HashMap<u64, PendingDownload>,
     /// Tabs that recently triggered an HTTP(S) download handoff (suppresses spurious abort errors).
     recent_download_tabs: HashMap<TabId, (String, Instant)>,
     pending_aborts: HashMap<TabId, (String, Instant)>,
@@ -493,7 +583,10 @@ pub struct Browser {
     userscripts: UserScriptStore,
     /// Local New Tab scratchpad notes (loaded lazily only if enabled).
     notes_text: String,
+    /// Changes with the picture that the views get: part of its address.
     wallpaper_version: u64,
+    /// The last time a picture was asked for. An older softened copy comes too late.
+    wallpaper_task: u64,
     /// Cached detected browsers (empty until the user opens Migration).
     detected_browsers: Vec<DetectedBrowser>,
     /// Hardware acceleration as applied at startup (changes need a restart).
@@ -503,6 +596,13 @@ pub struct Browser {
     power_status: PowerStatus,
     /// Present only while the Energy Saver follows the battery.
     power_watch: Option<platform::PowerWatch>,
+    theme_watch: Option<platform::ThemeWatch>,
+    /// The narrow sidebar, which opens while the pointer is on it.
+    drawer: Drawer,
+    /// What the pages of tabs in the background look like, while the cards show it.
+    pub(super) cards: pictures::Cards,
+    /// What their processes take, while a person looks at a card.
+    pub(super) measured: memory::Measured,
     next_power_check: Instant,
     /// OS dark mode preference (queried once at startup and when switching to System mode).
     system_dark: bool,
@@ -531,19 +631,36 @@ pub struct Browser {
     chrome_dirty: bool,
     downloads_dirty: bool,
     session_dirty: bool,
+    titles: titles::TitleSaver,
+    /// A file with settings, until the person answers.
+    import: import_preview::Waiting,
+    machine: Machine,
+    /// This and the other normal windows.
+    windows: SharedWindows,
+    number: u32,
+    /// Looks for updates and new lists, for all of them.
+    leads: bool,
     last_session_save: Instant,
     next_memory_check: Instant,
     updates: Updates,
     /// The next start restores the tabs, whatever the startup preference says.
     restarting: bool,
     restart_helper: Option<update_install::Helper>,
-    /// Deferred weekly AdBlock list update check.
-    pending_adblock_update: Option<Instant>,
+    lists: lists::Lists,
     /// Pages that finished loading before the blocker had its rules.
     unhidden: HashSet<TabId>,
+    settling: HashMap<TabId, Settling>,
+    /// The last window that a page tried to open by itself.
+    refused_windows: HashMap<TabId, String>,
+    /// Pictures and frames that the blocker stopped, and when their boxes are hidden.
+    boxes: HashMap<TabId, (Instant, Vec<String>)>,
     overlay: OverlayState,
     find: FindState,
     leaving: Leaving,
+    /// The last tab opened behind another one, with the tab whose link it was.
+    opened_behind: Option<(TabId, TabId)>,
+    /// How the person just clicked in a page, until the tab for it is asked for.
+    link_click: Option<(TabId, LinkClick, Instant)>,
     pending_sleep: HashMap<TabId, PendingSleep>,
     queries: HashMap<Tag, QueryTarget>,
     next_tag: Tag,
@@ -567,9 +684,10 @@ fn random_seed() -> u64 {
 }
 
 fn theme_colors_for(config: &Config, private: bool, system_dark: bool) -> WindowThemeColors {
-    let resolved = config.appearance.resolved_theme(system_dark);
-    let (bg, text, dark) = resolved.window_colors_with_custom(private, &config.appearance.custom_theme);
-    WindowThemeColors { bg, text, dark }
+    let look = &config.appearance;
+    let tint = private.then_some(look.private_tint);
+    let (bg, text, dark) = look.resolved_theme(system_dark).window_colors_with_custom(tint, &look.custom_theme);
+    WindowThemeColors { bg, text, dark, dark_pages: look.site_colors.dark(dark, system_dark) }
 }
 
 fn next_group_color(index: usize) -> TabGroupColor {
@@ -597,18 +715,22 @@ fn sanitize_css_font(raw: &str) -> String {
         .to_string()
 }
 
-/// Build a tiny, injection-safe style script for external web pages ONLY when
-/// the user customized web font size or font families. Returns `None` (0 bytes)
-/// when defaults are active.
-fn build_web_fonts_script(size: WebFontSize, fonts: &WebFonts) -> Option<String> {
-    if !fonts.is_customized(size) {
-        return None;
+/// Scripts that give a website the fonts of the person. None of them while nothing was chosen, but with
+/// `changed` a page that is open goes back to its own fonts.
+fn web_font_scripts(size: WebFontSize, fonts: &WebFonts, changed: bool) -> Vec<String> {
+    let css = web_font_families(fonts);
+    let mut scripts = Vec::new();
+    if !css.is_empty() || changed {
+        scripts.push(page_scripts::style("web-fonts", &css, changed));
     }
+    if size != WebFontSize::Medium || fonts.min_size > 0 || changed {
+        scripts.push(page_scripts::font_sizes(size.px(), fonts.min_size));
+    }
+    scripts
+}
+
+fn web_font_families(fonts: &WebFonts) -> String {
     let mut css = String::new();
-    if size != WebFontSize::Medium || fonts.min_size > 0 {
-        let base_px = size.px().max(fonts.min_size);
-        css.push_str(&format!("html{{font-size:{base_px}px;}}"));
-    }
     let standard = sanitize_css_font(&fonts.standard);
     let sans = sanitize_css_font(&fonts.sans);
     let serif = sanitize_css_font(&fonts.serif);
@@ -624,13 +746,7 @@ fn build_web_fonts_script(size: WebFontSize, fonts: &WebFonts) -> Option<String>
     if !mono.is_empty() {
         css.push_str(&format!("pre,code,kbd,samp,tt{{font-family:{mono},monospace;}}"));
     }
-    if css.is_empty() {
-        return None;
-    }
-    let css_json = serde_json::to_string(&css).ok()?;
-    Some(format!(
-        "(function(){{var s=document.getElementById('mb-web-fonts');if(!s){{s=document.createElement('style');s.id='mb-web-fonts';(document.head||document.documentElement).appendChild(s);}}s.textContent={css_json};}})();"
-    ))
+    css
 }
 
 fn sidebar_side_for(mode: LayoutMode) -> SidebarSide {
@@ -660,9 +776,11 @@ fn categorize_error_code(code: &str) -> &'static str {
     }
 }
 
-/// Whether an address that failed over https may open without it: HTTPS-Only Mode asks then.
-fn may_open_over_http(category: &str) -> bool {
-    matches!(category, "conn" | "timeout" | "cert")
+/// Whether an address that failed over https may open without it: HTTPS-Only Mode asks then. Never
+/// after a bad certificate: there the server does speak https, and who sits in between wants just this.
+fn may_open_over_http(code: &str) -> bool {
+    // The server that asks for a certificate of the person speaks https too.
+    matches!(categorize_error_code(code), "conn" | "timeout") && code != "ERR_BAD_SSL_CLIENT_AUTH_CERT"
 }
 
 fn request_policy(p: &PrivacySettings) -> PrivacyRequestPolicy {
@@ -676,6 +794,7 @@ fn request_policy(p: &PrivacySettings) -> PrivacyRequestPolicy {
 }
 
 impl Browser {
+    /// `beside`: a normal window that is open already.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         target: &EventLoopWindowTarget<UserEvent>,
@@ -686,8 +805,11 @@ impl Browser {
         launch_urls: &[String],
         storage: StorageHandle,
         favicons: SharedFavicons,
+        time_machine: Handle,
+        beside: Option<&Self>,
     ) -> Result<Self, ViewError> {
-        Self::build(target, proxy, paths, config, session, launch_urls, storage, favicons, StoragePolicy::Persistent, None)
+        let (machine, policy) = (Some(time_machine), StoragePolicy::Persistent);
+        Self::build(target, proxy, paths, config, session, launch_urls, storage, favicons, machine, policy, None, beside)
     }
 
     /// Launch an isolated Private Browsing window with its own ephemeral profile,
@@ -707,6 +829,8 @@ impl Browser {
         config.privacy = PrivacySettings::private_window_defaults();
         config.performance.restore_tabs = false;
         config.home_page = InternalPage::NewTab.display_url();
+        config.new_tab.page = NewTabPage::Own;
+        config.new_tab.has_wallpaper = false;
         Self::build(
             target,
             proxy,
@@ -716,8 +840,10 @@ impl Browser {
             launch_urls,
             StorageHandle::disconnected(),
             favicons::shared_cache(),
+            None,
             StoragePolicy::Ephemeral,
             Some(profile),
+            None,
         )
     }
 
@@ -731,10 +857,13 @@ impl Browser {
         launch_urls: &[String],
         storage: StorageHandle,
         favicons: SharedFavicons,
+        time_machine: Option<Handle>,
         storage_policy: StoragePolicy,
         private_profile: Option<PrivateProfile>,
+        beside: Option<&Self>,
     ) -> Result<Self, ViewError> {
         let is_private = storage_policy.is_ephemeral();
+        let leads = beside.is_none();
         let adblock = Rc::new(AdBlocker::new(config.adblock.enabled, &config.privacy.paused_sites));
         let tier = config.adblock.tier;
         adblock.set_cache_path(paths.filters_dir().join(adblock::tier_snapshot_filename(tier)));
@@ -757,18 +886,20 @@ impl Browser {
         let first_url = if show_welcome {
             InternalPage::Welcome.display_url()
         } else if restoring {
-            session.tabs.get(session.active_index).or(session.tabs.first()).map(|t| t.url.clone()).unwrap_or_default()
+            session.tabs.get(session.active_index).or(session.tabs.last()).map(|t| t.url.clone()).unwrap_or_default()
         } else if config.startup_behavior == StartupBehavior::Pages && !config.startup_pages.is_empty() {
             config.startup_pages[0].clone()
         } else {
-            config.home_page.clone()
+            config.new_tab_url()
         };
         let layout = Layout {
             chrome_height: config.appearance.chrome_height_for(is_new_tab(&first_url)),
             sidebar_side: sidebar_side_for(config.appearance.layout),
             sidebar_width: config.appearance.sidebar_width_px(),
+            drawer: 0,
             fullscreen: false,
             expanded: is_new_tab(&first_url),
+            covered: false,
         };
         let web_data_dir = private_profile
             .as_ref()
@@ -779,7 +910,7 @@ impl Browser {
         } else {
             PowerStatus::default()
         };
-        let system_dark = platform::system_prefers_dark();
+        let system_dark = config.appearance.follows_system() && platform::system_prefers_dark();
         let theme_colors = theme_colors_for(&config, is_private, system_dark);
         let title = if is_private {
             format!("{} — {}", branding::APP_NAME, i18n::t(&config.language, "chrome.privateBadge"))
@@ -789,6 +920,7 @@ impl Browser {
         // Placeholder WindowId updated immediately once Views::new creates the window;
         // download hooks read the final window id via an Rc<Cell<Option<WindowId>>>.
         let win_cell: Rc<std::cell::Cell<Option<WindowId>>> = Rc::new(std::cell::Cell::new(None));
+        let gone: Rc<std::cell::Cell<bool>> = Rc::default();
         let hooks = {
             let (m_start, f_start, p_start, w_start) =
                 (Rc::clone(&downloads), Rc::clone(&download_folder), proxy.clone(), Rc::clone(&win_cell));
@@ -796,7 +928,9 @@ impl Browser {
                 (Rc::clone(&downloads), proxy.clone(), Rc::clone(&win_cell));
             let (m_progress, p_progress, w_progress) = (Rc::clone(&downloads), proxy.clone(), Rc::clone(&win_cell));
             let (m_finish, p_finish, w_finish) = (Rc::clone(&downloads), proxy.clone(), Rc::clone(&win_cell));
-            let m_url = Rc::clone(&downloads);
+            let (s_finish, gone) = (storage.clone(), Rc::clone(&gone));
+            let (m_failed, m_url) = (Rc::clone(&downloads), Rc::clone(&downloads));
+            let (m_unsure, p_unsure, w_unsure) = (Rc::clone(&downloads), proxy.clone(), Rc::clone(&win_cell));
             let ask_flag = Rc::clone(&ask_before_download);
             let f_folder = Rc::clone(&download_folder);
             DownloadHooks {
@@ -805,7 +939,7 @@ impl Browser {
                     if let Err(e) = downloads::prepare_folder(&dir) {
                         tracing::warn!("no files can be saved in the downloads folder: {e}");
                         if let Some(window) = w_start.get() {
-                            let request = PendingDownloadRequest {
+                            let request = PendingDownload {
                                 url: url.to_string(),
                                 suggested_name: suggested.to_string(),
                                 ..Default::default()
@@ -815,19 +949,19 @@ impl Browser {
                         }
                         return None;
                     }
-                    let (id, path) = m_start.borrow_mut().start(url, &dir, suggested, downloads::is_taken);
+                    let (id, path) = m_start.borrow_mut().start(url, &dir, suggested, downloads::is_spoken_for);
                     if let Some(window) = w_start.get() {
                         let _ = p_start.send_event(UserEvent::Download { window, notice: DownloadNotice::Started(id) });
                     }
                     Some((id, path))
                 }),
                 start_at: Rc::new(move |url, dest| {
-                    let id = m_start_at.borrow_mut().start_at(url, dest, None, false);
+                    let (id, path) = m_start_at.borrow_mut().start_at(url, dest, None, false);
                     if let Some(window) = w_start_at.get() {
                         let _ =
                             p_start_at.send_event(UserEvent::Download { window, notice: DownloadNotice::Started(id) });
                     }
-                    id
+                    (id, path)
                 }),
                 progress: Rc::new(move |id, received, total| {
                     let wanted = m_progress.borrow_mut().progress(id, received, total);
@@ -839,9 +973,22 @@ impl Browser {
                 }),
                 finish: Rc::new(move |id, success, path| {
                     m_finish.borrow_mut().finish(id, success, path);
-                    if let Some(window) = w_finish.get() {
+                    let Some(window) = w_finish.get() else { return };
+                    if !gone.get() {
                         let _ =
                             p_finish.send_event(UserEvent::Download { window, notice: DownloadNotice::Finished(id) });
+                    } else if let Some(job) = pages::end_of_download(&m_finish.borrow(), id) {
+                        // Its window closed: the stored list hears of it here, and so do the other windows.
+                        s_finish.send(job);
+                        let news = News::Downloads { cleared: false };
+                        let _ = p_finish.send_event(UserEvent::News { from: window, news });
+                    }
+                }),
+                failed: Rc::new(move |id, error| m_failed.borrow_mut().set_error(id, Some(error))),
+                unsure: Rc::new(move |id| {
+                    m_unsure.borrow_mut().ask(id);
+                    if let Some(window) = w_unsure.get() {
+                        let _ = p_unsure.send_event(UserEvent::Download { window, notice: DownloadNotice::Unsure(id) });
                     }
                 }),
                 by_url: Rc::new(move |url| m_url.borrow().running_for_url(url)),
@@ -850,10 +997,11 @@ impl Browser {
             }
         };
 
-        let switches = config.engine_switches();
+        // The engine runs already, with what it was started with.
+        let switches = beside.map_or_else(|| config.engine_switches(), |b| b.engine_switches);
         // A restart for an update shows the window as it was.
         let maximized = session.restart && session.maximized;
-        let views = Views::new(
+        let mut views = Views::new(
             target,
             proxy.clone(),
             &paths,
@@ -867,12 +1015,16 @@ impl Browser {
             &config.language,
             favicons,
             storage.clone(),
+            time_machine.clone(),
             hooks,
             {
                 let blocker = Rc::clone(&adblock);
                 Rc::new(move || blocker.native_filter())
             },
+            beside.map(|b| &b.views),
         )?;
+        let windows = beside.map(|b| Rc::clone(&b.windows)).unwrap_or_default();
+        let number = windows.borrow_mut().add();
         win_cell.set(Some(views.window_id()));
         {
             let (proxy, window) = (proxy.clone(), views.window_id());
@@ -881,6 +1033,7 @@ impl Browser {
             });
         }
         views.set_privacy_policy(request_policy(&config.privacy));
+        views.set_remember_forms(config.autofill.remember_forms);
 
         let now = Instant::now();
         // Lazy userscripts: 0 allocation if userscripts.json doesn't exist; disabled in private windows.
@@ -889,24 +1042,12 @@ impl Browser {
         } else {
             UserScriptStore::load_lazy(&paths.userscripts_file())
         };
-        let pending_adblock_update = if !is_private && adblock::should_auto_update(&config.adblock, unix_now()) {
-            Some(now + Duration::from_secs(updater::STARTUP_DELAY_SECS + 5))
-        } else {
-            None
-        };
         let notes_text = if !is_private && config.new_tab.show_notes {
             std::fs::read_to_string(paths.notes_file()).unwrap_or_default()
         } else {
             String::new()
         };
-        let wallpaper_loaded = (!is_private && config.new_tab.has_wallpaper)
-            .then(|| std::fs::read(paths.wallpaper_file()).ok())
-            .flatten()
-            .map(|bytes| ("image/jpeg".to_string(), bytes));
         let maximized = maximized || views.is_maximized();
-        if wallpaper_loaded.is_some() {
-            views.set_wallpaper(wallpaper_loaded);
-        }
 
         let mut browser = Self {
             views,
@@ -917,10 +1058,12 @@ impl Browser {
             proxy,
             storage,
             storage_policy,
+            gone,
             private_profile,
             adblock,
             shared_privacy,
             session_seed: random_seed(),
+            video_mark: random_seed(),
             temp_http_allowed: HashSet::new(),
             https_upgraded: HashMap::new(),
             tab_errors: HashMap::new(),
@@ -928,11 +1071,13 @@ impl Browser {
             replaced_loads: HashSet::new(),
             engine_errors: HashSet::new(),
             blank_views: HashSet::new(),
+            old_protections: HashSet::new(),
             history_moves: HashMap::new(),
             downloads,
             download_folder,
             ask_before_download,
             active_downloads: HashMap::new(),
+            offered: HashMap::new(),
             download_requests: HashMap::new(),
             recent_download_tabs: HashMap::new(),
             pending_aborts: HashMap::new(),
@@ -949,9 +1094,14 @@ impl Browser {
             userscripts,
             notes_text,
             wallpaper_version: 1,
+            wallpaper_task: 0,
             detected_browsers: Vec::new(),
             power_status,
             power_watch: None,
+            theme_watch: None,
+            drawer: Drawer::default(),
+            cards: pictures::Cards::default(),
+            measured: memory::Measured::default(),
             next_power_check: now + POWER_CHECK_INTERVAL,
             system_dark,
             vault: None,
@@ -972,28 +1122,43 @@ impl Browser {
             chrome_dirty: true,
             downloads_dirty: false,
             session_dirty: false,
+            titles: titles::TitleSaver::default(),
+            import: import_preview::Waiting::default(),
+            machine: Machine::new(time_machine),
+            windows,
+            number,
+            leads,
             last_session_save: now,
             next_memory_check: now + memory::CHECK_INTERVAL,
             updates: Updates::default(),
             restarting: false,
             restart_helper: None,
-            pending_adblock_update,
+            lists: lists::Lists::default(),
             unhidden: HashSet::new(),
+            settling: HashMap::new(),
+            boxes: HashMap::new(),
+            refused_windows: HashMap::new(),
             overlay: OverlayState::default(),
             find: FindState::default(),
             leaving: Leaving::default(),
+            opened_behind: None,
+            link_click: None,
             pending_sleep: HashMap::new(),
             queries: HashMap::new(),
-            next_tag: 1,
+            // Every window gets all the answers, and knows its own.
+            next_tag: (Tag::from(number) << 32) + 1,
             clearing: None,
             exit_requested: false,
             shut_down: false,
         };
         browser.sync_titlebar_metrics();
         browser.sync_power_watch();
+        browser.sync_theme_watch();
         browser.watch_first_use();
+        browser.show_wallpaper();
         browser.open_first_tabs(session, launch_urls);
         browser.start_updates();
+        browser.start_lists();
         if !is_private {
             browser.query(QueryTarget::Startup, Query::ZoomLevels);
             browser.query(QueryTarget::BookmarkCache, Query::Bookmarks { text: String::new() });
@@ -1040,6 +1205,7 @@ impl Browser {
         let mut val = serde_json::to_value(&self.config.appearance).unwrap_or_else(|_| serde_json::json!({}));
         if let Some(obj) = val.as_object_mut() {
             obj.insert("resolvedTheme".to_string(), serde_json::json!(self.resolved_theme()));
+            obj.insert("systemDark".to_string(), serde_json::json!(self.system_dark));
             obj.insert("energySaverActive".to_string(), serde_json::json!(self.energy_saver_active()));
         }
         val
@@ -1069,6 +1235,38 @@ impl Browser {
     }
 
     /// Listen to the battery and the charger only while the Energy Saver depends on them.
+    /// Listen to the system only while the colours follow it.
+    fn sync_theme_watch(&mut self) {
+        if !self.config.appearance.follows_system() {
+            self.theme_watch = None;
+        } else if self.theme_watch.is_none() {
+            let (window, proxy) = (self.window_id(), self.proxy.clone());
+            self.theme_watch = Some(platform::ThemeWatch::start(Rc::new(move || {
+                let _ = proxy.send_event(UserEvent::WindowSignal { window, signal: WindowEventSignal::SystemThemeChanged });
+            })));
+        }
+    }
+
+    fn on_system_theme(&mut self) {
+        let dark = platform::system_prefers_dark();
+        if dark == self.system_dark || !self.config.appearance.follows_system() {
+            return;
+        }
+        self.system_dark = dark;
+        self.retheme();
+    }
+
+    /// Everything takes the colours of the settings: the window, our pages and what sites are told.
+    fn retheme(&mut self) {
+        self.views.set_window_theme(theme_colors_for(&self.config, self.is_private(), self.system_dark));
+        self.broadcast_appearance_to_internal_pages();
+        if self.overlay.panel.is_some() {
+            self.overlay.refresh_pending = true;
+        }
+        self.sync_link_previews(false);
+        self.chrome_dirty = true;
+    }
+
     fn sync_power_watch(&mut self) {
         if !self.config.performance.energy_saver.mode.follows_battery() {
             self.power_watch = None;
@@ -1080,6 +1278,25 @@ impl Browser {
                     let _ = proxy.send_event(UserEvent::WindowSignal { window, signal: WindowEventSignal::PowerChanged });
                 }),
             ));
+        }
+    }
+
+    /// The colours of the address of a link in a corner of the page.
+    fn link_look(&self) -> link_preview::Look {
+        link_preview::Look::of(theme_colors_for(&self.config, self.is_private(), self.system_dark))
+    }
+
+    /// It follows the settings in the pages that are open too.
+    fn sync_link_previews(&self, switched: bool) {
+        let look = self.link_look();
+        for (id, kind) in self.views.awake() {
+            let script = match (switched, self.config.tabs.link_preview) {
+                (true, true) => link_preview::script(look, kind == ViewKind::Internal),
+                (true, false) => link_preview::END.to_string(),
+                (false, true) => link_preview::repaint(look),
+                (false, false) => return,
+            };
+            self.views.eval_tab(id, &script);
         }
     }
 
@@ -1095,6 +1312,7 @@ impl Browser {
             InternalPage::Passwords,
             InternalPage::Error,
             InternalPage::Stats,
+            InternalPage::TimeMachine,
         ] {
             for tab_id in self.tabs_showing(page) {
                 if let Some(cap) = page_cap(page) {
@@ -1105,25 +1323,15 @@ impl Browser {
     }
 
     fn effective_sleep_policy(&self) -> memory::SleepPolicy {
-        let base = self.config.performance.sleep_policy();
-        let user_mins = if base.enabled { base.after.duration().map(|d| d.as_secs() / 60) } else { None };
-        let eff_mins = energy::effective_sleep_minutes(user_mins, self.energy_saver_active());
-        match eff_mins {
-            None => memory::SleepPolicy {
-                enabled: false,
-                after: SleepAfter::Never,
-                keep_pinned_awake: base.keep_pinned_awake,
-            },
-            Some(m) => {
-                let after = match m {
-                    0..=5 => SleepAfter::Minutes5,
-                    6..=10 => SleepAfter::Minutes10,
-                    11..=15 => SleepAfter::Minutes15,
-                    16..=30 => SleepAfter::Minutes30,
-                    _ => SleepAfter::Hour1,
-                };
-                memory::SleepPolicy { enabled: true, after, keep_pinned_awake: base.keep_pinned_awake }
-            }
+        let prefs = &self.config.performance;
+        let on = prefs.memory_saver;
+        let chosen = prefs.sleep_after.duration().filter(|_| on).map(|d| d.as_secs() / 60);
+        let minutes = energy::effective_sleep_minutes(chosen, self.energy_saver_active());
+        memory::SleepPolicy {
+            after: minutes.map(|m| Duration::from_secs(m * 60)),
+            keep_pinned_awake: prefs.keep_pinned_awake,
+            sooner_when_low: on && prefs.sleep_when_low,
+            awake_limit: if on { prefs.awake_limit } else { 0 },
         }
     }
 
@@ -1142,8 +1350,7 @@ impl Browser {
         } else if let Some(id) = restored {
             self.activate_tab(id);
         } else {
-            let home = self.config.home_page.clone();
-            self.open_tab(&home, Placement::End);
+            self.open_tab(&self.config.new_tab_url(), Placement::End);
         }
     }
 
@@ -1161,7 +1368,7 @@ impl Browser {
 
     /// Restore saved tabs as *sleeping* (no web view, almost no memory) and return
     /// the one to load. It is `gunwale://welcome` on first launch.
-    fn restore_session(&mut self, session: Session) -> Option<TabId> {
+    fn restore_session(&mut self, mut session: Session) -> Option<TabId> {
         let now = Instant::now();
         if !self.is_private() && !self.config.onboarding_completed {
             let welcome = InternalPage::Welcome.display_url();
@@ -1171,7 +1378,10 @@ impl Browser {
             if restores_tabs(&self.config, &session) && !session.tabs.is_empty() {
                 // An update asked for these tabs once: write the file again without that request.
                 self.session_dirty |= session.restart;
-                return reopen_tabs(&mut self.tabs, &session, now);
+                self.open_windows(std::mem::take(&mut session.windows));
+                let active = reopen_tabs(&mut self.tabs, &session, now);
+                translate_titles(&mut self.tabs, &self.config.language);
+                return active;
             }
             match self.config.startup_behavior {
                 StartupBehavior::Pages if !self.config.startup_pages.is_empty() => {
@@ -1197,18 +1407,36 @@ impl Browser {
             chrome_height: self.config.appearance.chrome_height_for(expanded),
             sidebar_side: sidebar_side_for(self.config.appearance.layout),
             sidebar_width: self.config.appearance.sidebar_width_px(),
+            drawer: self.drawer_px(Instant::now()),
             fullscreen: self.fullscreen,
             expanded,
+            covered: self.leaving.new_tab,
         }
     }
 
+    /// How much the narrow sidebar is open now, in physical pixels.
+    fn drawer_px(&self, now: Instant) -> u32 {
+        let whole = f64::from(self.config.appearance.sidebar_peek_px()) * self.views.window.scale_factor();
+        (whole * self.drawer.at(now)).round() as u32
+    }
+
+    /// The pointer rests on the narrow sidebar, or left it.
+    fn open_drawer(&mut self, open: bool) {
+        let now = Instant::now();
+        let saves_energy = self.energy_saver_active();
+        let Some(lasts) = self.drawer.set(open, self.config.appearance.motion, saves_energy, now) else { return };
+        if !lasts.is_zero() && self.config.appearance.sidebar_peek_px() > 0 {
+            let (proxy, window) = (self.proxy.clone(), self.views.window_id());
+            // A little longer, so that the last picture shows the end of the way.
+            platform::each_frame(&self.views.window, lasts + Duration::from_millis(30), move || {
+                proxy.send_event(UserEvent::DrawerMoves { window }).is_ok()
+            });
+        }
+        self.views.slide_drawer(self.layout());
+    }
+
     pub fn sync_titlebar_metrics(&self) {
-        let drag_height = match (self.config.appearance.layout, self.config.appearance.density) {
-            (LayoutMode::Standard, crate::config::Density::Comfortable) => 40,
-            (LayoutMode::Standard, crate::config::Density::Compact) => 34,
-            (_, crate::config::Density::Comfortable) => 44,
-            (_, crate::config::Density::Compact) => 38,
-        };
+        let drag_height = self.config.appearance.drag_height();
         let right_reserved = if platform::CUSTOM_WINDOW_CONTROLS { 138 } else { 44 };
         let left_reserved = platform::MACOS_TRAFFIC_LIGHTS_PAD + 200;
         self.views.set_titlebar_metrics(TitlebarMetrics {
@@ -1238,6 +1466,20 @@ impl Browser {
         } else if !platform::refocus(&self.views.window) {
             self.focus_active();
         }
+    }
+
+    /// The person closes the window. With several tabs it may ask first, and then it stays open.
+    pub fn asks_before_closing(&mut self) -> bool {
+        let asked_for = self.overlay.open_for(overlay::PanelKind::CloseQuestion);
+        if !self.config.tabs.asks_before_closing(self.tabs.len(), asked_for) {
+            return false;
+        }
+        if asked_for.is_none() {
+            self.raise(None);
+            self.show_close_question();
+        }
+        // Without its panel nobody could answer.
+        self.overlay.panel == Some(overlay::PanelKind::CloseQuestion)
     }
 
     pub fn exit_requested(&self) -> bool {
@@ -1295,6 +1537,73 @@ impl Browser {
     }
 
     fn open_tab(&mut self, display_url: &str, placement: Placement) -> TabId {
+        let id = self.add_tab(display_url, placement);
+        self.activate_tab(id);
+        id
+    }
+
+    /// An empty tab, with the page that the person chose for it.
+    fn open_new_tab(&mut self, placement: Placement) -> TabId {
+        let url = self.config.new_tab_url();
+        let id = self.open_tab(&url, placement);
+        if !is_new_tab(&url) {
+            // A site is there to begin with: the next letters are still for the address bar. It
+            // learns of the new tab first, because that takes the keyboard away from it.
+            self.flush();
+            self.focus_address_bar();
+        }
+        id
+    }
+
+    /// Where a new tab goes when it doesn't come from a place of its own in the strip.
+    fn new_tab_place(&self) -> Placement {
+        match (self.config.tabs.placement, self.tabs.active_id()) {
+            (NewTabPlacement::Next, Some(active)) => Placement::After(active),
+            _ => Placement::End,
+        }
+    }
+
+    /// Load a page in a tab behind the one on screen. The links that one page opens in a row keep
+    /// their order.
+    fn open_behind(&mut self, opener: Option<TabId>, display_url: &str, placement: Placement) {
+        let last = self.opened_behind.filter(|&(from, id)| Some(from) == opener && self.tabs.get(id).is_some());
+        let placement = match (placement, last) {
+            (Placement::After(tab), Some((from, id))) if tab == from => Placement::After(id),
+            _ => placement,
+        };
+        let id = self.add_tab(display_url, placement);
+        self.opened_behind = opener.map(|from| (from, id));
+        let Some(tab) = self.tabs.get_mut(id).filter(|t| !is_new_tab(&t.url)) else {
+            self.mark_changed();
+            return;
+        };
+        let url = tab.url.clone();
+        tab.state = TabState::Background;
+        self.tabs.set_loading(id, true);
+        self.mark_changed();
+        // Making a view takes a moment: the tab strip answers first.
+        self.flush();
+        if !self.create_view(id, &url, false)
+            && let Some(tab) = self.tabs.get_mut(id)
+        {
+            tab.state = TabState::Sleeping;
+            tab.loading = false;
+            self.mark_changed();
+        }
+    }
+
+    /// Open a link in a tab of its own. `click`: how the person asked for it, or `None` when the
+    /// site chose the tab.
+    fn open_link(&mut self, opener: Option<TabId>, url: &str, placement: Placement, click: Option<LinkClick>) {
+        if self.config.tabs.opens_behind(click) {
+            self.open_behind(opener, url, placement);
+        } else {
+            self.open_tab(url, placement);
+        }
+    }
+
+    /// Put a tab in the strip, without its page.
+    fn add_tab(&mut self, display_url: &str, placement: Placement) -> TabId {
         let (final_url, upgraded_from, stripped_params) = self.preprocess_navigation_url(display_url);
         if stripped_params > 0 {
             self.stats.record_params_stripped(stripped_params);
@@ -1308,7 +1617,6 @@ impl Browser {
             self.https_upgraded.insert(id, (orig, final_url));
         }
         self.refresh_favicon(id);
-        self.activate_tab(id);
         id
     }
 
@@ -1342,21 +1650,24 @@ impl Browser {
     }
 
     /// Native hooks for a website tab: engine signals become events.
-    fn tab_hooks(&self, id: TabId) -> TabHooks {
+    fn tab_hooks(&self, owner: &Owner) -> TabHooks {
         let proxy = self.proxy.clone();
         let window = self.views.window_id();
+        let owner = Rc::clone(owner);
         let blocker = Rc::clone(&self.adblock);
         let filter = Rc::clone(&self.adblock);
+        let let_go = Rc::clone(&self.adblock);
         let rules = Rc::clone(&self.adblock);
         let priv_ref = Rc::clone(&self.shared_privacy);
         TabHooks {
             loads: LoadSeq::default(),
             signal: Rc::new(move |signal| {
-                let _ = proxy.send_event(UserEvent::Tab { window, tab: id, signal });
+                let _ = proxy.send_event(UserEvent::Tab { window, tab: owner.get(), signal });
             }),
             block: Rc::new(move |url, page, kind| blocker.check_now(url, page, kind)),
             when_rules_ready: Rc::new(move |answer| rules.when_loaded(answer)),
             filter_active: Rc::new(move |page| !filter.is_inactive_on(page)),
+            opens_windows: Rc::new(move |page| let_go.is_let_go(page)),
             privacy_policy: Rc::new(move || request_policy(&priv_ref.borrow())),
             text: self.views.text(),
             security_warnings: self.engine_switches.smart_screen,
@@ -1380,7 +1691,8 @@ impl Browser {
             // Ready by the time the page asks for its first files.
             self.adblock.load();
         }
-        let hooks = self.tab_hooks(id);
+        let owner = Owner::new(Cell::new(id));
+        let hooks = self.tab_hooks(&owner);
         let layout = self.layout();
         let host = navigation::host_of(url);
         let privacy_opts = TabPrivacyOptions {
@@ -1389,26 +1701,31 @@ impl Browser {
             webrtc_ip_protection: self.config.privacy.webrtc_ip_protection,
             site_databases: self.config.site_databases,
         };
-        let privacy_script = if ViewKind::for_url(url) == ViewKind::Web {
-            privacy::build_protection_script(&self.config.privacy, host.as_deref(), self.session_seed)
+        let (privacy_script, video_script) = if ViewKind::for_url(url) == ViewKind::Web {
+            (
+                privacy::build_protection_script(&self.config.privacy, host.as_deref(), self.session_seed),
+                video_ads::script(self.video_mark, &self.config.adblock, &self.config.privacy.paused_sites),
+            )
         } else {
-            String::new()
+            Default::default()
         };
         let inject_login_detector =
             !self.is_private() && (self.config.autofill.passwords_enabled || self.config.autofill.offer_save_passwords);
         if let Err(e) = self.views.create_tab_view(
-            id,
+            owner,
             &self.address_to_load(id, url),
             visible,
             layout,
             hooks,
             privacy_opts,
             &privacy_script,
+            &video_script,
             inject_login_detector,
         ) {
             tracing::error!("could not load tab {id}: {e}");
             return false;
         }
+        self.old_protections.remove(&id);
         if self.views.kind(id) == Some(ViewKind::Web) {
             self.blank_views.insert(id);
         }
@@ -1429,6 +1746,7 @@ impl Browser {
             self.close_find();
         }
         self.hide_overlay();
+        self.opened_behind = None;
         let stay_in_split = self.tabs.split_view().is_some_and(|sv| sv.primary == act.current || sv.secondary == act.current);
         let mut previous: Vec<TabId> = Vec::new();
         if !stay_in_split
@@ -1441,6 +1759,10 @@ impl Browser {
         previous.extend(act.previous.filter(|&prev| !(stay_in_split && self.tabs.is_in_split(prev))));
         previous.retain(|&t| t != act.current && self.views.has_view(t));
         previous.dedup();
+        if self.shows_card_pictures() {
+            // While it is still drawn.
+            previous.iter().for_each(|&t| self.take_card_picture(t));
+        }
         let url = self.tabs.get(act.current).map(|t| t.url.clone()).unwrap_or_default();
         let new_tab = is_new_tab(&url);
         if !new_tab && !self.views.has_view(act.current) {
@@ -1448,18 +1770,10 @@ impl Browser {
                 // Making a view takes a moment: the tab strip answers first.
                 self.flush();
             }
-            self.create_view(act.current, &url, previous.is_empty());
+            // Not over what is on screen before there is something to see.
+            self.create_view(act.current, &url, previous.is_empty() && !self.views.shows_new_tab());
         }
-        // The next tab shows before the previous one goes, or the window behind them would flash.
-        let has_view = self.views.has_view(act.current);
-        let wait = if has_view { platform::SHOWS_BEFORE_DRAWING && !stay_in_split } else { new_tab };
-        let gone = self.leaving.switch(previous, act.current, wait, Instant::now());
-        if has_view {
-            self.views.show_tab_under(act.current, &self.leaving.tabs);
-        } else if new_tab {
-            self.views.show_new_tab_under(&self.leaving.tabs);
-        }
-        self.retire(gone);
+        self.show_over(previous, act.current, new_tab);
         if stay_in_split {
             self.sync_split_views();
         } else {
@@ -1469,7 +1783,89 @@ impl Browser {
         if new_tab {
             self.focus_address_bar();
         }
+        self.notice_page(act.current);
         self.mark_changed();
+    }
+
+    /// Show the active tab. It shows before the `previous` pages go, or the window behind them would
+    /// flash.
+    fn show_over(&mut self, previous: impl IntoIterator<Item = TabId>, id: TabId, new_tab: bool) {
+        let has_view = self.views.has_view(id);
+        let wait = if has_view { platform::SHOWS_BEFORE_DRAWING && !self.tabs.is_in_split(id) } else { new_tab };
+        let gone = if has_view && wait && self.leaving.tabs.is_empty() && self.views.shows_new_tab() {
+            self.leaving.switch_from_new_tab(previous, Instant::now())
+        } else {
+            self.leaving.switch(previous, id, wait, Instant::now())
+        };
+        if has_view {
+            self.views.show_tab_under(id, &self.leaving.tabs, self.leaving.new_tab);
+        } else if new_tab {
+            self.views.show_new_tab_under(&self.leaving.tabs);
+        }
+        self.retire(gone);
+    }
+
+    /// The active tab gets a page of another kind, or one with other rules: another view. The page it
+    /// has stays on the screen until [`show_over`](Self::show_over) has the next one, as that of a
+    /// closed tab does. Returns its new id.
+    pub(super) fn leave_page(&mut self, id: TabId) -> Option<TabId> {
+        let left = self.tabs.spare_id();
+        self.views.hand_over(id, left).then_some(left)
+    }
+
+    pub(super) fn shows_card_pictures(&self) -> bool {
+        let card = &self.config.appearance.hover_card;
+        card.enabled && card.show_preview
+    }
+
+    /// A new picture of a page that is on the screen, unless there is a recent one.
+    pub(super) fn take_card_picture(&mut self, id: TabId) {
+        let Some(tab) = self.tabs.get(id).filter(|t| !t.loading) else { return };
+        let Some(view) = self.views.view(id) else { return };
+        if !self.cards.ask(id, &tab.url, Instant::now()) {
+            return;
+        }
+        let (proxy, window, url) = (self.proxy.clone(), self.views.window_id(), tab.url.clone());
+        platform::take_picture(
+            view,
+            false,
+            Box::new(move |file| {
+                let Some(file) = file else { return };
+                std::thread::spawn(move || {
+                    if let Some(picture) = pictures::for_card(&file) {
+                        let _ = proxy.send_event(UserEvent::CardPicture { window, tab: id, url, picture });
+                    }
+                });
+            }),
+        );
+    }
+
+    /// Save what the page shows as a picture. It joins the downloads, which can open it.
+    fn capture_page(&mut self) {
+        let Some(tab) = self.tabs.active() else { return };
+        let Some(view) = self.views.view(tab.id) else { return };
+        let name = pictures::file_name(&tab.title, &tab.url, crate::stats::local_now_secs());
+        let folder = downloads::download_dir(&self.config.downloads.folder);
+        let (proxy, window, url) = (self.proxy.clone(), self.views.window_id(), tab.url.clone());
+        platform::take_picture(
+            view,
+            true,
+            Box::new(move |file| {
+                std::thread::spawn(move || {
+                    let saved = match file {
+                        Some(file) => downloads::save_new(&folder, &name, &file, false)
+                            .map(|path| (path, file.len() as u64))
+                            .map_err(|e| {
+                                tracing::warn!("the picture could not be saved: {e}");
+                                format!("{}{}", crate::downloader::NO_FOLDER, folder.display())
+                            }),
+                        None => return,
+                    };
+                    let notice = DownloadNotice::Picture { url, saved };
+                    let _ = proxy.send_event(UserEvent::Download { window, notice });
+                });
+            }),
+        );
     }
 
     /// The active tab covers these: they stay drawn under it for a while where that is possible.
@@ -1514,8 +1910,9 @@ impl Browser {
 
     /// The active tab is on screen: the ones it replaced can go.
     fn finish_leaving(&mut self) {
+        let covered = self.leaving.new_tab;
         let gone = self.leaving.take();
-        if let Some(id) = self.tabs.active_id().filter(|_| !gone.is_empty()) {
+        if let Some(id) = self.tabs.active_id().filter(|_| covered || !gone.is_empty()) {
             // Until now they covered it, and some of them stay drawn.
             self.views.bring_to_front(id);
         }
@@ -1553,7 +1950,21 @@ impl Browser {
         self.relayout();
     }
 
+    /// The New Tab page can't be half of the window: the top bar draws it, in the whole of it.
+    fn fits_in_split(&self, id: TabId) -> bool {
+        self.tabs.get(id).is_some_and(|t| !is_new_tab(&t.url))
+    }
+
+    /// The tab beside which `id` would open: the active one, or the next one in the strip.
+    fn split_partner(&self, id: TabId) -> Option<TabId> {
+        let active = self.tabs.active_id().filter(|&a| a != id && self.fits_in_split(a));
+        active.or_else(|| self.tabs.split_partner(id, |t| !is_new_tab(&t.url)))
+    }
+
     fn enter_split_view(&mut self, primary: TabId, secondary: TabId, orientation: SplitOrientation) {
+        if !self.fits_in_split(primary) || !self.fits_in_split(secondary) {
+            return;
+        }
         let old_split = self.tabs.split_view();
         if !self.tabs.enter_split(primary, secondary, orientation) {
             return;
@@ -1648,7 +2059,7 @@ impl Browser {
             return;
         }
         if let Some(active) = self.tabs.active_id()
-            && let Some(other) = self.tabs.next_id_after(active, true).filter(|&o| o != active)
+            && let Some(other) = self.split_partner(active)
         {
             self.enter_split_view(active, other, SplitOrientation::Horizontal);
         }
@@ -1669,27 +2080,31 @@ impl Browser {
                 return;
             }
             // Keep the window open with a fresh New Tab.
-            let home = InternalPage::NewTab.display_url();
-            self.open_tab(&home, Placement::End);
+            self.open_new_tab(Placement::End);
         }
         if self.find.tab == Some(id) {
             self.close_find();
         }
         let old_split = self.tabs.split_view();
         self.pending_sleep.remove(&id);
-        self.blocked_urls.remove(&id);
-        self.blocked_network_by_tab.remove(&id);
-        self.blocked_cosmetic_by_tab.remove(&id);
+        self.clear_block_counts(id);
         self.https_upgraded.remove(&id);
         self.login_addresses.remove(&id);
         self.tab_errors.remove(&id);
         self.replaced_loads.remove(&id);
         self.engine_errors.remove(&id);
         self.blank_views.remove(&id);
+        self.old_protections.remove(&id);
         self.history_moves.remove(&id);
         self.tab_has_saved_passwords.remove(&id);
         self.recent_download_tabs.remove(&id);
         self.pending_aborts.remove(&id);
+        self.cards.forget(id);
+        self.import.forget(id);
+        self.machine.forget(id);
+        if let Some((url, title)) = self.titles.forget(id) {
+            self.storage.send(Job::SetTitle { url, title });
+        }
         maybe_shrink_map(&mut self.pending_sleep);
         maybe_shrink_map(&mut self.blocked_urls);
         maybe_shrink_map(&mut self.blocked_network_by_tab);
@@ -1724,6 +2139,47 @@ impl Browser {
         self.mark_changed();
     }
 
+    /// Close several tabs. The one that stays comes to the front first: no tab in between is loaded
+    /// only to be closed.
+    fn close_tabs(&mut self, mut ids: Vec<TabId>) {
+        self.commit_before_closing(ids.len());
+        let active = self.tabs.active_id();
+        if active.is_some_and(|id| ids.contains(&id)) {
+            match self.tabs.next_after_closing(&ids) {
+                Some(next) => self.activate_tab(next),
+                None => ids.sort_by_key(|&id| active == Some(id)),
+            }
+        }
+        for id in ids {
+            self.close_tab(id);
+        }
+    }
+
+    fn close_group(&mut self, group: TabGroupId) {
+        self.close_tabs(self.tabs.tabs().iter().filter(|t| t.group_id == Some(group)).map(|t| t.id).collect());
+        self.tabs.ungroup(group);
+        self.mark_changed();
+    }
+
+    /// The person puts this tab to sleep. When it is on screen, another one takes its place first.
+    fn sleep_on_request(&mut self, id: TabId) {
+        if self.tabs.get(id).is_none_or(|t| is_new_tab(&t.url)) {
+            return;
+        }
+        if self.tabs.is_in_split(id) {
+            self.exit_split_view();
+        }
+        if self.tabs.active_id() == Some(id) {
+            match self.tabs.next_when_sleeping() {
+                Some(next) => self.activate_tab(next),
+                None => {
+                    self.open_tab(&InternalPage::NewTab.display_url(), Placement::After(id));
+                }
+            }
+        }
+        self.sleep_tab(id, true);
+    }
+
     /// Put a tab to sleep. The page is first asked for its scroll position
     /// (and whether media is playing) with a short timeout.
     fn sleep_tab(&mut self, id: TabId, force: bool) {
@@ -1736,7 +2192,7 @@ impl Browser {
             return;
         }
         if self.views.kind(id) == Some(ViewKind::Web)
-            && self.views.eval_tab_with_result(id, page_scripts::SLEEP_PROBE, ScriptKind::SleepProbe)
+            && self.views.eval_tab_with_result(id, &page_scripts::sleep_probe(tab.typed), ScriptKind::SleepProbe)
         {
             let deadline = Instant::now() + SLEEP_PROBE_TIMEOUT;
             self.pending_sleep.insert(id, PendingSleep { deadline, force });
@@ -1748,14 +2204,18 @@ impl Browser {
 
     fn finish_sleep(&mut self, id: TabId, probe: Option<SleepProbe>) {
         let Some(pending) = self.pending_sleep.remove(&id) else { return };
+        if self.tabs.is_in_split(id) {
+            // It came on screen before the page answered.
+            return;
+        }
         let Some(tab) = self.tabs.get_mut(id) else { return };
+        // A page that is busy gives no answer in time: what was typed in it may still be there.
+        let has_something = probe.map_or(tab.typed, |p| p.playing_media || p.unsaved);
+        if has_something && !pending.force {
+            tab.stays_awake_until = Some(Instant::now() + ASK_AGAIN_AFTER);
+            return;
+        }
         if let Some(p) = probe {
-            if p.playing_media && !pending.force {
-                // Media that the engine did not report as audio: keep it awake.
-                tab.playing_audio = true;
-                self.chrome_dirty = true;
-                return;
-            }
             tab.scroll = (p.scroll.0 > 0.0 || p.scroll.1 > 0.0).then_some(p.scroll);
         }
         if self.tabs.set_sleeping(id) {
@@ -1801,13 +2261,11 @@ impl Browser {
                 self.views.set_muted(id, muted);
                 self.chrome_dirty = true;
             }
-            TabAction::Sleep => self.sleep_tab(id, true),
+            TabAction::Sleep => self.sleep_on_request(id),
             TabAction::Close => self.close_tab(id),
             TabAction::CloseOthers => {
-                for other in self.tabs.others_to_close(id) {
-                    self.close_tab(other);
-                }
                 self.activate_tab(id);
+                self.close_tabs(self.tabs.others_to_close(id));
             }
             TabAction::AddToNewGroup => {
                 let color = next_group_color(self.tabs.groups().len());
@@ -1821,12 +2279,8 @@ impl Browser {
                 }
             }
             TabAction::OpenInSplit => {
-                let active = self.tabs.active_id();
-                let pair = match active {
-                    Some(act) if act != id => Some((act, id)),
-                    _ => self.tabs.next_id_after(id, true).filter(|&o| o != id).map(|o| (id, o)),
-                };
-                if let Some((primary, secondary)) = pair {
+                if let Some(other) = self.split_partner(id) {
+                    let (primary, secondary) = if self.tabs.active_id() == Some(other) { (other, id) } else { (id, other) };
                     self.enter_split_view(primary, secondary, SplitOrientation::Horizontal);
                 }
             }
@@ -1902,12 +2356,20 @@ impl Browser {
             || navigation::host_of(&old_url).is_some_and(|h| !self.config.privacy.exception_for(&h).is_empty());
 
         if is_new_tab(display_url) {
-            self.views.destroy_tab_view(id);
+            if self.tabs.is_in_split(id) {
+                self.exit_split_view();
+            }
+            if is_active {
+                let left = self.leave_page(id);
+                self.show_over(left, id, true);
+            } else {
+                self.views.destroy_tab_view(id);
+            }
             self.tabs.set_loading(id, false);
             self.tabs.set_history(id, false, false);
         } else if current_kind == Some(target_kind)
             && navigation::can_open(display_url)
-            && !(target_kind == ViewKind::Web && host_changed && has_site_ex)
+            && !(target_kind == ViewKind::Web && (self.old_protections.contains(&id) || host_changed && has_site_ex))
         {
             self.views.new_load(id);
             if let Some(view) = self.views.view(id)
@@ -1921,14 +2383,15 @@ impl Browser {
                 t.load_pending = true;
             }
         } else {
-            // New view: different kind, per-site exception change, or no view yet (New Tab / asleep).
-            self.views.destroy_tab_view(id);
+            // New view: different kind, other protections, or no view yet (New Tab / asleep).
             self.tabs.set_history(id, false, false);
             if is_active {
                 // Not over the page on screen before there is something to see.
+                let left = self.leave_page(id);
                 self.create_view(id, display_url, false);
-                self.views.show_tab_under(id, &[]);
+                self.show_over(left, id, false);
             } else {
+                self.views.destroy_tab_view(id);
                 self.activate_tab(id);
             }
         }
@@ -1943,9 +2406,9 @@ impl Browser {
 
     fn navigate(&mut self, tab: Option<TabId>, input: &str) {
         let search = &self.config.search;
-        if let Some(target) = navigation::resolve_input(input, search.engine, &search.custom_url) {
+        if let Some(target) = navigation::resolve_input(input, search) {
             if matches!(target, OmniboxTarget::Search(_)) {
-                self.stats.record_search(search_engine_stats_name(search.engine));
+                self.stats.record_search(&search_stats_name(search, input));
             }
             let url = target.into_url();
             self.load_in_tab(tab, &url);
@@ -2041,9 +2504,20 @@ impl Browser {
             self.load_in_tab_inner(Some(id), &err_url, false);
             return;
         }
-        if let Some(id) = self.tabs.active_id() {
-            self.reload_view(id);
+        match self.tabs.active_id() {
+            Some(id) if self.old_protections.contains(&id) => self.renew_view(id),
+            Some(id) => self.reload_view(id),
+            None => {}
         }
+    }
+
+    /// Load the page of the active tab again in a new view, with the protections of now.
+    pub(super) fn renew_view(&mut self, id: TabId) {
+        let Some(url) = self.tabs.get(id).map(|t| t.url.clone()) else { return };
+        let left = self.leave_page(id);
+        self.create_view(id, &url, false);
+        self.show_over(left, id, false);
+        self.relayout();
     }
 
     /// Engines ignore a reload until the view has shown a page: ask for the address again then, or
@@ -2090,7 +2564,7 @@ impl Browser {
         let active = self.tabs.active_id();
         match action {
             Shortcut::NewTab => {
-                self.open_tab(&InternalPage::NewTab.display_url(), Placement::End);
+                self.open_new_tab(self.new_tab_place());
                 self.focus_address_bar();
             }
             Shortcut::NewPrivateWindow => {
@@ -2116,6 +2590,11 @@ impl Browser {
                 next.appearance.toggle_sidebar();
                 self.apply_config(next);
             }
+            Shortcut::ToggleBookmarksBar => {
+                let mut next = self.config.clone();
+                next.appearance.toggle_bookmarks_bar();
+                self.apply_config(next);
+            }
             Shortcut::TabSearch => self.open_tab_search(),
             Shortcut::ToggleSplit => self.toggle_split_view(),
             Shortcut::OpenSettings => self.open_internal(InternalPage::Settings),
@@ -2137,6 +2616,18 @@ impl Browser {
             Shortcut::OpenHistory => self.open_internal(InternalPage::History),
             Shortcut::OpenBookmarks => self.open_internal(InternalPage::Bookmarks),
             Shortcut::OpenDownloads => self.open_internal(InternalPage::Downloads),
+            Shortcut::OpenStats => self.open_internal(InternalPage::Stats),
+            Shortcut::OpenPasswords => self.open_internal(InternalPage::Passwords),
+            Shortcut::OpenTimeMachine => self.open_internal(InternalPage::TimeMachine),
+            Shortcut::SaveSnapshot => self.save_active_tab(true),
+            Shortcut::SearchSettings => self.search_settings(),
+            Shortcut::Home => self.go_home(),
+            Shortcut::DuplicateTab => self.active_tab_action(TabAction::Duplicate),
+            Shortcut::PinTab => self.active_tab_action(TabAction::TogglePin),
+            Shortcut::MuteTab => self.active_tab_action(TabAction::ToggleMute),
+            Shortcut::SleepTab => self.active_tab_action(TabAction::Sleep),
+            Shortcut::CapturePage => self.capture_page(),
+            Shortcut::CloseWindow => self.views.close_window(),
             Shortcut::Escape => {
                 if self.views.overlay_visible() {
                     self.hide_overlay();
@@ -2148,6 +2639,52 @@ impl Browser {
                 }
             }
             n => self.select_tab(n.tab_number().and_then(|n| self.tabs.nth(n))),
+        }
+    }
+
+    fn active_tab_action(&mut self, action: TabAction) {
+        if let Some(id) = self.tabs.active_id() {
+            self.tab_action(id, action);
+        }
+    }
+
+    fn go_home(&mut self) {
+        let home = self.config.home_page.clone();
+        self.load_in_tab(self.tabs.active_id(), &home);
+    }
+
+    fn search_settings(&mut self) {
+        let is_open = |t: &tabs::Tab| protocol::page_of(&t.url) == Some(InternalPage::Settings);
+        if self.tabs.tabs().iter().any(|t| is_open(t) && self.views.has_view(t.id)) {
+            self.open_internal(InternalPage::Settings);
+            self.open_find();
+        } else {
+            self.open_internal_with_hash(InternalPage::Settings, "search");
+        }
+    }
+
+    /// Settings waits for the new keys of a command, and these came.
+    fn on_keys_recorded(&mut self, combo: Combo) {
+        let settings =
+            self.tabs.active().filter(|t| protocol::page_of(&t.url) == Some(InternalPage::Settings)).map(|t| t.id);
+        let problem = combo.refusal();
+        if problem.is_none() || settings.is_none() {
+            keys::record(false);
+        }
+        match settings {
+            Some(id) => {
+                let label = combo.label(&self.config.language);
+                let msg = serde_json::json!({
+                    "type": "shortcutRecorded", "keys": combo.to_string(), "label": label, "problem": problem,
+                });
+                self.send_to_page(id, Capability::Settings, &msg);
+            }
+            // The page is gone, or another window came to the front.
+            None => {
+                if let Some(command) = keys::command(combo) {
+                    self.shortcut(command);
+                }
+            }
         }
     }
 
@@ -2192,6 +2729,7 @@ impl Browser {
             } else {
                 self.zoom_levels.insert(host.clone(), level);
             }
+            self.tell_windows(News::Zoom { host: host.clone(), level });
             self.storage.send(Job::SetZoom { host, level });
         }
         self.chrome_dirty = true;
@@ -2217,7 +2755,6 @@ impl Browser {
         tab.favicon = favicons::origin_of(&tab.url).and_then(|o| self.favicon_keys.get(&o).cloned());
     }
 
-    /// The page in the tab is at `url` now: its icon must be that site's too.
     /// The tab goes to another page, so nothing typed there is waiting any more. Unless it was
     /// a command of the person (`commanded`), the top bar keeps an address being typed right now.
     fn drop_drafts(&mut self, id: TabId, commanded: bool) {
@@ -2226,6 +2763,7 @@ impl Browser {
         }
     }
 
+    /// The page in the tab is at `url` now: its icon must be that site's too.
     fn show_address(&mut self, id: TabId, url: &str) {
         if self.tabs.get(id).is_some_and(|t| t.url != url && !t.load_pending) {
             self.drop_drafts(id, false);
@@ -2261,7 +2799,10 @@ impl Browser {
                 if !self.views.is_current(tab, view) => {}
             UserEvent::TitleChanged { tab, title, .. } => self.on_title(tab, &title),
             UserEvent::PageLoad { tab, finished, url, .. } => self.on_page_load(tab, finished, &url),
-            UserEvent::NewWindowRequested { opener, url, .. } => self.on_new_window(opener, &url),
+            UserEvent::TimeMachine { event, .. } => self.on_machine(event),
+            UserEvent::News { news, .. } => self.on_news(news),
+            UserEvent::OpenWindow { .. } => {} // main.rs opens it.
+            UserEvent::NewWindowRequested { opener, url, click, .. } => self.on_new_window(opener, &url, click),
             UserEvent::CrossNavigate { tab, url, .. } => {
                 let display = protocol::to_display_url(&url);
                 let ok = is_new_tab(&display) || !protocol::is_internal(&display);
@@ -2273,11 +2814,35 @@ impl Browser {
             UserEvent::Script { tab, kind, result, .. } => self.on_script(tab, kind, &result),
             UserEvent::Storage(event) => self.on_storage(event),
             UserEvent::Download { notice, .. } => self.on_download(notice),
+            UserEvent::DrawerMoves { .. } => {
+                self.views.slide_drawer(self.layout());
+            }
+            UserEvent::TabMemory { tab, memory, .. } => {
+                self.measured.keep(tab, memory, Instant::now());
+                self.overlay.card_changed(tab);
+            }
+            UserEvent::CardPicture { tab, url, picture, .. } => {
+                if self.shows_card_pictures() && self.tabs.get(tab).is_some_and(|t| t.url == url) {
+                    self.cards.keep(tab, &url, picture, Instant::now());
+                    self.overlay.card_changed(tab);
+                }
+            }
+            UserEvent::WallpaperSoftened { task, blur, picture, .. } => {
+                if task == self.wallpaper_task {
+                    let file = self.paths.wallpaper().file(blur);
+                    self.storage.send(Job::SaveFile { path: file.clone(), bytes: picture });
+                    self.paths.wallpaper().keep_only(blur);
+                    self.place_wallpaper(file);
+                }
+            }
             UserEvent::DataCleared { ok, .. } => self.clear_step_done(ok),
             UserEvent::KeyringAnswered { unlocked, .. } => self.on_keyring_answered(unlocked),
-            UserEvent::Menu(id) => {
-                if let Some((action, tab)) = TabAction::parse_menu_id(&id) {
-                    self.tab_action(tab, action);
+            UserEvent::Menu(choice) => {
+                self.note_action();
+                match choice {
+                    MenuChoice::About => self.open_internal(InternalPage::About),
+                    MenuChoice::Settings => self.shortcut(Shortcut::OpenSettings),
+                    MenuChoice::Quit => {}
                 }
             }
             UserEvent::UpdateChecked { manual, outcome, .. } => self.on_update_checked(manual, outcome),
@@ -2292,14 +2857,20 @@ impl Browser {
                 self.on_migration_preview(tab, cap, preview);
             }
             UserEvent::AdblockLoaded { .. } => self.on_adblock_loaded(),
-            UserEvent::AdblockUpdated { reply, result, .. } => {
-                self.on_adblock_updated(reply, result);
-            }
-            UserEvent::DiagnosticsReady { tab, payload, .. } => {
-                self.send_to_page(tab, Capability::ErrorPage, &payload);
+            UserEvent::ListsChecked { tier, checked, .. } => self.on_lists_checked(tier, checked),
+            UserEvent::DiagnosticsReady { tab, url, payload, .. } => {
+                // The tab may show the error of another address by now.
+                if self.tab_errors.get(&tab).is_some_and(|e| e.url == url) {
+                    self.send_to_page(tab, Capability::ErrorPage, &payload);
+                }
             }
             UserEvent::DeferredNavigationAbort { tab, url, code, load, .. } => {
                 self.on_deferred_navigation_abort(tab, url, code, &load);
+            }
+            UserEvent::UninstallStarted { reply, result, .. } => {
+                if let Err(error) = result {
+                    self.on_uninstall_failed(reply, &error);
+                }
             }
             UserEvent::WindowSignal { signal, .. } => match signal {
                 WindowEventSignal::NavigateBack => {
@@ -2310,10 +2881,11 @@ impl Browser {
                     self.note_action();
                     self.go_forward();
                 }
-                WindowEventSignal::Shortcut(name) => {
+                WindowEventSignal::Keys(pressed) => {
                     self.note_action();
-                    if let Ok(action) = serde_json::from_value::<Shortcut>(serde_json::Value::String(name)) {
-                        self.shortcut(action);
+                    match pressed {
+                        Pressed::Command(command) => self.shortcut(command),
+                        Pressed::Recorded(combo) => self.on_keys_recorded(combo),
                     }
                 }
                 WindowEventSignal::MaximizedChanged(max) => {
@@ -2325,6 +2897,7 @@ impl Browser {
                 }
                 WindowEventSignal::Activated => self.on_window_focused(),
                 WindowEventSignal::PowerChanged => self.refresh_power_status(),
+                WindowEventSignal::SystemThemeChanged => self.on_system_theme(),
             },
             UserEvent::OpenPrivateWindow { .. } | UserEvent::Launch { .. } | UserEvent::Quit => {}
         }
@@ -2336,16 +2909,7 @@ impl Browser {
         }
         let title = tabs::cut(title.trim(), tabs::TITLE_LIMIT);
         self.tabs.set_title(tab, title);
-        // Single-page apps change the URL without a page load; the title
-        // change is a cheap moment to resync it.
-        if let Some(Ok(url)) = self.views.view(tab).map(|v| v.url()) {
-            let display = protocol::to_display_url(&navigation::without_credentials(&url));
-            let keep_error_url =
-                protocol::page_of(&display) == Some(InternalPage::Error) && self.tab_errors.contains_key(&tab);
-            if !display.is_empty() && display != "about:blank" && !keep_error_url {
-                self.show_address(tab, &display);
-            }
-        }
+        self.follow_address(tab);
         if self.storage_policy.allows_history_write()
             && let Some(t) = self.tabs.get(tab)
             && is_web(&t.url)
@@ -2354,9 +2918,45 @@ impl Browser {
             && !self.tab_errors.contains_key(&tab)
             && !self.engine_errors.contains(&tab)
         {
-            self.storage.send(Job::SetTitle { url: t.url.clone(), title: title.to_string() });
+            if self.titles.changed(tab, &t.url, title, Instant::now()) {
+                self.storage.send(Job::SetTitle { url: t.url.clone(), title: title.to_string() });
+                self.mark_changed();
+            } else {
+                // The session takes it with the history: see `tick`.
+                self.chrome_dirty = true;
+            }
+            return;
         }
         self.mark_changed();
+    }
+
+    /// Take over the address that a page gave itself. Two engines also name the address of a load that
+    /// has shown nothing yet: next to the page that is still there it would be a lie, and one that a
+    /// page can stage. What the person is typing in the bar stays.
+    fn follow_address(&mut self, tab: TabId) {
+        let Some(Ok(url)) = self.views.view(tab).map(|v| v.url()) else { return };
+        let url = protocol::to_display_url(&navigation::without_credentials(&url));
+        let Some(t) = self.tabs.get(tab) else { return };
+        if t.url == url || t.load_pending || !navigation::is_within_site(&t.url, &url) {
+            return;
+        }
+        let new_page = !navigation::is_same_page(&t.url, &url);
+        // A step back or forward inside an app loads nothing, and is no visit.
+        let moved = self.history_moves.remove(&tab).is_some();
+        self.tabs.set_url(tab, &url);
+        self.mark_changed();
+        if new_page && is_web(&url) {
+            self.settle_soon(tab, !moved);
+            self.notice_page(tab);
+        }
+    }
+
+    fn sync_history(&mut self, tab: TabId) {
+        if let Some(view) = self.views.view(tab) {
+            let back = view.can_go_back().unwrap_or(false);
+            let forward = view.can_go_forward().unwrap_or(false);
+            self.tabs.set_history(tab, back, forward);
+        }
     }
 
     fn on_page_load(&mut self, tab: TabId, finished: bool, url: &str) {
@@ -2389,8 +2989,9 @@ impl Browser {
             return;
         }
         self.tabs.set_loading(tab, !finished);
-        if finished && has_page && self.tabs.get(tab).is_some_and(|t| t.load_pending && t.title.is_empty()) {
-            // Stopped, or nothing to show: the page from before stays, and no engine tells its title again.
+        if finished && has_page && self.tabs.get(tab).is_some_and(|t| t.title.is_empty()) {
+            // The same address again, or a load that was stopped or had nothing to show: the title is
+            // the one from before, and no engine tells it again.
             self.views.eval_tab_with_result(tab, "document.title", ScriptKind::Title);
         }
         if has_page && !is_error_page {
@@ -2402,11 +3003,7 @@ impl Browser {
                 }
             }
         }
-        if let Some(view) = self.views.view(tab) {
-            let back = view.can_go_back().unwrap_or(false);
-            let forward = view.can_go_forward().unwrap_or(false);
-            self.tabs.set_history(tab, back, forward);
-        }
+        self.sync_history(tab);
         // The end of the page that was left can still arrive: it says nothing about the move.
         let new_visit = self.history_moves.get(&tab) != Some(&HistoryMove::Loading);
         if !finished || !new_visit {
@@ -2420,8 +3017,16 @@ impl Browser {
         if !finished {
             if let Some(t) = self.tabs.get_mut(tab) {
                 t.playing_audio = false;
+                t.typed = false;
+                t.stays_awake_until = None;
+            }
+            if self.config.tabs.link_preview {
+                let ours = self.views.kind(tab) == Some(ViewKind::Internal);
+                self.views.eval_tab(tab, &link_preview::script(self.link_look(), ours));
             }
             self.clear_block_counts(tab);
+            self.hide_known_ads(tab, &display);
+            self.style_page(tab, &display);
             self.tab_has_saved_passwords.remove(&tab);
             if self.find.tab == Some(tab) {
                 self.close_find();
@@ -2442,21 +3047,22 @@ impl Browser {
                     self.stats.record_page_visit(&url);
                 }
                 self.hide_ads(tab, &url);
+                self.notice_page(tab);
                 if new_visit && self.storage_policy.allows_history_write() {
                     self.storage.send(Job::RecordVisit { url: url.clone(), title });
                 }
                 if self.storage_policy.allows_favicon_disk_write() {
                     self.views.eval_tab_with_result(tab, favicons::DISCOVERY_SCRIPT, ScriptKind::Favicon);
                 }
-                // Inject matching lightweight Userscripts / Custom CSS (zero cost when empty).
-                if !self.userscripts.is_empty()
-                    && self.views.kind(tab) == Some(ViewKind::Web)
-                    && let Some(js) = crate::userscripts::build_injection_script(&self.userscripts.rules, &url)
-                {
-                    self.views.eval_tab(tab, &js);
+                self.style_page(tab, &url); // Some sites throw away the sheets that they don't know.
+                if !self.userscripts.is_empty() && self.views.kind(tab) == Some(ViewKind::Web) {
+                    // For the page that is there now: a site can have sent the person on by itself.
+                    let there = self.views.view(tab).and_then(|v| v.url().ok()).unwrap_or_default();
+                    for js in crate::userscripts::scripts(&self.userscripts.rules, &there) {
+                        self.views.eval_tab(tab, &js);
+                    }
                 }
-                // Inject hover preloading (0 bytes when Off / Private / Energy Saver) and
-                // customized web-content fonts (external web pages ONLY, never internal chrome/NTP).
+                // Inject hover preloading (0 bytes when Off / Private / Energy Saver).
                 if self.views.kind(tab) == Some(ViewKind::Web) {
                     let preload_js = preload::build_hover_preload_script(
                         self.config.performance.preload.mode,
@@ -2465,12 +3071,6 @@ impl Browser {
                     );
                     if !preload_js.is_empty() {
                         self.views.eval_tab(tab, &preload_js);
-                        self.stats.record_preload_hit();
-                    }
-                    if let Some(fonts_js) =
-                        build_web_fonts_script(self.config.appearance.web_font_size, &self.config.appearance.web_fonts)
-                    {
-                        self.views.eval_tab(tab, &fonts_js);
                     }
                 }
             }
@@ -2491,37 +3091,30 @@ impl Browser {
         self.mark_changed();
     }
 
-    fn on_new_window(&mut self, opener: TabId, url: &str) {
+    /// The page of a tab asks for another tab. `click`: what the engine knows about how the person
+    /// clicked; where it can't tell, the page did just before.
+    fn on_new_window(&mut self, opener: TabId, url: &str, click: Option<LinkClick>) {
+        let told = self.link_click.take_if(|(tab, _, at)| *tab == opener && at.elapsed() < CLICK_OPENS_WITHIN);
+        let click = told.map(|(_, click, _)| click).or(click);
         let display = protocol::to_display_url(url);
         // Websites may only open websites.
-        if is_web(&display) {
-            let placement = match self.config.tabs.placement {
-                NewTabPlacement::Next if self.tabs.get(opener).is_some() => Placement::After(opener),
-                _ => Placement::End,
-            };
-            if self.config.tabs.focus_new_tab {
-                self.open_tab(&display, placement);
-            } else {
-                let (final_url, upgraded_from, stripped_params) = self.preprocess_navigation_url(&display);
-                if stripped_params > 0 {
-                    self.stats.record_params_stripped(stripped_params);
-                }
-                let shown = navigation::without_credentials(&final_url).into_owned();
-                let id = self.tabs.open(&shown, "", placement, false, true, Instant::now());
-                self.keep_login_address(id, &shown, &final_url);
-                self.stats.record_tab_opened(self.tabs.len());
-                if let Some(orig) = upgraded_from {
-                    self.stats.record_https_upgrade();
-                    self.https_upgraded.insert(id, (orig, final_url));
-                }
-                self.refresh_favicon(id);
-                self.mark_changed();
-            }
+        let ours = self.views.kind(opener) == Some(ViewKind::Internal) && protocol::loads_in_internal_view(&display);
+        if !is_web(&display) && !ours {
+            return;
         }
+        let placement = match self.config.tabs.placement {
+            NewTabPlacement::Next if self.tabs.get(opener).is_some() => Placement::After(opener),
+            _ => Placement::End,
+        };
+        self.open_link(Some(opener), &display, placement, click);
     }
 
     fn on_tab_signal(&mut self, id: TabId, signal: TabSignal) {
         if self.tabs.get(id).is_none() {
+            if let TabSignal::DownloadRequested(request) = signal {
+                // The tab closed at once, but its file is wanted.
+                self.on_download_requested(request);
+            }
             return;
         }
         match signal {
@@ -2530,8 +3123,25 @@ impl Browser {
                     t.playing_audio = playing;
                 }
                 self.chrome_dirty = true;
+                if !playing && self.views.is_put_away(id) {
+                    // Its sound was the only reason to let it work on.
+                    self.put_away(id);
+                }
             }
-            TabSignal::Blocked { domain, is_tracker } => {
+            TabSignal::AddressChanged => {
+                if self.views.has_view(id) && !self.tab_errors.contains_key(&id) {
+                    self.follow_address(id);
+                    self.sync_history(id);
+                    self.chrome_dirty = true;
+                }
+            }
+            TabSignal::Blocked { domain, is_tracker, shown } => {
+                if let Some(address) = shown.filter(|_| self.config.adblock.cosmetic_hiding) {
+                    let (_, boxes) = self.boxes.entry(id).or_insert_with(|| (Instant::now() + HIDE_BOXES_IN, Vec::new()));
+                    if boxes.len() < 200 {
+                        boxes.push(address);
+                    }
+                }
                 if let Some(t) = self.tabs.get_mut(id) {
                     t.blocked = t.blocked.saturating_add(1);
                 }
@@ -2542,6 +3152,20 @@ impl Browser {
                     if self.overlay.panel == Some(overlay::PanelKind::Shield) {
                         self.overlay.refresh_pending = true;
                     }
+                }
+            }
+            TabSignal::WindowRefused(url) => {
+                if let Some(t) = self.tabs.get_mut(id) {
+                    t.blocked = t.blocked.saturating_add(1);
+                }
+                *self.blocked_network_by_tab.entry(id).or_insert(0) += 1;
+                self.adblock.record_refused_window();
+                if is_web(&url) {
+                    self.refused_windows.insert(id, url);
+                }
+                if self.tabs.active_id() == Some(id) {
+                    self.chrome_dirty = true;
+                    self.overlay.data_changed(overlay::PanelKind::Shield);
                 }
             }
             TabSignal::ContextMenu(info) => {
@@ -2557,7 +3181,8 @@ impl Browser {
                     self.set_tab_zoom(id, level, true);
                 }
             }
-            TabSignal::OpenTab(url) => self.on_new_window(id, &url),
+            TabSignal::OpenTab(url) => self.on_new_window(id, &url, None),
+            TabSignal::OpenLink { url, click } => self.on_new_window(id, &url, Some(click)),
             TabSignal::PopupOpened => self.note_popup(),
             TabSignal::CloseRequested => self.close_tab(id),
             TabSignal::LoadStarted(load) => {
@@ -2565,6 +3190,10 @@ impl Browser {
                 if load.is_current() && !self.tab_errors.contains_key(&id) {
                     self.tabs.set_loading(id, true);
                     self.chrome_dirty = true;
+                }
+                if platform::BLOCK_COUNT_PROBE {
+                    // Ready by the time the page starts.
+                    self.adblock.load();
                 }
             }
             TabSignal::LoadReplaced => {
@@ -2577,18 +3206,16 @@ impl Browser {
             TabSignal::NavigationFailed { url, code, load } => {
                 self.on_navigation_failed(id, url, code, load);
             }
-            TabSignal::DownloadRequested { url, suggested_name, referer, user_agent, cookies, total_bytes } => {
+            TabSignal::DownloadRequested(request) => {
                 self.pending_aborts.remove(&id);
                 maybe_shrink_map(&mut self.pending_aborts);
+                let url = request.url.clone();
+                self.on_download_requested(request);
+                if !is_web(&url) {
+                    // The page made the file itself, and stays as it is.
+                    return;
+                }
                 self.recent_download_tabs.insert(id, (url.clone(), Instant::now()));
-                self.on_download_requested(PendingDownloadRequest {
-                    url: url.clone(),
-                    suggested_name,
-                    referer,
-                    user_agent,
-                    cookies,
-                    total_bytes,
-                });
                 if self.tabs.len() > 1 {
                     let close_blank_dl_tab = self.tabs.get(id).is_some_and(|t| {
                         !t.pinned
@@ -2604,11 +3231,6 @@ impl Browser {
                     }
                 }
                 self.leave_download(id);
-            }
-            TabSignal::BlobDownloadAskPath { token, suggested_name } => {
-                self.pending_aborts.remove(&id);
-                maybe_shrink_map(&mut self.pending_aborts);
-                self.on_blob_download_ask_path(token, suggested_name);
             }
         }
     }
@@ -2714,7 +3336,7 @@ impl Browser {
         if let Some((original, upgraded)) = self.https_upgraded.remove(&id)
             && url.starts_with("https://")
             && navigation::host_of(&url) == navigation::host_of(&upgraded)
-            && may_open_over_http(&category)
+            && may_open_over_http(&code)
         {
             let encoded = utf8_percent_encode(&navigation::without_credentials(&original), NON_ALPHANUMERIC).to_string();
             self.load_in_tab(Some(id), &format!("{}?url={encoded}", InternalPage::HttpsWarning.display_url()));
@@ -2787,7 +3409,7 @@ impl Browser {
             }
             ScriptKind::Find => self.on_find_result(tab, result),
             ScriptKind::BlockProbe => self.on_block_probe(tab, result),
-            ScriptKind::CosmeticHidden => self.on_cosmetic_hidden(tab, result),
+            ScriptKind::Hidden => self.on_hidden(tab, result),
             ScriptKind::Unsaved => self.on_unsaved_probe(tab, result),
             ScriptKind::Title => {
                 if self.tabs.get(tab).is_some_and(|t| !t.loading && t.title.is_empty())
@@ -2815,23 +3437,94 @@ impl Browser {
         self.blocked_urls.remove(&tab);
         self.blocked_network_by_tab.remove(&tab);
         self.blocked_cosmetic_by_tab.remove(&tab);
+        self.boxes.remove(&tab);
+        self.refused_windows.remove(&tab);
     }
 
-    fn on_cosmetic_hidden(&mut self, tab: TabId, result: &str) {
-        let count = page_scripts::parse_cosmetic_hidden(result);
-        if count == 0 || self.tab_errors.contains_key(&tab) {
+    fn hide_boxes(&mut self, now: Instant) -> Option<Instant> {
+        let due: Vec<TabId> = self.boxes.iter().filter(|(_, (at, _))| now >= *at).map(|(tab, _)| *tab).collect();
+        for tab in due {
+            if let Some((_, addresses)) = self.boxes.remove(&tab).filter(|_| self.views.has_view(tab)) {
+                self.views.eval_tab(tab, &page_scripts::hide_boxes(&addresses));
+            }
+        }
+        self.boxes.values().map(|(at, _)| *at).min()
+    }
+
+    fn on_hidden(&mut self, tab: TabId, result: &str) {
+        let hidden = page_scripts::parse_hidden(result);
+        if self.tab_errors.contains_key(&tab) {
             return;
         }
         let Some(t) = self.tabs.get_mut(tab) else { return };
-        let before = self.blocked_cosmetic_by_tab.insert(tab, count).unwrap_or(0);
-        t.blocked = t.blocked.saturating_sub(before).saturating_add(count);
-        self.adblock.record_cosmetic_hidden(u64::from(count));
-        self.stats.record_cosmetic_hidden(u64::from(count));
-        if self.tabs.active_id() == Some(tab) {
-            self.chrome_dirty = true;
-            if self.overlay.panel == Some(overlay::PanelKind::Shield) {
-                self.overlay.refresh_pending = true;
+        // The page is asked more than once: only what is new counts.
+        let before = self.blocked_cosmetic_by_tab.get(&tab).copied().unwrap_or(0);
+        let more = hidden.elements.saturating_sub(before);
+        if more > 0 {
+            self.blocked_cosmetic_by_tab.insert(tab, hidden.elements);
+            t.blocked = t.blocked.saturating_add(more);
+            self.adblock.record_cosmetic_hidden(u64::from(more));
+            self.stats.record_cosmetic_hidden(u64::from(more));
+            if self.tabs.active_id() == Some(tab) {
+                self.chrome_dirty = true;
+                if self.overlay.panel == Some(overlay::PanelKind::Shield) {
+                    self.overlay.refresh_pending = true;
+                }
             }
+        }
+        if hidden.classes.is_empty() && hidden.ids.is_empty() {
+            return;
+        }
+        if self.adblock.wants_names() && !self.adblock.is_ready() {
+            // The page is asked again once they are there: the window doesn't wait for them.
+            self.unhidden.insert(tab);
+            self.adblock.load();
+            return;
+        }
+        let css = self
+            .tabs
+            .get(tab)
+            .filter(|t| is_web(&t.url))
+            .and_then(|t| self.adblock.cosmetic_css_for_names(&t.url, &hidden.classes, &hidden.ids));
+        if let Some(css) = css {
+            let js = page_scripts::hide(Some(&css), Hiding::Names, false);
+            self.views.eval_tab_with_result(tab, &js, ScriptKind::Hidden);
+        }
+    }
+
+    /// The fonts and the styles that the person chose for websites. They go in before the page draws
+    /// anything, so that nobody sees it without them.
+    fn style_page(&mut self, tab: TabId, url: &str) {
+        if !is_web(url) || self.views.kind(tab) != Some(ViewKind::Web) {
+            return;
+        }
+        let look = &self.config.appearance;
+        let fonts = web_font_scripts(look.web_font_size, &look.web_fonts, false);
+        for js in fonts.into_iter().chain(crate::userscripts::styles(&self.userscripts.rules, url)) {
+            self.views.eval_tab(tab, &js);
+        }
+    }
+
+    /// The websites that are open follow a change of the fonts.
+    fn sync_web_fonts(&self) {
+        let look = &self.config.appearance;
+        let scripts = web_font_scripts(look.web_font_size, &look.web_fonts, true);
+        for (id, _) in self.views.awake().filter(|(_, kind)| *kind == ViewKind::Web) {
+            scripts.iter().for_each(|js| self.views.eval_tab(id, js));
+        }
+    }
+
+    /// Before the page draws anything: hide what the rules for its address name. No counting yet.
+    fn hide_known_ads(&mut self, tab: TabId, url: &str) {
+        self.settling.remove(&tab);
+        if !is_web(url) || self.adblock.is_inactive_on(url) {
+            return;
+        }
+        if !self.adblock.is_ready() {
+            // They come in a moment, long before the page is complete.
+            self.adblock.load();
+        } else if let Some(css) = self.adblock.cosmetic_css_for(url) {
+            self.views.eval_tab(tab, &page_scripts::hide(Some(&css), Hiding::Page, false));
         }
     }
 
@@ -2848,12 +3541,53 @@ impl Browser {
         }
         self.unhidden.remove(&tab);
         self.probe_blocked(tab);
-        // Domain-specific lightweight cosmetic element hiding (pure CSS, zero scripts).
-        // Counted by the elements it hides, not by the rules sent.
-        if let Some(css) = self.adblock.cosmetic_css_for(url) {
-            let js = page_scripts::cosmetic_hide(&css);
-            self.views.eval_tab_with_result(tab, &js, ScriptKind::CosmeticHidden);
+        // Pure CSS, no scripts of the lists. Counted by the elements it hides, not by the rules.
+        let css = self.adblock.cosmetic_css_for(url);
+        let look = self.adblock.wants_names();
+        if css.is_some() || look {
+            let js = page_scripts::hide(css.as_deref(), Hiding::Page, look);
+            self.views.eval_tab_with_result(tab, &js, ScriptKind::Hidden);
         }
+        self.settle_soon(tab, false);
+    }
+
+    /// A page has loaded, or an app shows another one (`visit`): see to it in a moment. Its title and
+    /// its ads come by then, and an address that only passes by is no visit.
+    fn settle_soon(&mut self, tab: TabId, visit: bool) {
+        if visit || self.adblock.wants_names() {
+            self.settling.insert(tab, Settling { at: Instant::now() + SETTLES_IN, visit });
+        }
+    }
+
+    fn settle(&mut self, now: Instant) -> Option<Instant> {
+        if self.settling.is_empty() {
+            return None;
+        }
+        let due: Vec<TabId> = self.settling.iter().filter(|(_, s)| now >= s.at).map(|(tab, _)| *tab).collect();
+        for tab in due {
+            let visit = self.settling.remove(&tab).is_some_and(|s| s.visit);
+            let page = self.tabs.get(tab).filter(|t| !t.loading && is_web(&t.url));
+            let Some((url, title)) = page.map(|t| (t.url.clone(), t.title.clone())) else { continue };
+            if !self.views.has_view(tab) || self.tab_errors.contains_key(&tab) || self.engine_errors.contains(&tab) {
+                continue;
+            }
+            if self.adblock.wants_names() && !self.adblock.is_inactive_on(&url) {
+                if self.adblock.is_ready() {
+                    let look = page_scripts::hide(None, Hiding::Page, true);
+                    self.views.eval_tab_with_result(tab, &look, ScriptKind::Hidden);
+                } else {
+                    self.unhidden.insert(tab);
+                    self.adblock.load();
+                }
+            }
+            if visit {
+                self.stats.record_page_visit(&url);
+                if self.storage_policy.allows_history_write() {
+                    self.storage.send(Job::RecordVisit { url, title });
+                }
+            }
+        }
+        self.settling.values().map(|s| s.at).min()
     }
 
     fn on_adblock_loaded(&mut self) {
@@ -2865,6 +3599,13 @@ impl Browser {
             if let Some(url) = url.filter(|_| self.views.has_view(tab)) {
                 self.hide_ads(tab, &url);
             }
+        }
+        // Pages that started while the rules were on their way.
+        let started = |t: &&tabs::Tab| t.loading && !t.load_pending && is_web(&t.url) && self.views.has_view(t.id);
+        let started: Vec<(TabId, String)> =
+            self.tabs.tabs().iter().filter(started).map(|t| (t.id, t.url.clone())).collect();
+        for (tab, url) in started {
+            self.hide_known_ads(tab, &url);
         }
     }
 
@@ -2885,14 +3626,27 @@ impl Browser {
         if self.adblock.is_inactive_on(&page) {
             return;
         }
+        if !self.adblock.is_ready() {
+            // The page is asked again once they are there.
+            self.unhidden.insert(tab);
+            self.adblock.load();
+            return;
+        }
         let seen = self.blocked_urls.entry(tab).or_default();
         let before = seen.len();
         let mut newly_blocked: Vec<Option<String>> = Vec::new();
+        let mut boxes = Vec::new();
         for (url, kind) in page_scripts::parse_block_probe(result) {
             if !seen.contains(&url) && self.adblock.check(&url, &page, kind) {
                 newly_blocked.push(navigation::host_of(&url));
+                if matches!(kind, ResourceType::Image | ResourceType::Subdocument) {
+                    boxes.push(url.clone());
+                }
                 seen.insert(url);
             }
+        }
+        if !boxes.is_empty() && self.config.adblock.cosmetic_hiding {
+            self.views.eval_tab(tab, &page_scripts::hide_boxes(&boxes));
         }
         if seen.len() == before {
             return;
@@ -2913,8 +3667,16 @@ impl Browser {
         }
     }
 
+    /// What the page of a tab may ask, from the view that it is in and its address.
+    fn rights_of(&self, tab: TabId, url: &str) -> Capability {
+        Capability::of_view(Source::Tab(tab), url, self.views.kind(tab) == Some(ViewKind::Internal))
+    }
+
     fn on_ipc(&mut self, source: Source, url: &str, body: &str) {
-        let cap = Capability::of(source, url);
+        let cap = match source {
+            Source::Tab(tab) => self.rights_of(tab, url),
+            Source::Chrome | Source::Overlay => Capability::of_view(source, url, true),
+        };
         let token = match source {
             Source::Tab(id) => self.views.token(id),
             Source::Chrome | Source::Overlay => None,
@@ -2924,10 +3686,15 @@ impl Browser {
                 if msg.is_action() {
                     self.note_action();
                 }
-                self.dispatch(source, cap, msg);
+                if self.is_private() && !msg.allowed_in_private() {
+                    self.refuse_in_private(source, cap, &msg);
+                } else {
+                    self.dispatch(source, cap, msg);
+                }
             }
             Err(reason) => {
-                tracing::warn!("rejected IPC message from {source:?} ({url}): {reason:?}");
+                let page = navigation::redact_url_for_log(url);
+                tracing::warn!("rejected IPC message from {source:?} ({page}): {reason:?}");
                 // A file that was never read must not look imported.
                 if let Source::Tab(id) = source
                     && matches!(cap, Capability::Settings | Capability::Passwords)
@@ -2948,8 +3715,14 @@ impl Browser {
         match msg {
             IpcMessage::Ready => match source {
                 Source::Chrome => {
-                    self.chrome_ready = true;
+                    let first = !std::mem::replace(&mut self.chrome_ready, true);
                     self.chrome_dirty = true;
+                    // The first New Tab asked for the address bar before there was one. Not when the
+                    // person has gone to another window or program by now.
+                    let on_new_tab = self.tabs.active_id().is_some_and(|id| !self.views.has_view(id));
+                    if first && on_new_tab && platform::is_active(&self.views.window) {
+                        self.focus_address_bar();
+                    }
                 }
                 Source::Tab(id) if cap == Capability::ErrorPage => {
                     self.send_page_state(id, cap);
@@ -2961,11 +3734,19 @@ impl Browser {
                 _ => {}
             },
             IpcMessage::NewTab { url } => {
-                let target = url.as_deref().and_then(|u| {
-                    navigation::resolve_input(u, self.config.search.engine, &self.config.search.custom_url)
-                });
-                let url = target.map_or_else(|| InternalPage::NewTab.display_url(), |t| t.into_url());
-                self.open_tab(&url, Placement::End);
+                let target = url.as_deref().and_then(|u| navigation::resolve_input(u, &self.config.search));
+                let place = self.new_tab_place();
+                match target {
+                    Some(target) => self.open_tab(&target.into_url(), place),
+                    None => self.open_new_tab(place),
+                };
+            }
+            IpcMessage::OpenLink { url, shift } => {
+                let target = navigation::resolve_input(&url, &self.config.search);
+                if let Some(target) = target {
+                    let opener = self.tabs.active_id();
+                    self.open_link(opener, &target.into_url(), self.new_tab_place(), Some(LinkClick { shift }));
+                }
             }
             IpcMessage::NewPrivateWindow => {
                 let _ = self.proxy.send_event(UserEvent::OpenPrivateWindow { urls: Vec::new() });
@@ -2986,13 +3767,19 @@ impl Browser {
                 self.chrome_dirty = true;
             }
             IpcMessage::WindowClose => self.views.close_window(),
-            IpcMessage::WindowDrag => self.views.start_drag(),
-            IpcMessage::ToggleSidebar => {
-                if self.config.appearance.layout.is_sidebar() {
+            IpcMessage::CloseWindowNow { ask_again } => {
+                if !ask_again && !self.is_private() {
                     let mut next = self.config.clone();
-                    next.appearance.sidebar_collapsed = !next.appearance.sidebar_collapsed;
+                    next.tabs.confirm_close_multiple = false;
                     self.apply_config(next);
                 }
+                self.exit_requested = true;
+            }
+            IpcMessage::WindowDrag => self.views.start_drag(),
+            IpcMessage::ToggleSidebar => self.shortcut(Shortcut::ToggleSidebar),
+            IpcMessage::CapturePage => self.capture_page(),
+            IpcMessage::OpenSidebar { on } => {
+                self.open_drawer(on);
             }
             IpcMessage::SetSidebarWidth { width } => {
                 let mut next = self.config.clone();
@@ -3011,6 +3798,20 @@ impl Browser {
             IpcMessage::SaveNewTabPrefs { prefs } => {
                 let mut next = self.config.clone();
                 next.new_tab = prefs;
+                self.apply_config(next);
+            }
+            IpcMessage::GetNewTabSummary => {
+                if !self.is_private() {
+                    self.flush_stats(Instant::now());
+                    self.query(QueryTarget::Startup, Query::Totals);
+                }
+            }
+            IpcMessage::SetSearchEngine { engine, url } => {
+                let mut next = self.config.clone();
+                next.search.engine = engine;
+                if engine == SearchEngine::Custom {
+                    next.search.custom_url = url;
+                }
                 self.apply_config(next);
             }
             IpcMessage::SaveNotes { text } => self.save_notes(&text),
@@ -3084,7 +3885,7 @@ impl Browser {
                 if self.tabs.group(group_id).is_some() {
                     let placement =
                         self.tabs.last_index_in_group(group_id).map_or(Placement::End, |i| Placement::At(i + 1));
-                    let id = self.open_tab(&InternalPage::NewTab.display_url(), placement);
+                    let id = self.open_new_tab(placement);
                     self.tabs.move_tab_to_group(id, Some(group_id), None);
                     self.mark_changed();
                 }
@@ -3094,15 +3895,7 @@ impl Browser {
                     self.mark_changed();
                 }
             }
-            IpcMessage::CloseTabGroup { id } => {
-                let ids: Vec<TabId> =
-                    self.tabs.tabs().iter().filter(|t| t.group_id == Some(id)).map(|t| t.id).collect();
-                for tid in ids {
-                    self.close_tab(tid);
-                }
-                self.tabs.ungroup(id);
-                self.mark_changed();
-            }
+            IpcMessage::CloseTabGroup { id } => self.close_group(id),
             IpcMessage::EnterSplitView { primary, secondary, orientation } => {
                 self.enter_split_view(primary, secondary, orientation);
             }
@@ -3235,10 +4028,8 @@ impl Browser {
             IpcMessage::Forward => self.go_forward(),
             IpcMessage::Reload => self.reload(),
             IpcMessage::Stop => self.stop_loading(),
-            IpcMessage::Home => {
-                let home = self.config.home_page.clone();
-                self.load_in_tab(self.tabs.active_id(), &home);
-            }
+            IpcMessage::Home => self.go_home(),
+            IpcMessage::RecordShortcut { on } => keys::record(on),
             IpcMessage::OpenSettings => self.open_internal(InternalPage::Settings),
             IpcMessage::SleepInactiveTabs => {
                 self.sleep_inactive_now();
@@ -3274,6 +4065,19 @@ impl Browser {
                     self.note_page_use(id);
                 }
             }
+            IpcMessage::PageTyped { token } => {
+                if let Some(id) = source_tab.filter(|&id| self.views.verify_tab_token(id, &token)) {
+                    if let Some(tab) = self.tabs.get_mut(id) {
+                        tab.typed = true;
+                    }
+                    self.note_page_use(id);
+                }
+            }
+            IpcMessage::LinkClicked { token, shift } => {
+                if let Some(id) = source_tab.filter(|&id| self.views.verify_tab_token(id, &token)) {
+                    self.link_click = Some((id, LinkClick { shift }, Instant::now()));
+                }
+            }
             IpcMessage::SuggestSelect { index } => {
                 self.views.eval_overlay(&format!("window.ov && window.ov.select({index});"));
             }
@@ -3287,7 +4091,13 @@ impl Browser {
                     self.apply_config(next);
                 }
             }
-            IpcMessage::OpenPage { page } => self.open_internal(page.page()),
+            // Only a name can follow the `#`, whoever sent it.
+            IpcMessage::OpenPage { page, section }
+                if !section.is_empty() && section.bytes().all(|b| b.is_ascii_lowercase()) =>
+            {
+                self.open_internal_with_hash(page.page(), &section);
+            }
+            IpcMessage::OpenPage { page, .. } => self.open_internal(page.page()),
             IpcMessage::Navigate { input } => {
                 let from_chrome_ui = matches!(source, Source::Chrome | Source::Overlay);
                 if from_chrome_ui {
@@ -3328,25 +4138,45 @@ impl Browser {
                 self.set_site_exception(pause_adblock, allow_fingerprinting, allow_webgl, allow_http);
             }
             IpcMessage::ReloadWithoutProtections => self.reload_without_protections(),
+            IpcMessage::OpenRefusedWindow => {
+                if let Some((id, url)) = self.tabs.active_id().and_then(|id| Some((id, self.refused_windows.remove(&id)?))) {
+                    self.hide_overlay();
+                    self.on_new_window(id, &url, None);
+                }
+            }
             IpcMessage::Shortcut { action, .. } => self.shortcut(action),
             IpcMessage::GetState => {
                 if let Some(id) = source_tab {
                     self.send_page_state(id, cap);
                 }
             }
-            IpcMessage::SaveConfig { config } => {
+            IpcMessage::SaveConfig { config, edit } => {
                 self.apply_config(*config);
                 if let Some(id) = source_tab {
-                    self.send_page_state(id, cap);
+                    let mut state = self.page_state(id, cap);
+                    state["edit"] = edit.into();
+                    self.send_to_page(id, cap, &state);
                 }
             }
             IpcMessage::ResetConfig => {
-                self.apply_config(Config::default());
+                self.stay_out_of_startup();
+                self.apply_config(self.config.as_it_came());
                 if let Some(id) = source_tab {
                     self.send_page_state(id, cap);
                 }
             }
-            IpcMessage::ClearBrowsingData { history, cache, cookies, downloads, favicons, site_prefs, range } => {
+            IpcMessage::TimeMachine { n, ask } => self.on_ask(source_tab, cap, n, ask),
+            IpcMessage::ClearBrowsingData {
+                history,
+                cache,
+                cookies,
+                downloads,
+                favicons,
+                site_prefs,
+                forms,
+                snapshots,
+                range,
+            } => {
                 self.clear_browsing_data(
                     source_tab.map(|t| (t, cap)),
                     history,
@@ -3355,6 +4185,8 @@ impl Browser {
                     downloads,
                     favicons,
                     site_prefs,
+                    forms,
+                    snapshots,
                     range,
                 );
             }
@@ -3369,17 +4201,12 @@ impl Browser {
                     self.detect_browsers(id, cap);
                 }
             }
-            IpcMessage::ImportFromBrowser { browser_id, bookmarks, history, quick_links } => {
-                if let Some(id) = source_tab {
-                    self.import_from_browser(id, cap, &browser_id, ImportOptions { bookmarks, history, quick_links });
-                }
-            }
             IpcMessage::PreviewBrowser { browser_id, history_range } => {
                 if let Some(id) = source_tab {
                     self.preview_browser(id, cap, &browser_id, history_range);
                 }
             }
-            IpcMessage::ImportFromBrowserV3 {
+            IpcMessage::ImportFromBrowser {
                 browser_id,
                 bookmarks,
                 preserve_folders,
@@ -3390,11 +4217,11 @@ impl Browser {
                 duplicate_policy,
             } => {
                 if let Some(id) = source_tab {
-                    self.import_from_browser_v3(
+                    self.import_from_browser(
                         id,
                         cap,
                         &browser_id,
-                        AdvancedImportOptions {
+                        ImportOptions {
                             bookmarks,
                             preserve_folders,
                             history,
@@ -3416,9 +4243,7 @@ impl Browser {
                     self.undo_import_batch(id, cap, &batch_id);
                 }
             }
-            IpcMessage::UpdateAdblockLists => {
-                self.start_adblock_list_update(source_tab.map(|t| (t, cap)));
-            }
+            IpcMessage::UpdateAdblockLists => self.check_lists(true),
             IpcMessage::OpenDefaultApps => {
                 let ok = platform::open_default_apps_settings();
                 if let Some(id) = source_tab {
@@ -3453,9 +4278,27 @@ impl Browser {
                     self.export_portable_config(id, cap);
                 }
             }
-            IpcMessage::ImportPortableConfig { json } => {
+            IpcMessage::PreviewImport { json, whole } => {
                 if let Some(id) = source_tab {
-                    self.import_portable_config(id, cap, &json);
+                    self.preview_import(id, cap, &json, whole);
+                }
+            }
+            IpcMessage::AnswerImport { number, accept } => {
+                if let Some(id) = source_tab {
+                    self.answer_import(id, cap, number, accept);
+                }
+            }
+            IpcMessage::ExportCustomization => {
+                if let Some(id) = source_tab {
+                    self.export_customization(id, cap);
+                }
+            }
+            IpcMessage::ResetAppearance => {
+                let mut next = self.config.clone();
+                next.reset_appearance();
+                self.apply_config(next);
+                if let Some(id) = source_tab {
+                    self.send_page_state(id, cap);
                 }
             }
             IpcMessage::GetUserscripts => {
@@ -3472,9 +4315,7 @@ impl Browser {
             IpcMessage::SetMemorySaver { enabled } => {
                 if self.config.performance.memory_saver != enabled {
                     self.config.performance.memory_saver = enabled;
-                    if self.storage_policy.allows_config_write() {
-                        self.save_file(self.paths.config_file(), &self.config);
-                    }
+                    self.save_config();
                     self.chrome_dirty = true;
                 }
                 for tab_id in self.tabs_showing(InternalPage::About) {
@@ -3584,7 +4425,7 @@ impl Browser {
             }
             IpcMessage::DeleteHistory { url } => {
                 if self.storage_policy.allows_history_write() {
-                    self.storage.send(Job::DeleteHistory { url });
+                    self.delete_history(url);
                 }
             }
             IpcMessage::GetBookmarks { query } => {
@@ -3621,7 +4462,7 @@ impl Browser {
                 if let Some(id) = source_tab {
                     if self.is_private() {
                         let items: Vec<serde_json::Value> =
-                            self.downloads.borrow().items().iter().map(pages::download_json).collect();
+                            self.downloads.borrow().items().iter().map(|d| pages::download_json(d, &self.config.language)).collect();
                         self.send_to_page(id, cap, &serde_json::json!({ "type": "downloads", "items": items }));
                     } else {
                         self.query(QueryTarget::Page(id, cap), Query::Downloads { limit: pages::DOWNLOADS_PAGE });
@@ -3634,6 +4475,7 @@ impl Browser {
             IpcMessage::PauseDownload { id } => self.pause_download(&id),
             IpcMessage::ResumeDownload { id } => self.resume_download(&id),
             IpcMessage::CancelDownload { id } => self.cancel_download(&id),
+            IpcMessage::KeepDownload { id } => self.keep_download(&id),
             IpcMessage::ToggleOpenWhenDone { id } => self.toggle_open_when_done(&id),
             IpcMessage::RetryDownload { id } => self.retry_download(&id),
             IpcMessage::OpenDownloadsFolder => self.open_downloads_folder(),
@@ -3657,7 +4499,7 @@ impl Browser {
         let has_web_view = self.views.kind(id) == Some(ViewKind::Web);
         let has_view = self.views.has_view(id);
         let in_group = tab.group_id.is_some();
-        let can_split = self.tabs.len() >= 2;
+        let can_split = self.fits_in_split(id) && self.split_partner(id).is_some();
         let can_bookmark = is_web(&tab.url) && !self.is_private();
         let can_copy_url = !tab.url.is_empty() && !is_new_tab(&tab.url);
         let can_reopen = self.tabs.closed_count() > 0;
@@ -3720,12 +4562,14 @@ impl Browser {
             "tabId": id,
             "disabled": !has_view,
         }));
-        items.push(serde_json::json!({
-            "label": i18n::t(lang, if tab_muted { "contextMenu.unmuteTab" } else { "contextMenu.muteTab" }),
-            "action": "toggleMute",
-            "tabId": id,
-            "disabled": !(has_web_view || tab_muted),
-        }));
+        if platform::CAN_MUTE {
+            items.push(serde_json::json!({
+                "label": i18n::t(lang, if tab_muted { "contextMenu.unmuteTab" } else { "contextMenu.muteTab" }),
+                "action": "toggleMute",
+                "tabId": id,
+                "disabled": !(has_web_view || tab_muted),
+            }));
+        }
         items.push(serde_json::json!({
             "label": i18n::t(lang, if tab_pinned { "contextMenu.unpinTab" } else { "contextMenu.pinTab" }),
             "action": "togglePin",
@@ -3761,7 +4605,7 @@ impl Browser {
             "label": i18n::t(lang, "contextMenu.closeTab"),
             "action": "closeTab",
             "tabId": id,
-            "shortcut": "Ctrl+W",
+            "shortcut": keys::label(Shortcut::CloseTab, lang),
         }));
         items.push(serde_json::json!({
             "label": i18n::t(lang, "contextMenu.closeOtherTabs"),
@@ -3778,7 +4622,7 @@ impl Browser {
         items.push(serde_json::json!({
             "label": i18n::t(lang, "contextMenu.reopenClosedTab"),
             "action": "reopenClosedTab",
-            "shortcut": "Ctrl+Shift+T",
+            "shortcut": keys::label(Shortcut::ReopenClosedTab, lang),
             "disabled": !can_reopen,
         }));
 
@@ -3794,7 +4638,7 @@ impl Browser {
             .into_iter()
             .map(|c| {
                 serde_json::json!({
-                    "label": group_color_label(c),
+                    "label": i18n::t(lang, &format!("overlay.colors.{}", c.as_str())),
                     "action": "groupColor",
                     "groupId": group_id,
                     "value": c.as_str(),
@@ -3884,14 +4728,13 @@ impl Browser {
                     "label": i18n::t(lang, "contextMenu.copy"),
                     "action": "copy",
                     "value": sel,
-                    "shortcut": "Ctrl+C",
+                    "shortcut": keys::editing('C', lang),
                 }));
             }
-            let engine_name = search_engine_display_name(self.config.search.engine, lang);
             let preview = truncate_selection_preview(sel, 28);
             let search_label = i18n::t(lang, "contextMenu.searchWith")
                 .replace("{text}", &preview)
-                .replace("{engine}", &engine_name);
+                .replace("{engine}", &self.config.search.engine_name());
             items.push(serde_json::json!({
                 "label": search_label,
                 "action": "searchSelection",
@@ -3905,30 +4748,30 @@ impl Browser {
             items.push(serde_json::json!({
                 "label": i18n::t(lang, "contextMenu.undo"),
                 "action": "undo",
-                "shortcut": "Ctrl+Z",
+                "shortcut": keys::editing('Z', lang),
             }));
             items.push(serde_json::json!({
                 "label": i18n::t(lang, "contextMenu.cut"),
                 "action": "cut",
-                "shortcut": "Ctrl+X",
+                "shortcut": keys::editing('X', lang),
                 "disabled": !has_sel,
             }));
             items.push(serde_json::json!({
                 "label": i18n::t(lang, "contextMenu.copy"),
                 "action": "copy",
                 "value": info.selection_text.as_deref().unwrap_or(""),
-                "shortcut": "Ctrl+C",
+                "shortcut": keys::editing('C', lang),
                 "disabled": !has_sel,
             }));
             items.push(serde_json::json!({
                 "label": i18n::t(lang, "contextMenu.paste"),
                 "action": "paste",
-                "shortcut": "Ctrl+V",
+                "shortcut": keys::editing('V', lang),
             }));
             items.push(serde_json::json!({
                 "label": i18n::t(lang, "contextMenu.selectAll"),
                 "action": "selectAll",
-                "shortcut": "Ctrl+A",
+                "shortcut": keys::editing('A', lang),
             }));
             items.push(serde_json::json!({ "type": "separator" }));
         }
@@ -3936,19 +4779,19 @@ impl Browser {
         items.push(serde_json::json!({
             "label": i18n::t(lang, "contextMenu.back"),
             "action": "back",
-            "shortcut": "Alt+←",
+            "shortcut": keys::label(Shortcut::Back, lang),
             "disabled": !can_back,
         }));
         items.push(serde_json::json!({
             "label": i18n::t(lang, "contextMenu.forward"),
             "action": "forward",
-            "shortcut": "Alt+→",
+            "shortcut": keys::label(Shortcut::Forward, lang),
             "disabled": !can_forward,
         }));
         items.push(serde_json::json!({
             "label": i18n::t(lang, "contextMenu.reload"),
             "action": "reload",
-            "shortcut": "Ctrl+R",
+            "shortcut": keys::label(Shortcut::Reload, lang),
         }));
         items.push(serde_json::json!({ "type": "separator" }));
         items.push(serde_json::json!({
@@ -3957,10 +4800,21 @@ impl Browser {
             "url": tab_url,
             "disabled": !is_web_page,
         }));
+        if is_web_page && !self.is_private() {
+            items.push(serde_json::json!({
+                "label": i18n::t(lang, "contextMenu.saveSnapshot"),
+                "action": "saveSnapshot",
+                "shortcut": keys::label(Shortcut::SaveSnapshot, lang),
+            }));
+            items.push(serde_json::json!({
+                "label": i18n::t(lang, "contextMenu.showSnapshots"),
+                "action": "showSnapshots",
+            }));
+        }
         items.push(serde_json::json!({
             "label": i18n::t(lang, "contextMenu.print"),
             "action": "print",
-            "shortcut": "Ctrl+P",
+            "shortcut": keys::label(Shortcut::Print, lang),
         }));
         items.push(serde_json::json!({ "type": "separator" }));
         if platform::VIEW_SOURCE {
@@ -3992,12 +4846,12 @@ impl Browser {
             {
                 "label": i18n::t(lang, "contextMenu.newTab"),
                 "action": "newTab",
-                "shortcut": "Ctrl+T",
+                "shortcut": keys::label(Shortcut::NewTab, lang),
             },
             {
                 "label": i18n::t(lang, "contextMenu.reopenClosedTab"),
                 "action": "reopenClosedTab",
-                "shortcut": "Ctrl+Shift+T",
+                "shortcut": keys::label(Shortcut::ReopenClosedTab, lang),
                 "disabled": !can_reopen,
             },
             { "type": "separator" },
@@ -4008,7 +4862,7 @@ impl Browser {
             {
                 "label": i18n::t(lang, "contextMenu.settings"),
                 "action": "openSettings",
-                "shortcut": "Ctrl+,",
+                "shortcut": keys::label(Shortcut::OpenSettings, lang),
             },
         ]);
         self.show_context_menu(x, y, items);
@@ -4090,13 +4944,15 @@ impl Browser {
         // The menu had the keyboard: give it back before the action, which may move it elsewhere.
         self.focus_active();
         match action {
+            "saveSnapshot" => self.save_active_tab(true),
+            "showSnapshots" => self.show_in_machine(None, false),
             "newTabRight" => {
                 let placement = tab_id.map_or(Placement::AfterActive, Placement::After);
-                self.open_tab(&InternalPage::NewTab.display_url(), placement);
+                self.open_new_tab(placement);
                 self.focus_address_bar();
             }
             "newTab" => {
-                self.open_tab(&InternalPage::NewTab.display_url(), Placement::End);
+                self.open_new_tab(self.new_tab_place());
                 self.focus_address_bar();
             }
             "addToNewGroup" => {
@@ -4184,10 +5040,7 @@ impl Browser {
             }
             "closeTabsRight" => {
                 if let Some(id) = tab_id {
-                    let to_close = self.tabs.tabs_to_right_to_close(id);
-                    for other in to_close {
-                        self.close_tab(other);
-                    }
+                    self.close_tabs(self.tabs.tabs_to_right_to_close(id));
                 }
             }
             "reopenClosedTab" => self.reopen_closed(),
@@ -4197,7 +5050,7 @@ impl Browser {
                 {
                     let placement =
                         self.tabs.last_index_in_group(gid).map_or(Placement::End, |i| Placement::At(i + 1));
-                    let id = self.open_tab(&InternalPage::NewTab.display_url(), placement);
+                    let id = self.open_new_tab(placement);
                     self.tabs.move_tab_to_group(id, Some(gid), None);
                     self.mark_changed();
                 }
@@ -4227,18 +5080,12 @@ impl Browser {
             }
             "groupClose" => {
                 if let Some(gid) = group_id {
-                    let ids: Vec<TabId> =
-                        self.tabs.tabs().iter().filter(|t| t.group_id == Some(gid)).map(|t| t.id).collect();
-                    for tid in ids {
-                        self.close_tab(tid);
-                    }
-                    self.tabs.ungroup(gid);
-                    self.mark_changed();
+                    self.close_group(gid);
                 }
             }
             "openLinkNewTab" | "openImageNewTab" => {
-                if let Some(target) = url.filter(|u| is_web(u)) {
-                    self.open_tab(&target, Placement::AfterActive);
+                if let (Some(target), Some(page)) = (url.filter(|u| is_web(u)), self.tabs.active_id()) {
+                    self.open_link(Some(page), &target, Placement::After(page), Some(LinkClick { shift: false }));
                 }
             }
             "openLinkPrivate" => {
@@ -4265,13 +5112,12 @@ impl Browser {
                         suggested = format!("{suggested}.html");
                     }
                     let referer = self.tabs.active().filter(|t| is_web(&t.url)).map(|t| t.url.clone());
-                    self.start_save_as_download(PendingDownloadRequest {
+                    self.start_save_as_download(PendingDownload {
                         url: target_url,
-                        suggested_name: suggested,
                         referer,
-                        user_agent: None,
-                        cookies: None,
-                        total_bytes: None,
+                        not_a_page: action != "savePageAs" && downloads::is_no_page(&suggested),
+                        suggested_name: suggested,
+                        ..Default::default()
                     });
                 }
             }
@@ -4284,9 +5130,8 @@ impl Browser {
             }
             "searchSelection" => {
                 if let Some(q) = value.map(|v| v.trim().to_string()).filter(|s| !s.is_empty()) {
-                    let search_url =
-                        navigation::search_url(self.config.search.engine, &self.config.search.custom_url, &q);
-                    self.stats.record_search(search_engine_stats_name(self.config.search.engine));
+                    let search_url = navigation::search_url(&self.config.search, &q);
+                    self.stats.record_search(&search_stats_name(&self.config.search, ""));
                     self.open_tab(&search_url, Placement::AfterActive);
                 }
             }
@@ -4336,9 +5181,7 @@ impl Browser {
                 }
             }
             "customizeNewTab" => {
-                self.views.eval_chrome(
-                    "(function(){var m={type:'openNtpCustomize'};if(window.mb&&window.mb.onMessage)window.mb.onMessage(m);if(window.mb&&window.mb.openNtpCustomize)window.mb.openNtpCustomize();if(window.mbNtp&&window.mbNtp.openCustomize)window.mbNtp.openCustomize();window.dispatchEvent(new CustomEvent('mb-message',{detail:m}));})();",
-                );
+                self.views.eval_chrome("window.mb && window.mb.openNtpCustomize();");
             }
             "openStats" => self.open_internal(InternalPage::Stats),
             "openSettings" => self.open_internal(InternalPage::Settings),
@@ -4400,6 +5243,12 @@ impl Browser {
                 };
                 if changed {
                     self.chrome_dirty = true;
+                }
+                if !self.config.autofill.fill_only_on_click
+                    && self.tabs.active_id() == Some(tab_id)
+                    && let [login] = matches.as_slice()
+                {
+                    self.views.eval_tab(tab_id, &build_autofill_script(login, false));
                 }
             }
             "fieldFocused" => {
@@ -4511,8 +5360,7 @@ impl Browser {
                         .into_iter()
                         .find(|e| e.id == eid && autofill::origin_matches(&e.origin, &active_url));
                     if let Some(entry) = found {
-                        let js = build_autofill_script(&entry.username, &entry.password);
-                        self.views.eval_tab(active_id, &js);
+                        self.views.eval_tab(active_id, &build_autofill_script(&entry, true));
                     }
                 }
                 self.hide_overlay();
@@ -4603,59 +5451,81 @@ impl Browser {
     // Preferences
     // ------------------------------------------------------------------
 
+    /// What the person chose. What the browser keeps there for itself stays as it is.
     fn apply_config(&mut self, mut next: Config) {
         next.updates = self.config.updates.accept_choices(&next.updates);
+        next.adblock = self.config.adblock.accept_choices(&next.adblock);
+        self.take_config(next, true);
+    }
+
+    /// `own`: changed in this window, which saves them. Otherwise another window did.
+    fn take_config(&mut self, mut next: Config, own: bool) {
+        next.new_tab.has_wallpaper = !self.is_private() && self.paths.wallpaper().exists();
+        if self.is_private() {
+            // They are the same in every window.
+            next.shortcuts = self.config.shortcuts.clone();
+        }
         next.sanitize();
-        if next.appearance.color_mode == ColorMode::System {
+        // While it follows the system it is told about every change.
+        if next.appearance.follows_system() && !self.config.appearance.follows_system() {
             self.system_dark = platform::system_prefers_dark();
         }
         let relayout = next.appearance.chrome_height() != self.config.appearance.chrome_height()
             || next.appearance.layout != self.config.appearance.layout
             || next.appearance.sidebar_width_px() != self.config.appearance.sidebar_width_px()
             || next.appearance.bookmarks_bar_mode != self.config.appearance.bookmarks_bar_mode;
-        let theme_changed = next.appearance.theme != self.config.appearance.theme
-            || next.appearance.color_mode != self.config.appearance.color_mode
-            || next.appearance.custom_theme != self.config.appearance.custom_theme
-            || next.appearance.accent_color != self.config.appearance.accent_color
-            || next.appearance.corner_style != self.config.appearance.corner_style
-            || next.appearance.border_intensity != self.config.appearance.border_intensity
-            || next.appearance.ui_font != self.config.appearance.ui_font
-            || next.appearance.ui_scale != self.config.appearance.ui_scale
-            || next.appearance.motion != self.config.appearance.motion
+        let theme_changed = next.appearance != self.config.appearance
             || next.performance.energy_saver != self.config.performance.energy_saver;
         let lang_changed = next.language != self.config.language;
-        let filters_changed =
-            next.adblock != self.config.adblock || next.privacy.paused_sites != self.config.privacy.paused_sites;
+        let keys_changed = next.shortcuts != self.config.shortcuts;
+        let filters_changed = next.adblock.rule_key_differs(&self.config.adblock)
+            || next.privacy.paused_sites != self.config.privacy.paused_sites;
         let notes_turned_on = next.new_tab.show_notes && !self.config.new_tab.show_notes;
         let tier = next.adblock.tier;
-        let tier_rules = self.paths.filters_dir().join(adblock::tier_rules_filename(tier));
-        // Lists picked for the first time are not on disk yet: do not wait for the weekly update.
-        if (tier != self.config.adblock.tier || (next.adblock.enabled && !self.config.adblock.enabled))
-            && next.adblock.enabled
-            && next.adblock.auto_update_lists
-            && !self.is_private()
-            && !tier_rules.is_file()
-        {
-            self.pending_adblock_update = Some(Instant::now());
-        }
+        let lists_choice = |blocker: &adblock::AdBlockConfig| (blocker.tier, blocker.enabled, blocker.auto_update_lists);
+        let lists_choice_changed = lists_choice(&next.adblock) != lists_choice(&self.config.adblock);
         self.adblock.set_cache_path(self.paths.filters_dir().join(adblock::tier_snapshot_filename(tier)));
-        self.adblock.set_override_rules_path(tier_rules);
+        self.adblock.set_override_rules_path(self.paths.filters_dir().join(adblock::tier_rules_filename(tier)));
         self.adblock.configure(&next.adblock, &next.privacy.paused_sites);
+        let video_script = |c: &Config| video_ads::script(self.video_mark, &c.adblock, &c.privacy.paused_sites);
+        let video_ads = video_script(&next);
+        if video_ads != video_script(&self.config) {
+            let change = video_ads::change(self.video_mark, &next.adblock, &next.privacy.paused_sites);
+            self.views.change_video_ads(&video_ads, &change);
+        }
+        if !next.privacy.toggles_match(&self.config.privacy) {
+            let websites = self.tabs.tabs().iter().map(|t| t.id).filter(|&id| self.views.kind(id) == Some(ViewKind::Web));
+            self.old_protections.extend(websites);
+        }
         *self.shared_privacy.borrow_mut() = next.privacy.clone();
         self.views.set_privacy_policy(request_policy(&next.privacy));
+        self.views.set_remember_forms(next.autofill.remember_forms);
         let restore_changed = next.performance.restore_tabs != self.config.performance.restore_tabs;
         *self.download_folder.borrow_mut() = next.downloads.folder.clone();
         self.ask_before_download.set(next.downloads.ask_before_download);
         let auto_check_changed = next.updates.auto_check != self.config.updates.auto_check
             || next.updates.auto_install != self.config.updates.auto_install;
         let energy_mode_changed = next.performance.energy_saver.mode != self.config.performance.energy_saver.mode;
+        let machine_changed = next.time_machine != self.config.time_machine;
+        let link_preview_changed = next.tabs.link_preview != self.config.tabs.link_preview;
+        let fonts = |look: &crate::config::Appearance| (look.web_font_size, look.web_fonts.clone());
+        let fonts_changed = fonts(&next.appearance) != fonts(&self.config.appearance);
+        let picture = |prefs: &NewTabPrefs| (prefs.has_wallpaper, prefs.image_blur);
+        let picture_changed = picture(&next.new_tab) != picture(&self.config.new_tab);
         self.config = next;
+        if lists_choice_changed {
+            self.other_lists();
+        }
+        if !self.shows_card_pictures() {
+            self.cards.clear();
+        }
         if auto_check_changed {
             self.schedule_update_check(updater::STARTUP_DELAY_SECS);
             if !self.config.updates.is_automatic() {
                 self.call_off_staged();
             }
         }
+        self.sync_theme_watch();
         if energy_mode_changed {
             // Decide with the battery as it is now, not as it was at the last look.
             self.refresh_power_status();
@@ -4664,20 +5534,34 @@ impl Browser {
         if notes_turned_on && self.notes_text.is_empty() && !self.is_private() {
             self.notes_text = std::fs::read_to_string(self.paths.notes_file()).unwrap_or_default();
         }
-        if self.storage_policy.allows_config_write() {
-            self.save_file(self.paths.config_file(), &self.config);
+        if own {
+            self.save_config();
+        }
+        if picture_changed {
+            self.show_wallpaper();
+        }
+        if link_preview_changed {
+            self.sync_link_previews(true);
+        }
+        if machine_changed {
+            self.machine_prefs_changed();
+        }
+        if fonts_changed {
+            self.sync_web_fonts();
         }
         if theme_changed {
-            self.views.set_window_theme(theme_colors_for(&self.config, self.is_private(), self.system_dark));
-            // Propagate theme/appearance immediately to every open internal page & overlay.
-            self.broadcast_appearance_to_internal_pages();
-            if self.overlay.panel.is_some() {
-                self.overlay.refresh_pending = true;
-            }
+            self.retheme();
+        }
+        if keys_changed {
+            keys::use_changes(&self.config.shortcuts);
+            self.show_new_keys();
         }
         if lang_changed {
+            platform::set_menu_bar(&|key| i18n::t(&self.config.language, key));
             self.views.set_language(&self.config.language);
             self.broadcast_locale();
+            translate_titles(&mut self.tabs, &self.config.language);
+            self.downloads_dirty = true;
             self.push_update_status();
             if self.is_private() {
                 let title = format!("{} — {}", branding::APP_NAME, i18n::t(&self.config.language, "chrome.privateBadge"));
@@ -4729,12 +5613,15 @@ impl Browser {
 
         // Memory Saver only needs a timer when enabled AND there is at least one awake background tab.
         let has_bg_awake = self.tabs.tabs().iter().any(|t| t.state == TabState::Background && !is_new_tab(&t.url));
-        let eff_policy = self.effective_sleep_policy();
-        let memory_active = has_bg_awake && eff_policy.enabled && eff_policy.after != SleepAfter::Never;
-        if memory_active {
+        let policy = self.effective_sleep_policy();
+        if has_bg_awake && policy.needs_timer() {
             if now >= self.next_memory_check {
                 self.next_memory_check = now + memory::CHECK_INTERVAL;
-                let due = memory::tabs_due_for_sleep(self.tabs.tabs(), &eff_policy, now);
+                let pressure = if policy.sooner_when_low { platform::memory_pressure() } else { Default::default() };
+                let due = memory::tabs_due_for_sleep(self.tabs.tabs(), &policy, pressure, now);
+                if !due.is_empty() {
+                    tracing::debug!("{} tab(s) to sleep, memory of the computer: {pressure:?}", due.len());
+                }
                 for id in due {
                     if !self.tabs.is_in_split(id) {
                         self.sleep_tab(id, false);
@@ -4743,6 +5630,17 @@ impl Browser {
                 self.flush();
             }
             push_deadline(self.next_memory_check);
+        }
+        if has_bg_awake && policy.awake_limit > 0 {
+            let has_page = |t: &tabs::Tab| !is_new_tab(&t.url);
+            let on_screen = |id| self.tabs.is_in_split(id);
+            let (over, next) = memory::tabs_over_limit(self.tabs.tabs(), &policy, has_page, on_screen, now);
+            for id in over {
+                self.sleep_tab(id, false);
+            }
+            if let Some(next) = next {
+                push_deadline(next);
+            }
         }
 
         if let Some((clear_at, _)) = &self.pending_clipboard_clear {
@@ -4773,6 +5671,12 @@ impl Browser {
         if let Some(at) = self.show_first_list(now) {
             push_deadline(at);
         }
+        if let Some(at) = self.settle(now) {
+            push_deadline(at);
+        }
+        if let Some(at) = self.hide_boxes(now) {
+            push_deadline(at);
+        }
 
         let expired: Vec<TabId> =
             self.pending_sleep.iter().filter(|(_, p)| now >= p.deadline).map(|(&id, _)| id).collect();
@@ -4781,6 +5685,11 @@ impl Browser {
         }
         if let Some(next) = self.pending_sleep.values().map(|p| p.deadline).min() {
             push_deadline(next);
+        }
+
+        let tabs = &self.tabs;
+        if let Some(at) = self.views.rest_deeply(now, |id| tabs.get(id).is_some_and(|t| t.playing_audio || t.loading)) {
+            push_deadline(at);
         }
 
         let (dropped, next) = self.views.drop_idle_overlay(now);
@@ -4793,7 +5702,27 @@ impl Browser {
         if self.views.idle_without_sites(now) {
             self.adblock.release();
         }
+        // WebKit blocks with a copy of its own. Ours only counts and hides, when a page loads.
+        if platform::BLOCK_COUNT_PROBE
+            && let Some(at) = self.adblock.unused_since().map(|used| used + RULES_KEPT_FOR)
+        {
+            if now < at {
+                push_deadline(at);
+            } else {
+                self.adblock.release();
+                platform::release_freed_memory();
+            }
+        }
         if let Some(next) = self.views.tidy_memory(now) {
+            push_deadline(next);
+        }
+
+        let (titles, next) = self.titles.due(now);
+        for (url, title) in titles {
+            self.storage.send(Job::SetTitle { url, title });
+            self.session_dirty = true;
+        }
+        if let Some(next) = next {
             push_deadline(next);
         }
 
@@ -4807,10 +5736,11 @@ impl Browser {
         }
 
         if !self.is_private() {
-            self.record_energy_elapsed(now);
+            // The time with the Energy Saver on is no reason to write: it goes with the rest.
             if self.stats.is_dirty() {
                 let flush_at = self.last_stats_flush + STATS_FLUSH_INTERVAL;
                 if now >= flush_at {
+                    self.record_energy_elapsed(now);
                     self.flush_stats(now);
                 } else {
                     push_deadline(flush_at);
@@ -4818,17 +5748,20 @@ impl Browser {
             }
         }
 
+        if let Some(at) = self.tick_downloads(now) {
+            push_deadline(at);
+        }
+
+        if let Some(at) = self.tick_machine(now) {
+            push_deadline(at);
+        }
+
         if let Some(at) = self.tick_updates(now) {
             push_deadline(at);
         }
 
-        if let Some(ad_at) = self.pending_adblock_update {
-            if now >= ad_at {
-                self.pending_adblock_update = None;
-                self.start_adblock_list_update(None);
-            } else {
-                push_deadline(ad_at);
-            }
+        if let Some(at) = self.tick_lists(now) {
+            push_deadline(at);
         }
 
         deadline
@@ -4837,35 +5770,41 @@ impl Browser {
     fn save_session(&mut self, now: Instant) {
         self.session_dirty = false;
         self.last_session_save = now;
+        self.session_changed();
         if !self.storage_policy.allows_session_write() {
             return;
         }
-        let session = if self.config.performance.restore_tabs || self.restarting {
-            session_of(&self.tabs, self.restarting, self.maximized)
-        } else {
-            // Respect the user's choice: keep no list of open sites on disk.
-            Session::default()
-        };
-        self.save_file(self.paths.session_file(), &session);
+        self.update_shown();
+        self.write_session();
     }
 
     /// Save everything before the window closes. Safe to call twice. The
     /// caller then stops the storage thread, which flushes pending writes.
-    pub fn shutdown(&mut self) {
+    /// `comes_back`: the browser ends, so the next start opens this window again.
+    pub fn shutdown(&mut self, comes_back: bool) {
         if self.shut_down {
             return;
         }
         self.shut_down = true;
-        self.pending_clipboard_clear = None;
-        for ctrl in self.active_downloads.values() {
-            ctrl.cancel();
+        // Nobody would do it later.
+        if let Some((_, secret)) = self.pending_clipboard_clear.take() {
+            platform::clear_copied_text(&self.views.window, &secret);
         }
-        self.active_downloads.clear();
+        self.end_downloads();
+        self.cards.clear();
         let now = Instant::now();
         self.record_energy_elapsed(now);
         self.flush_stats(now);
         if self.storage_policy.allows_session_write() {
             self.save_session(now);
+        }
+        if self.config.time_machine.sessions {
+            self.commit_session("", false);
+        }
+        if !comes_back && !self.is_private() {
+            // The windows of sites belong to the engine, which goes on with the other windows.
+            self.leave_windows();
+            return;
         }
         self.views.close_popups();
     }
@@ -4893,25 +5832,18 @@ fn count_query_params(url_str: &str) -> u64 {
     url::Url::parse(url_str).map(|u| u.query_pairs().count() as u64).unwrap_or(0)
 }
 
-fn search_engine_stats_name(engine: SearchEngine) -> &'static str {
-    match engine {
-        SearchEngine::DuckDuckGo => "duckduckgo",
-        SearchEngine::Google => "google",
-        SearchEngine::Brave => "brave",
-        SearchEngine::Startpage => "startpage",
-        SearchEngine::Custom => "custom",
+/// The engine that answers `text`, as the statistics name it.
+fn search_stats_name(search: &Search, text: &str) -> String {
+    if let Some((engine, _)) = search.by_keyword(text) {
+        return engine.name.clone();
     }
-}
-
-fn search_engine_display_name(engine: SearchEngine, lang: &str) -> String {
-    let key = match engine {
-        SearchEngine::DuckDuckGo => "settings.privacy.engines.duckDuckGo",
-        SearchEngine::Google => "settings.privacy.engines.google",
-        SearchEngine::Brave => "settings.privacy.engines.brave",
-        SearchEngine::Startpage => "settings.privacy.engines.startpage",
-        SearchEngine::Custom => "settings.privacy.engines.custom",
-    };
-    i18n::t(lang, key).trim_end_matches('…').trim().to_string()
+    match search.engine {
+        SearchEngine::DuckDuckGo => "duckduckgo".into(),
+        SearchEngine::Google => "google".into(),
+        SearchEngine::Brave => "brave".into(),
+        SearchEngine::Startpage => "startpage".into(),
+        SearchEngine::Custom => search.engine_name().into_owned(),
+    }
 }
 
 fn group_color_hex(color: TabGroupColor) -> &'static str {
@@ -4928,21 +5860,7 @@ fn group_color_hex(color: TabGroupColor) -> &'static str {
     }
 }
 
-fn group_color_label(color: TabGroupColor) -> &'static str {
-    match color {
-        TabGroupColor::Blue => "Blue",
-        TabGroupColor::Purple => "Purple",
-        TabGroupColor::Pink => "Pink",
-        TabGroupColor::Red => "Red",
-        TabGroupColor::Orange => "Orange",
-        TabGroupColor::Yellow => "Yellow",
-        TabGroupColor::Green => "Green",
-        TabGroupColor::Teal => "Teal",
-        TabGroupColor::Gray => "Gray",
-    }
-}
-
-const TOOLBAR_MENU_BUTTONS: [(&str, &str); 9] = [
+const TOOLBAR_MENU_BUTTONS: [(&str, &str); 16] = [
     ("downloads", "settings.appearance.btnDownloads"),
     ("privateWindow", "settings.appearance.btnPrivate"),
     ("stats", "settings.appearance.btnStats"),
@@ -4952,21 +5870,17 @@ const TOOLBAR_MENU_BUTTONS: [(&str, &str); 9] = [
     ("star", "settings.appearance.btnStar"),
     ("sleepIndicator", "settings.appearance.btnSleep"),
     ("energyIndicator", "settings.appearance.energyIndicatorBtn"),
+    ("bookmarks", "settings.appearance.btnBookmarks"),
+    ("splitView", "settings.appearance.btnSplitView"),
+    ("sidebar", "settings.appearance.btnSidebar"),
+    ("tabCount", "settings.appearance.btnTabCount"),
+    ("capture", "settings.appearance.btnCapture"),
+    ("timeMachine", "settings.appearance.btnTimeMachine"),
+    ("zoom", "settings.appearance.btnZoom"),
 ];
 
 fn toolbar_button_get(tb: &ToolbarButtons, key: &str) -> Option<bool> {
-    match key {
-        "downloads" => Some(tb.downloads),
-        "privateWindow" => Some(tb.private_window),
-        "stats" => Some(tb.stats),
-        "home" => Some(tb.home),
-        "tabSearch" => Some(tb.tab_search),
-        "shield" => Some(tb.shield),
-        "star" => Some(tb.star),
-        "sleepIndicator" => Some(tb.sleep_indicator),
-        "energyIndicator" => Some(tb.energy_indicator),
-        _ => None,
-    }
+    toolbar_button_mut(&mut tb.clone(), key).map(|on| *on)
 }
 
 fn toolbar_button_mut<'a>(tb: &'a mut ToolbarButtons, key: &str) -> Option<&'a mut bool> {
@@ -4980,6 +5894,13 @@ fn toolbar_button_mut<'a>(tb: &'a mut ToolbarButtons, key: &str) -> Option<&'a m
         "star" => Some(&mut tb.star),
         "sleepIndicator" => Some(&mut tb.sleep_indicator),
         "energyIndicator" => Some(&mut tb.energy_indicator),
+        "bookmarks" => Some(&mut tb.bookmarks),
+        "splitView" => Some(&mut tb.split_view),
+        "sidebar" => Some(&mut tb.sidebar),
+        "tabCount" => Some(&mut tb.tab_count),
+        "capture" => Some(&mut tb.capture),
+        "timeMachine" => Some(&mut tb.time_machine),
+        "zoom" => Some(&mut tb.zoom),
         _ => None,
     }
 }
@@ -5016,13 +5937,17 @@ fn truncate_selection_preview(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn build_autofill_script(username: &str, password: &str) -> String {
-    let user_json = serde_json::to_string(username).unwrap_or_else(|_| "\"\"".to_string());
-    let pass_json = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".to_string());
+/// Puts a login into the form of the page. The page may have changed since the tab was asked for its
+/// address, so the script looks at the origin itself: a page can't change what `location` says.
+/// `replace` is for a login that the person picked; otherwise fields with text stay as they are.
+fn build_autofill_script(login: &PasswordEntry, replace: bool) -> String {
+    let [origin, username, password] =
+        [&login.origin, &login.username, &login.password].map(|text| page_scripts::js_string(text));
     format!(
         r#"(function(){{
   "use strict";
-  var U={user_json},P={pass_json};
+  if(location.origin!=={origin})return;
+  var U={username},P={password};
   function vis(el){{
     if(!el||el.disabled||el.readOnly)return false;
     var r=el.getBoundingClientRect();
@@ -5054,6 +5979,7 @@ fn build_autofill_script(username: &str, password: &str) -> String {
     }}
   }}
   if(!userEl)userEl=candidates[0]||null;
+  if(!{replace}&&((userEl&&userEl.value)||(pw&&pw.value)))return;
   if(userEl&&U)setVal(userEl,U);
   if(pw&&P)setVal(pw,P);
 }})();"#
@@ -5063,6 +5989,7 @@ fn build_autofill_script(username: &str, password: &str) -> String {
 /// Whether the saved tabs open again: the preference, or an update that restarted the browser.
 fn restores_tabs(config: &Config, session: &Session) -> bool {
     session.restart
+        || session.wanted
         || (config.startup_behavior == StartupBehavior::Restore && config.performance.restore_tabs)
 }
 
@@ -5108,8 +6035,17 @@ fn session_of(tabs: &TabManager, restart: bool, maximized: bool) -> Session {
                 pinned_to_bookmarks: g.pinned_to_bookmarks,
             })
             .collect(),
+        split: tabs.split_view().and_then(|sv| {
+            Some(SessionSplit {
+                primary: tabs.index_of(sv.primary)?,
+                secondary: tabs.index_of(sv.secondary)?,
+                ratio: sv.ratio,
+                orientation: sv.orientation,
+            })
+        }),
         restart,
         maximized: maximized && restart,
+        ..Default::default()
     }
 }
 
@@ -5127,13 +6063,13 @@ fn reopen_tabs(tabs: &mut TabManager, session: &Session, now: Instant) -> Option
         }
         tabs.set_draft(id, DraftField::Omnibox, t.omnibox_draft.as_deref());
         tabs.set_draft(id, DraftField::Search, t.search_draft.as_deref());
-        ids.push((id, t.group));
+        ids.push((id, i, t.group));
         if i == session.active_index {
             active = Some(id);
         }
     }
     for (g, saved) in session.groups.iter().enumerate() {
-        let members: Vec<TabId> = ids.iter().filter(|(_, of)| *of == Some(g)).map(|&(id, _)| id).collect();
+        let members: Vec<TabId> = ids.iter().filter(|(.., of)| *of == Some(g)).map(|&(id, ..)| id).collect();
         if members.is_empty() {
             continue;
         }
@@ -5145,7 +6081,27 @@ fn reopen_tabs(tabs: &mut TabManager, session: &Session, now: Instant) -> Option
             tabs.toggle_group_collapsed(group);
         }
     }
-    active.or(ids.last().map(|&(id, _)| id))
+    let at_place = |place| ids.iter().find(|(_, i, _)| *i == place).map(|&(id, ..)| id);
+    if let Some(split) = session.split
+        && let Some(primary) = at_place(split.primary)
+        && let Some(secondary) = at_place(split.secondary)
+        && tabs.enter_split(primary, secondary, split.orientation)
+    {
+        tabs.set_split_ratio(split.ratio);
+    }
+    active.or(ids.last().map(|&(id, ..)| id))
+}
+
+/// Tabs with our own pages take the title of the language in use, also while they are asleep.
+fn translate_titles(tabs: &mut TabManager, language: &str) {
+    let ours: Vec<(TabId, &str)> = tabs
+        .tabs()
+        .iter()
+        .filter_map(|t| Some((t.id, protocol::page_of(&t.url)?.title_key()?)))
+        .collect();
+    for (id, key) in ours {
+        tabs.set_title(id, &i18n::t(language, key));
+    }
 }
 
 fn page_cap(page: InternalPage) -> Option<Capability> {
@@ -5160,6 +6116,7 @@ fn page_cap(page: InternalPage) -> Option<Capability> {
         InternalPage::Passwords => Some(Capability::Passwords),
         InternalPage::Error => Some(Capability::ErrorPage),
         InternalPage::Stats => Some(Capability::Stats),
+        InternalPage::TimeMachine => Some(Capability::TimeMachine),
         InternalPage::Chrome | InternalPage::Overlay | InternalPage::NewTab => None,
     }
 }
@@ -5167,6 +6124,7 @@ fn page_cap(page: InternalPage) -> Option<Capability> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ColorMode;
 
     #[test]
     fn addresses_in_the_session_file_are_short_and_can_be_opened_again() {
@@ -5176,6 +6134,26 @@ mod tests {
         let long = "x".repeat(SESSION_URL_LIMIT);
         assert_eq!(session_address(&format!("https://a.test/x?{long}")), "https://a.test/x");
         assert_eq!(session_address(&format!("https://a.test/{long}")), "https://a.test");
+    }
+
+    /// B71-1: what was left in the language before.
+    #[test]
+    fn sleeping_tabs_with_our_pages_follow_the_language() {
+        let mut tabs = TabManager::new();
+        for page in InternalPage::ALL {
+            tabs.open(&page.display_url(), "Einstellungen", Placement::End, false, true, Instant::now());
+        }
+        tabs.open("https://a.test/settings", "Einstellungen", Placement::End, false, true, Instant::now());
+        for lang in ["en", "pt-BR", "fr", "ru"] {
+            translate_titles(&mut tabs, lang);
+            for tab in tabs.tabs() {
+                match protocol::page_of(&tab.url).and_then(InternalPage::title_key) {
+                    Some(key) => assert!(tab.title == i18n::t(lang, key) && tab.title != key, "{lang} {}", tab.url),
+                    None => assert_eq!(tab.title, "Einstellungen", "{}", tab.url),
+                }
+            }
+        }
+        assert!(InternalPage::ALL.into_iter().all(|page| page.opens_in_tab() == page.title_key().is_some()));
     }
 
     #[test]
@@ -5195,6 +6173,7 @@ mod tests {
         tabs.set_draft(ids[3], DraftField::Search, Some("boats"));
         tabs.activate(ids[3], now);
         assert_ne!(empty, work);
+        assert!(tabs.enter_split(ids[3], ids[2], SplitOrientation::Vertical) && tabs.set_split_ratio(0.3));
 
         let saved = session_of(&tabs, true, true);
         assert!(saved.restart && saved.maximized);
@@ -5214,6 +6193,10 @@ mod tests {
         assert_eq!(front.url, "https://d.test/");
         assert_eq!(front.omnibox_draft.as_deref(), Some("half typed"));
         assert_eq!(front.search_draft.as_deref(), Some("boats"));
+        let split = back.split_view().unwrap();
+        let of = |id| back.get(id).unwrap().url.as_str();
+        assert_eq!((of(split.primary), of(split.secondary)), (urls(&tabs)[3].as_str(), urls(&tabs)[2].as_str()));
+        assert_eq!((split.ratio, split.orientation), (0.3, SplitOrientation::Vertical));
     }
 
     #[test]
@@ -5229,6 +6212,7 @@ mod tests {
             ("ERR_CONNECTION_TIMED_OUT", "timeout"),
             ("ERR_INTERNET_DISCONNECTED", "offline"),
             ("ERR_CERT_AUTHORITY_INVALID", "cert"),
+            ("ERR_SSL_PROTOCOL_ERROR", "conn"),
             ("ERR_UNSAFE_PORT", "blocked"),
             ("ERR_ADDRESS_INVALID", "blocked"),
             ("ERR_BLOCKED_BY_RESPONSE", "refused"),
@@ -5240,10 +6224,23 @@ mod tests {
 
     #[test]
     fn http_is_offered_only_where_it_may_work() {
-        let offered = |code| may_open_over_http(categorize_error_code(code));
-        for code in ["ERR_FAILED", "ERR_CONNECTION_REFUSED", "ERR_CONNECTION_TIMED_OUT", "ERR_CERT_DATE_INVALID"] {
+        let offered = |code: &str| may_open_over_http(code);
+        for code in ["ERR_FAILED", "ERR_CONNECTION_REFUSED", "ERR_CONNECTION_TIMED_OUT", "ERR_SSL_PROTOCOL_ERROR"] {
             assert!(offered(code), "{code}");
         }
+        for bad in [
+            "DATE_INVALID",
+            "AUTHORITY_INVALID",
+            "COMMON_NAME_INVALID",
+            "REVOKED",
+            "INVALID",
+            "WEAK_SIGNATURE_ALGORITHM",
+            "CONTAINS_ERRORS",
+            "NO_REVOCATION_MECHANISM",
+        ] {
+            assert!(!offered(&format!("ERR_CERT_{bad}")), "{bad}");
+        }
+        assert!(!offered("ERR_BAD_SSL_CLIENT_AUTH_CERT"));
         for code in ["ERR_NAME_NOT_RESOLVED", "ERR_INTERNET_DISCONNECTED", "ERR_UNSAFE_PORT", "HTTP ERROR 404"] {
             assert!(!offered(code), "{code}");
         }
@@ -5302,6 +6299,14 @@ mod tests {
         // Both halves of a split view stay until the next tab is drawn.
         assert!(l.switch([4, 5], 6, true, now).is_empty());
         assert_eq!(l.take(), [4, 5]);
+
+        // The New Tab page covers what is loaded under it.
+        assert!(l.switch_from_new_tab([], now).is_empty());
+        assert_eq!((l.new_tab, l.until), (true, Some(now + LEAVING_LIMIT)));
+        assert_eq!(l.switch_from_new_tab([2], later), [2], "nobody saw it");
+        assert_eq!(l.until, Some(now + LEAVING_LIMIT), "the time goes on");
+        assert_eq!(l.switch([3], 4, true, later), [3], "back at the New Tab page, which is there already");
+        assert_eq!((l.new_tab, l.until), (false, None));
     }
 
     #[test]
@@ -5347,8 +6352,9 @@ mod tests {
     }
 
     #[test]
-    fn web_fonts_script_is_none_by_default_and_sanitizes_custom_fonts() {
-        assert!(build_web_fonts_script(WebFontSize::Medium, &WebFonts::default()).is_none());
+    fn websites_keep_their_fonts_until_others_are_chosen() {
+        assert!(web_font_scripts(WebFontSize::Medium, &WebFonts::default(), false).is_empty());
+        assert_eq!(web_font_scripts(WebFontSize::Medium, &WebFonts::default(), true).len(), 2, "open pages go back");
 
         let custom = WebFonts {
             standard: "Inter; } body{background:red}".into(),
@@ -5357,11 +6363,12 @@ mod tests {
             mono: "JetBrains Mono".into(),
             min_size: 14,
         };
-        let js = build_web_fonts_script(WebFontSize::Large, &custom).expect("customized fonts generate script");
-        assert!(js.contains("mb-web-fonts"));
-        assert!(js.contains("html{font-size:18px;}"));
-        assert!(js.contains("JetBrains Mono"));
-        assert!(!js.contains("background:red"));
+        let scripts = web_font_scripts(WebFontSize::Large, &custom, false);
+        assert!(scripts[0].contains("mb-web-fonts") && scripts[0].contains("JetBrains Mono"));
+        assert!(!scripts[0].contains("background:red"));
+        assert!(scripts[1].ends_with("(18,14)"));
+        // A size alone needs no sheet for the families.
+        assert_eq!(web_font_scripts(WebFontSize::Small, &WebFonts::default(), false), [page_scripts::font_sizes(14, 0)]);
     }
 
     #[test]

@@ -33,7 +33,7 @@ use crate::platform::update as system;
 use crate::updater::{self, UpdateInfo};
 use crate::uninstaller;
 
-/// `<program> --apply-update <plan>`: what the helper is started with.
+/// `<program> --apply-update <plan> <program to replace>`: what the helper is started with.
 pub const APPLY_ARG: &str = "--apply-update";
 
 const SUMS_FILE: &str = "SHA256SUMS.txt";
@@ -304,8 +304,24 @@ fn is_plain_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
 }
 
+/// The program (or Mac application) that an update of this copy replaces: the second part of [`detect`].
+fn this_program() -> io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(image) = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file()) {
+            return Ok(image);
+        }
+        // The package manager has replaced it by now.
+        if let Some(path) = exe.to_str().and_then(|path| path.strip_suffix(" (deleted)")) {
+            return Ok(path.into());
+        }
+    }
+    Ok(uninstaller::macos_app_bundle_root(&exe).filter(|_| cfg!(target_os = "macos")).unwrap_or(exe))
+}
+
 /// How this copy was installed, and the program (or Mac application) to replace.
-fn detect() -> io::Result<(Install, PathBuf)> {
+pub fn detect() -> io::Result<(Install, PathBuf)> {
     let exe = std::env::current_exe()?;
     #[cfg(target_os = "linux")]
     if let Some(image) = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file()) {
@@ -319,9 +335,8 @@ fn detect() -> io::Result<(Install, PathBuf)> {
         return Ok((install, bundle));
     }
     if cfg!(target_os = "windows") && exe.with_file_name("uninstall.exe").is_file() {
-        // The registry can know both an installation for everyone and one for this person.
-        let all_users = uninstaller::detect_windows_install_mode().is_some_and(|m| m.trim() == "AllUsers")
-            || !replaceable(&exe);
+        let listed = exe.parent().and_then(uninstaller::installed_for_everyone);
+        let all_users = listed == Some(true) || !replaceable(&exe);
         return Ok((Install::WindowsSetup { all_users }, exe));
     }
     if cfg!(target_os = "linux") && exe.starts_with("/usr") && owned_by_dpkg(&exe) {
@@ -644,7 +659,10 @@ fn unpack_app(archive: &Path, into: &Path) -> Result<PathBuf, Failure> {
 }
 
 fn unpacked_app(dir: &Path) -> Option<PathBuf> {
-    fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "app"))
+    let is_app = |entry: &fs::DirEntry| {
+        entry.path().extension().is_some_and(|e| e == "app") && entry.file_type().is_ok_and(|kind| kind.is_dir())
+    };
+    fs::read_dir(dir).ok()?.flatten().find(is_app).map(|entry| entry.path())
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Failure> {
@@ -682,6 +700,8 @@ impl Prepared {
 
     fn spawn_helper(&self) -> Result<Helper, Failure> {
         let plan = read_plan(&self.dir).map_err(at("plan"))?;
+        let program = this_program().map_err(at("helper"))?;
+        check_plan(&plan, &self.dir, &program)?;
         // Until the new version runs, a helper that is stopped halfway counts as a failure.
         let stopped = Failure { version: plan.version, ..Failure::new(InstallError::Failed, "stopped", "the updater did not finish") };
         write_json(&self.dir.join(FAILURE_FILE), &stopped)?;
@@ -691,6 +711,7 @@ impl Prepared {
         command
             .arg(APPLY_ARG)
             .arg(self.dir.join(PLAN_FILE))
+            .arg(program)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -749,27 +770,70 @@ impl Helper {
     }
 }
 
-/// The plan's path when this process was started as the helper.
-pub fn helper_plan(mut args: impl Iterator<Item = OsString>) -> Option<PathBuf> {
-    (args.next()? == APPLY_ARG).then(|| args.next().map(PathBuf::from)).flatten()
+/// What this process was started with as the helper: the plan, and the program that it replaces.
+pub fn helper_plan(mut args: impl Iterator<Item = OsString>) -> Option<(PathBuf, PathBuf)> {
+    (args.next()? == APPLY_ARG).then(|| Some((args.next()?.into(), args.next()?.into()))).flatten()
+}
+
+/// The folder of the updates of this profile, when `plan` is the file in it: not one of another
+/// folder, nor one that a link or `..` leads to.
+fn folder_of_plan(plan: &Path, data_dir: &Path) -> io::Result<PathBuf> {
+    let dir = fs::canonicalize(data_dir)?.join("update");
+    let own = fs::symlink_metadata(&dir)?.is_dir()
+        && fs::symlink_metadata(plan)?.is_file()
+        && fs::canonicalize(plan)? == dir.join(PLAN_FILE);
+    own.then_some(dir).ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "not the plan of this profile"))
+}
+
+/// Whether the plan is about this copy of the browser and the file that it downloaded. It waited on the
+/// disk, perhaps for days, and says what to replace and with what.
+fn check_plan(plan: &Plan, dir: &Path, program: &Path) -> Result<(), Failure> {
+    let refused = |why: &str| Err(Failure::new(InstallError::Mismatch, "plan", why));
+    let same = |a: &Path, b: &Path| fs::canonicalize(a).is_ok_and(|a| fs::canonicalize(b).is_ok_and(|b| a == b));
+    if !same(&plan.target, program) {
+        return refused("it replaces another program");
+    }
+    let Some(payload) = &plan.payload else { return Ok(()) };
+    let plain = fs::symlink_metadata(payload).is_ok_and(|file| file.is_file());
+    if !plain || !payload.parent().is_some_and(|parent| same(parent, dir)) {
+        return refused("its file is not in the folder of the updates");
+    }
+    if plan.sha256.len() != 64 || !plan.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return refused("it has no checksum");
+    }
+    Ok(())
 }
 
 /// The helper: wait for the browser to end, install, open the browser again.
-pub fn run_helper(plan_path: &Path) {
+pub fn run_helper(plan_path: &Path, program: &Path, data_dir: &Path) {
     let mut input = io::stdin().lock();
     let mut word = String::new();
     if input.read_line(&mut word).is_err() || word.trim() != GO {
         return;
     }
     let _ = io::copy(&mut input, &mut io::sink());
-    let Some(dir) = plan_path.parent() else { return };
-    let plan = match read_plan(dir) {
+    let dir = match folder_of_plan(plan_path, data_dir) {
+        Ok(dir) => dir,
+        Err(e) => return log(&folder(data_dir), format_args!("the plan was refused: {e}")),
+    };
+    let dir = dir.as_path();
+    let mut plan = match read_plan(dir) {
         Ok(plan) => plan,
         Err(e) => return log(dir, format_args!("the plan can't be read: {e}")),
     };
+    // On Windows the helper is the program itself, and needs nobody to say which one that is.
+    let this = if cfg!(windows) { this_program() } else { Ok(program.to_path_buf()) };
+    let checked = this.map_err(at("plan")).and_then(|this| {
+        check_plan(&plan, dir, program)?;
+        check_plan(&plan, dir, &this)
+    });
     log(dir, format_args!("the browser ended, installing {} ({:?})", plan.version, plan.install));
     let failure_file = dir.join(FAILURE_FILE);
-    match apply(&plan, dir) {
+    if checked.is_err() {
+        // What opens again below is the browser, not what the plan names.
+        plan.target = program.to_path_buf();
+    }
+    match checked.and_then(|()| apply(&plan, dir)) {
         Ok(()) => {
             let _ = fs::remove_file(failure_file);
             log(dir, format_args!("{} is in place", plan.version));
@@ -794,11 +858,12 @@ fn apply(plan: &Plan, dir: &Path) -> Result<(), Failure> {
     verify(payload, &plan.sha256)?;
     let old = old_path(&plan.target);
     match plan.install {
-        Install::Program | Install::AppImage => swap(payload, &plan.target, &old)?,
+        Install::Program | Install::AppImage => swap(payload, &plan.target, &old, Some(&plan.sha256))?,
         Install::MacApp => {
-            let bundle = unpacked_app(&dir.join("app"))
-                .ok_or_else(|| Failure::new(InstallError::Failed, "unpack", "the application is gone"))?;
-            swap(&bundle, &plan.target, &old)?;
+            // From the file that was just checked: what was unpacked before lay open on the disk.
+            let app = dir.join("app");
+            remove_any(&app).map_err(at("unpack"))?;
+            swap(&unpack_app(payload, &app)?, &plan.target, &old, None)?;
         }
         Install::WindowsSetup { all_users } => {
             let result = run_setup(payload, all_users, &plan.target, &old).and_then(|()| {
@@ -828,25 +893,24 @@ fn old_path(target: &Path) -> PathBuf {
     target.with_file_name(name)
 }
 
-/// Replace `target` with `new`, keeping it as `old`. On failure `target` is what it was.
-fn swap(new: &Path, target: &Path, old: &Path) -> Result<(), Failure> {
+/// Replace `target` with `new`, keeping it as `old`. On failure `target` is what it was. With a
+/// checksum, the copy that takes its place is checked too.
+fn swap(new: &Path, target: &Path, old: &Path, sha256: Option<&str>) -> Result<(), Failure> {
     // First next to the target: a rename inside one folder is atomic, a copy between disks is not.
     let mut name = target.file_name().unwrap_or_default().to_os_string();
     name.push(".new");
     let near = target.with_file_name(name);
-    let result = (|| {
-        remove_any(&near)?;
-        copy_any(new, &near)?;
-        remove_any(old)?;
-        retry(|| fs::rename(target, old))?;
-        retry(|| fs::rename(&near, target)).inspect_err(|_| {
+    let copied = remove_any(&near).and_then(|()| copy_any(new, &near)).map_err(at("swap"));
+    let result = copied.and_then(|()| sha256.map_or(Ok(()), |sha256| verify(&near, sha256))).and_then(|()| {
+        remove_any(old).and_then(|()| retry(|| fs::rename(target, old))).map_err(at("swap"))?;
+        retry(|| fs::rename(&near, target)).map_err(at("swap")).inspect_err(|_| {
             let _ = retry(|| fs::rename(old, target));
         })
-    })();
+    });
     if result.is_err() {
         let _ = remove_any(&near);
     }
-    result.map_err(at("swap"))
+    result
 }
 
 fn copy_any(from: &Path, to: &Path) -> io::Result<()> {
@@ -921,8 +985,8 @@ fn start_setup(setup: &Path, all_users: bool, args: &[&str]) -> io::Result<u32> 
         return system::run_as_administrator(setup, &args.join(" "));
     }
     let mut command = Command::new(setup);
-    // The installer asks Windows for "the highest rights available", which an installation in
-    // the person's own folder does not need.
+    // The installers up to 1.0-b7.1 ask Windows for "the highest rights available", which an
+    // installation in the person's own folder does not need.
     command.args(args).env("__COMPAT_LAYER", "RunAsInvoker").stdin(Stdio::null());
     Ok(system::quiet(&mut command).status()?.code().unwrap_or(1) as u32)
 }
@@ -970,19 +1034,26 @@ fn open_browser(plan: &Plan) -> io::Result<Child> {
 fn trial(plan: &Plan) -> Result<(), Failure> {
     let mut child = open_browser(plan).map_err(does_not_start("open"))?;
     let deadline = Instant::now() + TRIAL;
-    while Instant::now() < deadline {
+    let mut ended = None;
+    while ended.is_none() && Instant::now() < deadline {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => {
-                let code = status.code().map(i64::from);
-                let ended = Failure::new(InstallError::Broken, "open", format_args!("the new version ended: {status}"));
-                return Err(Failure { code, ..ended });
-            }
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Ok(status) => ended = status,
             Err(_) => break,
         }
     }
-    Ok(())
+    // `open` was only the messenger: it ends as soon as the application runs.
+    if plan.install == Install::MacApp && ended.is_some_and(|status| status.success()) {
+        ended = system::opened_app_ended(&plan.target, deadline.saturating_duration_since(Instant::now()));
+    }
+    match ended {
+        Some(status) if !status.success() => {
+            let code = status.code().map(i64::from);
+            let ended = Failure::new(InstallError::Broken, "open", format_args!("the new version ended: {status}"));
+            Err(Failure { code, ..ended })
+        }
+        _ => Ok(()),
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -1194,10 +1265,98 @@ mod tests {
     #[test]
     fn the_helper_is_only_the_helper_when_asked() {
         let args = |list: &[&str]| helper_plan(list.iter().map(OsString::from));
-        assert_eq!(args(&[APPLY_ARG, "/a/plan.json"]), Some(PathBuf::from("/a/plan.json")));
+        assert_eq!(args(&[APPLY_ARG, "/a/plan.json", "/app"]), Some(("/a/plan.json".into(), "/app".into())));
+        assert_eq!(args(&[APPLY_ARG, "/a/plan.json"]), None, "it has to say which program");
         assert_eq!(args(&[APPLY_ARG]), None);
         assert_eq!(args(&["https://a.test", APPLY_ARG, "x"]), None);
         assert_eq!(args(&[]), None);
+    }
+
+    #[test]
+    fn only_the_plan_of_this_profile_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, other) = (tmp.path().join("data"), tmp.path().join("other"));
+        for dir in [&data, &other] {
+            fs::create_dir_all(folder(dir)).unwrap();
+            fs::write(folder(dir).join(PLAN_FILE), "{}").unwrap();
+            fs::write(dir.join(PLAN_FILE), "{}").unwrap();
+        }
+        let own = folder(&data);
+        fs::write(own.join("other.json"), "{}").unwrap();
+        assert_eq!(folder_of_plan(&own.join(PLAN_FILE), &data).unwrap(), fs::canonicalize(&own).unwrap());
+        for plan in [
+            folder(&other).join(PLAN_FILE),
+            data.join(PLAN_FILE),
+            own.join("other.json"),
+            own.join("missing.json"),
+            own.join("../plan.json"),
+            own.join("../../other/update/plan.json"),
+        ] {
+            assert!(folder_of_plan(&plan, &data).is_err(), "{}", plan.display());
+        }
+        #[cfg(unix)]
+        {
+            // A link in the folder, and a folder that is a link.
+            fs::remove_file(own.join(PLAN_FILE)).unwrap();
+            std::os::unix::fs::symlink(folder(&other).join(PLAN_FILE), own.join(PLAN_FILE)).unwrap();
+            assert!(folder_of_plan(&own.join(PLAN_FILE), &data).is_err());
+            fs::remove_dir_all(&own).unwrap();
+            std::os::unix::fs::symlink(folder(&other), &own).unwrap();
+            assert!(folder_of_plan(&own.join(PLAN_FILE), &data).is_err());
+        }
+    }
+
+    #[test]
+    fn a_plan_replaces_only_this_program_with_its_own_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = folder(tmp.path());
+        fs::create_dir(&dir).unwrap();
+        let (program, another) = (tmp.path().join("app"), tmp.path().join("another"));
+        for file in [&program, &another, &dir.join(FILE), &tmp.path().join(FILE)] {
+            fs::write(file, "x").unwrap();
+        }
+        let good = Plan {
+            install: Install::Program,
+            version: "99.0.0".into(),
+            target: program.clone(),
+            payload: Some(dir.join(FILE)),
+            sha256: HELLO.into(),
+            urls: Vec::new(),
+        };
+        let refused = |change: &dyn Fn(&mut Plan)| {
+            let mut plan = good.clone();
+            change(&mut plan);
+            check_plan(&plan, &dir, &program).is_err()
+        };
+        assert!(!refused(&|_| ()));
+        assert!(!refused(&|p| p.payload = None), "the system installed it already");
+        assert!(refused(&|p| p.target = another.clone()));
+        assert!(refused(&|p| p.target = tmp.path().join("missing")));
+        assert!(refused(&|p| p.payload = Some(tmp.path().join(FILE))), "a file of another folder");
+        assert!(refused(&|p| p.payload = Some(dir.join("..").join(FILE))));
+        assert!(refused(&|p| p.payload = Some(dir.join("missing"))));
+        assert!(refused(&|p| p.payload = Some(dir.clone())));
+        assert!(refused(&|p| p.sha256.clear()));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&another, dir.join("link")).unwrap();
+            assert!(refused(&|p| p.payload = Some(dir.join("link"))));
+        }
+    }
+
+    #[test]
+    fn a_copy_that_differs_never_takes_the_place_of_the_program() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [new, target, old] = ["new", "app", "app.old"].map(|name| tmp.path().join(name));
+        fs::write(&new, "changed").unwrap();
+        fs::write(&target, "old").unwrap();
+        let why = swap(&new, &target, &old, Some(HELLO)).map_err(|failure| failure.error);
+        assert_eq!(why, Err(InstallError::Mismatch));
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(!old.exists() && !tmp.path().join("app.new").exists());
+        fs::write(&new, "hello\n").unwrap();
+        assert_eq!(swap(&new, &target, &old, Some(HELLO)), Ok(()));
+        assert_eq!(fs::read(&target).unwrap(), b"hello\n");
     }
 
     #[test]

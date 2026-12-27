@@ -1,21 +1,31 @@
-//! macOS: the loads of a tab that fail.
+//! macOS: the loads of a tab that fail, the links that the person wants in a tab of their own, the
+//! downloads that the person cancels and the addresses that a page changes by itself.
 //!
 //! wry's delegate tells when a page starts and ends, never that it failed. The methods it lacks
-//! are added to its class, as "Copy image address" is to the class of the views.
+//! are added to its class, as "Copy image address" is to the class of the views. The one that
+//! decides what loads only passes the address on: ours looks at the click first.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::ptr::null_mut;
 use std::rc::Rc;
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
+use std::time::Duration;
 
+use block2::{Block, RcBlock};
 use objc2::ffi::class_addMethod;
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
-use objc2::{msg_send, sel};
-use objc2_foundation::{NSError, NSString, NSURL};
-use objc2_web_kit::WKWebView;
+use objc2::runtime::{AnyClass, AnyObject, Imp, NSObject, NSObjectProtocol, Sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2_app_kit::NSEventModifierFlags;
+use objc2_foundation::{
+    NSData, NSError, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration, NSString, NSURL,
+};
+use objc2_web_kit::{WKDownload, WKNavigationAction, WKNavigationActionPolicy, WKNavigationType, WKWebView};
 use wry::{WebView, WebViewExtMacOS};
 
-use super::{TabHooks, TabSignal};
+use super::{LinkClick, TabHooks, TabSignal};
 use crate::loads::{LoadEnd, LoadTracker, wkwebview_error_code};
 
 struct TabLoads {
@@ -26,16 +36,55 @@ struct TabLoads {
     tracker: LoadTracker,
 }
 
+struct TabLinks {
+    view: Weak<WKWebView>,
+    signal: Rc<dyn Fn(TabSignal)>,
+}
+
+struct Running {
+    download: Weak<WKDownload>,
+    /// Once it has a place on disk.
+    named: Option<(u64, PathBuf)>,
+}
+
 thread_local! {
     static TABS: RefCell<Vec<TabLoads>> = const { RefCell::new(Vec::new()) };
+    static LINKS: RefCell<Vec<TabLinks>> = const { RefCell::new(Vec::new()) };
+    static DOWNLOADS: RefCell<Vec<Running>> = const { RefCell::new(Vec::new()) };
+    static ENDING: Cell<Option<u64>> = const { Cell::new(None) };
 }
+
+/// A click is a moment ago at most when its page asks for the address.
+const CLICK_LOADS_WITHIN: Duration = Duration::from_secs(1);
+/// `WKNavigationAction.buttonNumber` has a bit for each button.
+const MIDDLE_BUTTON: isize = 1 << 2;
 
 type Started = unsafe extern "C-unwind" fn(&AnyObject, Sel, &WKWebView, *mut AnyObject);
 type Failed = unsafe extern "C-unwind" fn(&AnyObject, Sel, &WKWebView, *mut AnyObject, &NSError);
+type Decide = unsafe extern "C-unwind" fn(
+    &AnyObject,
+    Sel,
+    &WKWebView,
+    &WKNavigationAction,
+    &Block<dyn Fn(WKNavigationActionPolicy)>,
+);
+
+/// `subject`: the action or the answer that turned into a download.
+type Became = unsafe extern "C-unwind" fn(&AnyObject, Sel, &WKWebView, &AnyObject, &WKDownload);
+
+type DownloadDone = unsafe extern "C-unwind" fn(&AnyObject, Sel, &WKDownload);
+type DownloadFailed = unsafe extern "C-unwind" fn(&AnyObject, Sel, &WKDownload, *mut AnyObject, *mut AnyObject);
+
+/// wry's own methods, behind ours.
+static WRY_DECIDES: OnceLock<Decide> = OnceLock::new();
+static WRY_TAKES_ACTION: OnceLock<Became> = OnceLock::new();
+static WRY_TAKES_ANSWER: OnceLock<Became> = OnceLock::new();
+static WRY_DOWNLOAD_DONE: OnceLock<DownloadDone> = OnceLock::new();
+static WRY_DOWNLOAD_FAILED: OnceLock<DownloadFailed> = OnceLock::new();
 
 /// Add the methods. WebKit asks a delegate which ones it has only when a view gets it, so this
 /// comes before the views of the tabs. The delegate of the top bar is of the same class.
-pub fn report_failures(chrome: &WebView) {
+pub fn extend_delegate(chrome: &WebView) {
     static ADDED: Once = Once::new();
     ADDED.call_once(|| {
         let view = chrome.webview();
@@ -66,7 +115,283 @@ pub fn report_failures(chrome: &WebView) {
         if !added.iter().all(|added| added.as_bool()) {
             tracing::warn!("the navigation delegate has methods of its own for failed loads: {added:?}");
         }
+        // SAFETY: each function has the signature that WebKit's protocol gives its method. They are
+        // only called on the main thread, where this runs too, so nobody calls them in between.
+        unsafe {
+            put_in_front(
+                delegate.class(),
+                sel!(webView:decidePolicyForNavigationAction:decisionHandler:),
+                std::mem::transmute::<Decide, Imp>(decide),
+                |wrys| WRY_DECIDES.set(std::mem::transmute::<Imp, Decide>(wrys)).is_ok(),
+            );
+            put_in_front(
+                delegate.class(),
+                sel!(webView:navigationAction:didBecomeDownload:),
+                std::mem::transmute::<Became, Imp>(action_became_download),
+                |wrys| WRY_TAKES_ACTION.set(std::mem::transmute::<Imp, Became>(wrys)).is_ok(),
+            );
+            put_in_front(
+                delegate.class(),
+                sel!(webView:navigationResponse:didBecomeDownload:),
+                std::mem::transmute::<Became, Imp>(answer_became_download),
+                |wrys| WRY_TAKES_ANSWER.set(std::mem::transmute::<Imp, Became>(wrys)).is_ok(),
+            );
+        }
     });
+}
+
+/// The properties of a view that change with its address or its history.
+const WATCHED: [&str; 3] = ["URL", "canGoBack", "canGoForward"];
+
+struct Watched {
+    /// Keeps the view until it is no longer observed: AppKit ends a program that forgets that.
+    view: Retained<WKWebView>,
+    signal: Rc<dyn Fn(TabSignal)>,
+}
+
+define_class!(
+    // SAFETY: `NSObject` asks nothing of its subclasses.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Watched]
+    struct Observer;
+
+    impl Observer {
+        // SAFETY: the signature that `NSKeyValueObserving` gives the method.
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn changed(&self, _: Option<&NSString>, _: Option<&AnyObject>, _: Option<&AnyObject>, _: *mut c_void) {
+            (self.ivars().signal)(TabSignal::AddressChanged);
+        }
+    }
+
+    // SAFETY: `NSObjectProtocol` asks nothing more than being an object.
+    unsafe impl NSObjectProtocol for Observer {}
+);
+
+/// Tells about the address of a view until it is dropped.
+pub struct AddressWatch(Option<Retained<Observer>>);
+
+impl Drop for AddressWatch {
+    fn drop(&mut self) {
+        let Some(observer) = self.0.take() else { return };
+        for key in WATCHED {
+            // SAFETY: it was added for the same keys, on this thread.
+            unsafe { observer.ivars().view.removeObserver_forKeyPath(&observer, &NSString::from_str(key)) };
+        }
+    }
+}
+
+/// Tell when a page gets another address, or another place in its history, without a load.
+pub fn watch_address(view: &WebView, signal: Rc<dyn Fn(TabSignal)>) -> AddressWatch {
+    let Some(main) = MainThreadMarker::new() else { return AddressWatch(None) };
+    let view = view.webview();
+    let view: &WKWebView = &view;
+    let observer = Observer::alloc(main).set_ivars(Watched { view: view.retain(), signal });
+    // SAFETY: the designated initializer of `NSObject`.
+    let observer: Retained<Observer> = unsafe { msg_send![super(observer), init] };
+    for key in WATCHED {
+        // SAFETY: the observer implements the method, and is removed before either object goes.
+        unsafe {
+            view.addObserver_forKeyPath_options_context(
+                &observer,
+                &NSString::from_str(key),
+                NSKeyValueObservingOptions::empty(),
+                null_mut(),
+            );
+        }
+    }
+    AddressWatch(Some(observer))
+}
+
+/// Replace a method of `class` by `ours`, which calls the one that `keep` got.
+///
+/// # Safety
+/// `ours` must have the signature of the method.
+unsafe fn put_in_front(class: &AnyClass, name: Sel, ours: Imp, keep: impl FnOnce(Imp) -> bool) {
+    let Some(method) = class.instance_method(name) else {
+        tracing::warn!("the navigation delegate has no {name:?}");
+        return;
+    };
+    if keep(method.implementation()) {
+        // SAFETY: the caller's promise.
+        unsafe { method.set_implementation(ours) };
+    }
+}
+
+unsafe extern "C-unwind" fn action_became_download(
+    delegate: &AnyObject,
+    method: Sel,
+    view: &WKWebView,
+    action: &AnyObject,
+    download: &WKDownload,
+) {
+    remember_download(download);
+    if let Some(wrys) = WRY_TAKES_ACTION.get() {
+        // SAFETY: the arguments that WebKit gave us, on the same thread.
+        unsafe { wrys(delegate, method, view, action, download) };
+    }
+    watch_end(download);
+}
+
+unsafe extern "C-unwind" fn answer_became_download(
+    delegate: &AnyObject,
+    method: Sel,
+    view: &WKWebView,
+    answer: &AnyObject,
+    download: &WKDownload,
+) {
+    remember_download(download);
+    if let Some(wrys) = WRY_TAKES_ANSWER.get() {
+        // SAFETY: the arguments that WebKit gave us, on the same thread.
+        unsafe { wrys(delegate, method, view, answer, download) };
+    }
+    watch_end(download);
+}
+
+/// wry gives only the address of a download that ends, and two of them can have the same one. All
+/// its downloads have a delegate of one class.
+fn watch_end(download: &WKDownload) {
+    static WATCHING: Once = Once::new();
+    // SAFETY: a property of a live object, on the main thread.
+    let delegate: Option<Retained<AnyObject>> = unsafe { msg_send![download, delegate] };
+    let Some(delegate) = delegate else { return };
+    // SAFETY: the functions have the signatures that WebKit's protocol gives the methods, which are
+    // only called on this thread. The error and the data can be null: they are only passed on.
+    WATCHING.call_once(|| unsafe {
+        put_in_front(
+            delegate.class(),
+            sel!(downloadDidFinish:),
+            std::mem::transmute::<DownloadDone, Imp>(download_done),
+            |wrys| WRY_DOWNLOAD_DONE.set(std::mem::transmute::<Imp, DownloadDone>(wrys)).is_ok(),
+        );
+        put_in_front(
+            delegate.class(),
+            sel!(download:didFailWithError:resumeData:),
+            std::mem::transmute::<DownloadFailed, Imp>(download_failed),
+            |wrys| WRY_DOWNLOAD_FAILED.set(std::mem::transmute::<Imp, DownloadFailed>(wrys)).is_ok(),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn download_done(delegate: &AnyObject, method: Sel, download: &WKDownload) {
+    ENDING.set(id_of(download));
+    if let Some(wrys) = WRY_DOWNLOAD_DONE.get() {
+        // SAFETY: the arguments that WebKit gave us, on the same thread.
+        unsafe { wrys(delegate, method, download) };
+    }
+    ENDING.set(None);
+}
+
+unsafe extern "C-unwind" fn download_failed(
+    delegate: &AnyObject,
+    method: Sel,
+    download: &WKDownload,
+    error: *mut AnyObject,
+    data: *mut AnyObject,
+) {
+    ENDING.set(id_of(download));
+    if let Some(wrys) = WRY_DOWNLOAD_FAILED.get() {
+        // SAFETY: the arguments that WebKit gave us, on the same thread.
+        unsafe { wrys(delegate, method, download, error, data) };
+    }
+    ENDING.set(None);
+}
+
+fn id_of(download: &WKDownload) -> Option<u64> {
+    let is_it = |of: &Weak<WKDownload>| of.load().is_some_and(|of| std::ptr::eq(&*of, download));
+    DOWNLOADS.with_borrow(|list| list.iter().find(|d| is_it(&d.download))?.named.as_ref().map(|(id, _)| *id))
+}
+
+/// The download whose end wry is telling about right now.
+pub fn ending_download() -> Option<u64> {
+    ENDING.get()
+}
+
+fn remember_download(download: &WKDownload) {
+    DOWNLOADS.with_borrow_mut(|list| {
+        list.retain(|d| d.download.load().is_some());
+        list.push(Running { download: Weak::new(download), named: None });
+    });
+}
+
+/// The download of `url` got its place on disk and an id.
+pub fn name_download(url: &str, id: u64, path: PathBuf) {
+    DOWNLOADS.with_borrow_mut(|list| {
+        let asked = |d: &Running| {
+            let download = d.download.load()?;
+            // SAFETY: plain properties of a live object, on the main thread.
+            address(&*unsafe { download.originalRequest() }?.URL()?)
+        };
+        if let Some(download) = list.iter_mut().find(|d| d.named.is_none() && asked(d).as_deref() == Some(url)) {
+            download.named = Some((id, path));
+        }
+    });
+}
+
+/// Stop a download, and remove what it wrote so far.
+pub fn cancel_download(id: u64) {
+    let found = DOWNLOADS.with_borrow_mut(|list| {
+        let at = list.iter().position(|d| d.named.as_ref().is_some_and(|(of, _)| *of == id))?;
+        let running = list.swap_remove(at);
+        Some((running.download.load()?, running.named?.1))
+    });
+    if let Some((download, path)) = found {
+        let stopped = RcBlock::new(move |_: *mut NSData| drop(std::fs::remove_file(&path)));
+        // SAFETY: a live object, on the main thread. WebKit keeps the block.
+        unsafe { download.cancel(Some(&stopped)) };
+    }
+}
+
+/// Tell about the links of this view that the person wants in a tab of their own.
+pub fn watch_links(view: &WKWebView, signal: Rc<dyn Fn(TabSignal)>) {
+    LINKS.with_borrow_mut(|links| {
+        links.retain(|t| t.view.load().is_some());
+        links.push(TabLinks { view: Weak::new(view), signal });
+    });
+}
+
+unsafe extern "C-unwind" fn decide(
+    delegate: &AnyObject,
+    method: Sel,
+    view: &WKWebView,
+    action: &WKNavigationAction,
+    answer: &Block<dyn Fn(WKNavigationActionPolicy)>,
+) {
+    if let Some(own_tab) = own_tab(action) {
+        let signal = LINKS.with_borrow(|links| {
+            let tab = links.iter().find(|t| t.view.load().is_some_and(|v| std::ptr::eq(&*v, view)))?;
+            Some(Rc::clone(&tab.signal))
+        });
+        if let Some(signal) = signal {
+            answer.call((WKNavigationActionPolicy::Cancel,));
+            signal(own_tab);
+            return;
+        }
+    }
+    match WRY_DECIDES.get() {
+        // SAFETY: the arguments that WebKit gave us, on the same thread.
+        Some(wrys) => unsafe { wrys(delegate, method, view, action, answer) },
+        None => answer.call((WKNavigationActionPolicy::Cancel,)),
+    }
+}
+
+/// What a click on a link asks for, unless it is to follow it in the same tab.
+fn own_tab(action: &WKNavigationAction) -> Option<TabSignal> {
+    // SAFETY: plain properties of a live object, on the main thread.
+    let (kind, button, keys, request) =
+        unsafe { (action.navigationType(), action.buttonNumber(), action.modifierFlags(), action.request()) };
+    // A page can make up a click with any key, but not the person who clicks.
+    let clicked = super::last_input().is_some_and(|at| at.elapsed() < CLICK_LOADS_WITHIN);
+    if kind != WKNavigationType::LinkActivated || !clicked {
+        return None;
+    }
+    let url = address(&*request.URL()?).filter(|url| super::opens_in_tab(url))?;
+    let shift = keys.contains(NSEventModifierFlags::Shift);
+    match LinkClick::of(button == MIDDLE_BUTTON, keys.contains(NSEventModifierFlags::Command), shift) {
+        Some(click) => Some(TabSignal::OpenLink { url, click }),
+        // As in the other engines: a tab on screen.
+        None => shift.then_some(TabSignal::OpenTab(url)),
+    }
 }
 
 /// Report the failures of this view, and forget the views that are gone.

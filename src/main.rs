@@ -16,8 +16,10 @@ use gunwale::launch::{self, Launch, LaunchRequest};
 use gunwale::owner_only;
 use gunwale::private_mode::{self, Ending};
 use gunwale::storage::{self, StorageHandle, StorageThread};
+use gunwale::timemachine::library::Handle as TimeMachine;
 use gunwale::update_install::{self, Helper};
-use gunwale::{branding, platform};
+use gunwale::platform::{self, MenuChoice};
+use gunwale::{autofill, branding, i18n, keys};
 use tao::event::{ElementState, Event, MouseButton, WindowEvent};
 use gunwale::webview::ViewError;
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
@@ -36,14 +38,15 @@ fn init_logging() {
         .init();
 }
 
-/// Forward native menu clicks into the event loop.
-fn install_menu_handler(proxy: EventLoopProxy<UserEvent>) {
+/// The menu bar of macOS, which tells the event loop what the person chose.
+fn show_menu_bar(proxy: EventLoopProxy<UserEvent>, lang: &str) {
     let proxy = Mutex::new(proxy);
-    muda::MenuEvent::set_event_handler(Some(Arc::new(move |event: muda::MenuEvent| {
+    platform::on_menu(move |choice| {
         if let Ok(proxy) = proxy.lock() {
-            let _ = proxy.send_event(UserEvent::Menu(event.id.0));
+            let _ = proxy.send_event(UserEvent::Menu(choice));
         }
-    })));
+    });
+    platform::set_menu_bar(&|key| i18n::t(lang, key));
 }
 
 /// What normal windows share. The storage thread (SQLite + atomic file writes)
@@ -53,11 +56,13 @@ struct Profile {
     proxy: EventLoopProxy<UserEvent>,
     favicons: SharedFavicons,
     storage: Option<StorageThread>,
+    time_machine: TimeMachine,
 }
 
 impl Profile {
     fn new(paths: Paths, proxy: EventLoopProxy<UserEvent>) -> Self {
-        Self { paths, proxy, favicons: favicons::shared_cache(), storage: None }
+        let time_machine = TimeMachine::new(paths.time_machine_file());
+        Self { paths, proxy, favicons: favicons::shared_cache(), storage: None, time_machine }
     }
 
     fn open_window(
@@ -70,16 +75,58 @@ impl Profile {
         if !config.performance.restore_tabs && !session.restart {
             session = Session::default();
         }
+        let only_websites_left = self.forget_own_pages(&config);
+        let browser = self.window(target, config, session, urls, None)?;
+        if !only_websites_left {
+            browser.forget_forms();
+        }
+        Ok(browser)
+    }
+
+    /// `beside`: a normal window that is open already.
+    fn window(
+        &mut self,
+        target: &EventLoopWindowTarget<UserEvent>,
+        config: Config,
+        session: Session,
+        urls: &[String],
+        beside: Option<&Browser>,
+    ) -> Result<Browser, ViewError> {
         let storage = self
             .storage
             .get_or_insert_with(|| spawn_storage(&self.paths, self.favicons.clone(), self.proxy.clone()))
             .handle
             .clone();
         let (proxy, paths) = (self.proxy.clone(), self.paths.clone());
-        Browser::new(target, proxy, paths, config, session, urls, storage, self.favicons.clone())
+        let (favicons, machine) = (self.favicons.clone(), self.time_machine.clone());
+        Browser::new(target, proxy, paths, config, session, urls, storage, favicons, machine, beside)
+    }
+
+    /// At the first start after an update and before the engine starts, see
+    /// [`autofill::forget_own_pages`]. False when some text can be left.
+    fn forget_own_pages(&self, config: &Config) -> bool {
+        let settings = self.paths.config_file();
+        let Some(file) = platform::TYPED_TEXT_FILE.filter(|_| config::is_from_older_version(&settings)) else {
+            return true;
+        };
+        match autofill::forget_own_pages(&self.paths.web_data_dir.join(file)) {
+            Ok(texts) => {
+                tracing::info!("forgot {texts} texts of our own pages that the engine had kept");
+                // Saved by this version, it is not done again.
+                if let Err(e) = config::save_json(&settings, config) {
+                    tracing::warn!("could not save the settings: {e}");
+                }
+                true
+            }
+            Err(e) => {
+                tracing::warn!("the engine forgets the text of all forms: {e}");
+                false
+            }
+        }
     }
 
     fn shutdown(&mut self) {
+        self.time_machine.finish();
         if let Some(mut storage) = self.storage.take() {
             storage.shutdown();
         }
@@ -155,9 +202,11 @@ fn open_request(
 
 fn main() {
     if !branding::FROM_STORE
-        && let Some(plan) = update_install::helper_plan(std::env::args_os().skip(1))
+        && let Some((plan, program)) = update_install::helper_plan(std::env::args_os().skip(1))
     {
-        update_install::run_helper(&plan);
+        if let Some(paths) = Paths::resolve() {
+            update_install::run_helper(&plan, &program, &paths.data_dir);
+        }
         return;
     }
     let dir = std::env::current_dir().unwrap_or_default();
@@ -204,6 +253,7 @@ fn main() {
         }
     };
     let config = config::load_config(&paths.config_file());
+    keys::use_changes(&config.shortcuts);
     if !branding::FROM_STORE
         && !request.private
         && let Some(update) = update_install::take_staged(&paths.data_dir, &config.updates, &request.urls)
@@ -216,17 +266,21 @@ fn main() {
     platform::prepare_environment(config.performance.hardware_acceleration, &paths.data_dir);
 
     init_logging();
+    platform::keep_hooks_out();
     tracing::info!("{} {} starting", branding::APP_NAME, branding::APP_VERSION);
 
     if let Some(e) = raised {
         tracing::warn!("still running as administrator: {e}");
     }
     if !unknown.is_empty() {
-        tracing::warn!("ignored arguments: {}", unknown.join(" "));
+        // An address with its keys can be among them.
+        let named: Vec<_> = unknown.iter().map(|arg| arg.split(['?', '#']).next().unwrap_or_default()).collect();
+        tracing::warn!("ignored arguments: {}", named.join(" "));
     }
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    install_menu_handler(event_loop.create_proxy());
+    platform::keep_event_window();
+    show_menu_bar(event_loop.create_proxy(), &config.language);
     let launch_proxy = Mutex::new(event_loop.create_proxy());
     instance.listen(move |request, handled| {
         if let Ok(proxy) = launch_proxy.lock() {
@@ -271,19 +325,29 @@ fn main() {
         }
     });
 
+    // `ending`: the whole browser closes, and every window comes back with the next start.
     let close_window = |windows: &mut HashMap<WindowId, Browser>,
                         primary: &mut Option<WindowId>,
-                        id: WindowId| {
+                        id: WindowId,
+                        ending: bool| {
         if let Some(mut browser) = windows.remove(&id) {
-            browser.shutdown();
+            let other = windows.iter_mut().find(|(_, b)| !b.is_private());
+            browser.shutdown(ending || other.is_none());
+            if *primary == Some(id) {
+                *primary = other.as_ref().map(|(id, _)| **id);
+            }
+            if browser.leads()
+                && !ending
+                && !browser.is_private()
+                && let Some((_, other)) = other
+            {
+                other.lead();
+            }
             let private_profile = browser.take_private_profile();
             // Drop all web views & WebContext BEFORE removing the ephemeral directory.
             drop(browser);
             if let Some(profile) = private_profile {
                 profile.cleanup_async();
-            }
-            if *primary == Some(id) {
-                *primary = None;
             }
         }
     };
@@ -292,6 +356,7 @@ fn main() {
     let mut ending: Option<Ending> = None;
 
     event_loop.run(move |event, target, control_flow| {
+        let _handling = platform::Handling::start();
         let mut quit = false;
         let last_event = matches!(event, Event::LoopDestroyed);
         match event {
@@ -305,11 +370,16 @@ fn main() {
             }
             Event::WindowEvent { window_id, event, .. } => match event {
                 WindowEvent::CloseRequested => {
-                    close_window(&mut windows, &mut primary_window_id, window_id);
+                    if !windows.get_mut(&window_id).is_some_and(Browser::asks_before_closing) {
+                        close_window(&mut windows, &mut primary_window_id, window_id, false);
+                    }
                 }
                 WindowEvent::Focused(true) => {
                     focused_window = window_id;
                     if let Some(b) = windows.get_mut(&window_id) {
+                        if !b.is_private() {
+                            primary_window_id = Some(window_id);
+                        }
                         b.on_window_focused();
                     }
                 }
@@ -339,17 +409,41 @@ fn main() {
                     open_request(target, &mut profile, &mut windows, &mut primary_window_id, &mut focused_window, request);
                     let _ = handled.send(());
                 }
-                UserEvent::Quit => quit = true,
+                UserEvent::Quit | UserEvent::UninstallStarted { result: Ok(()), .. } => quit = true,
                 UserEvent::Storage(ev) => {
-                    if let Some(id) = primary_window_id
-                        && let Some(b) = windows.get_mut(&id)
-                    {
-                        b.handle_user_event(UserEvent::Storage(ev));
+                    for b in windows.values_mut().filter(|b| !b.is_private() && b.is_for_me(&ev)) {
+                        b.handle_user_event(UserEvent::Storage(ev.clone()));
                     }
                 }
-                UserEvent::Menu(menu_id) => {
+                UserEvent::News { from, news } => {
+                    for (_, b) in windows.iter_mut().filter(|(id, b)| **id != from && !b.is_private()) {
+                        b.handle_user_event(UserEvent::News { from, news: news.clone() });
+                    }
+                }
+                UserEvent::OpenWindow { session } => {
+                    if let Some(beside) = primary_window_id.and_then(|id| windows.get(&id)) {
+                        let opened = profile.window(target, beside.config().clone(), *session, &[], Some(beside));
+                        match opened {
+                            Ok(b) => {
+                                focused_window = b.window_id();
+                                primary_window_id = Some(focused_window);
+                                windows.insert(focused_window, b);
+                            }
+                            Err(e) => tracing::error!("could not open a window: {e}"),
+                        }
+                    }
+                }
+                UserEvent::Menu(MenuChoice::Quit) => {
+                    // As the close button of every window: one with several tabs may ask first.
+                    for id in windows.keys().copied().collect::<Vec<_>>() {
+                        if !windows.get_mut(&id).is_some_and(Browser::asks_before_closing) {
+                            close_window(&mut windows, &mut primary_window_id, id, true);
+                        }
+                    }
+                }
+                UserEvent::Menu(choice) => {
                     if let Some(b) = windows.get_mut(&focused_window) {
-                        b.handle_user_event(UserEvent::Menu(menu_id));
+                        b.handle_user_event(UserEvent::Menu(choice));
                     }
                 }
                 other => {
@@ -374,17 +468,18 @@ fn main() {
         if let Some(helper) = windows.values_mut().find_map(Browser::take_restart) {
             restart = Some(helper);
             quit = true;
+            windows.values_mut().filter(|b| !b.is_private()).for_each(Browser::will_restart);
         }
         if quit {
             let open: Vec<WindowId> = windows.keys().copied().collect();
             for id in open {
-                close_window(&mut windows, &mut primary_window_id, id);
+                close_window(&mut windows, &mut primary_window_id, id, true);
             }
         }
         let exiting: Vec<WindowId> =
             windows.iter().filter(|(_, b)| b.exit_requested()).map(|(&id, _)| id).collect();
         for id in exiting {
-            close_window(&mut windows, &mut primary_window_id, id);
+            close_window(&mut windows, &mut primary_window_id, id, false);
         }
 
         if windows.is_empty() {
@@ -429,6 +524,11 @@ fn event_window_id(event: &UserEvent) -> Option<WindowId> {
         | UserEvent::Tab { window, .. }
         | UserEvent::Script { window, .. }
         | UserEvent::Download { window, .. }
+        | UserEvent::CardPicture { window, .. }
+        | UserEvent::TimeMachine { window, .. }
+        | UserEvent::TabMemory { window, .. }
+        | UserEvent::DrawerMoves { window }
+        | UserEvent::WallpaperSoftened { window, .. }
         | UserEvent::DataCleared { window, .. }
         | UserEvent::KeyringAnswered { window, .. }
         | UserEvent::UpdateChecked { window, .. }
@@ -437,11 +537,14 @@ fn event_window_id(event: &UserEvent) -> Option<WindowId> {
         | UserEvent::MigrationProgress { window, .. }
         | UserEvent::MigrationPreview { window, .. }
         | UserEvent::AdblockLoaded { window }
-        | UserEvent::AdblockUpdated { window, .. }
+        | UserEvent::ListsChecked { window, .. }
         | UserEvent::DiagnosticsReady { window, .. }
         | UserEvent::DeferredNavigationAbort { window, .. }
+        | UserEvent::UninstallStarted { window, .. }
         | UserEvent::WindowSignal { window, .. } => Some(*window),
         UserEvent::Storage(_)
+        | UserEvent::OpenWindow { .. }
+        | UserEvent::News { .. }
         | UserEvent::Menu(_)
         | UserEvent::OpenPrivateWindow { .. }
         | UserEvent::Quit

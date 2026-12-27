@@ -1,13 +1,14 @@
 //! The top bar state snapshot (`window.mb.update(...)`), pushed at most once
 //! per event-loop iteration.
 
+
 use serde::Serialize;
 
 use super::{Browser, is_new_tab, is_web};
 use crate::branding;
-use crate::config::{NewTabPrefs, QuickLink, Theme};
+use crate::config::{NewTabPrefs, QuickLink, TabDoubleClick, Theme};
 use crate::energy::PowerStatus;
-use crate::navigation::{self, Security};
+use crate::navigation::{self, SearchEngine, Security};
 use crate::protocol;
 use crate::storage::DownloadState;
 use crate::tabs::{SplitView, TabGroup, TabGroupId, TabId, TabState, cut};
@@ -41,6 +42,19 @@ struct NewTabInfo<'a> {
     prefs: &'a NewTabPrefs,
     wallpaper_url: Option<String>,
     notes: &'a str,
+    /// What the search box can search with.
+    engines: Vec<EngineInfo<'a>>,
+}
+
+#[derive(Serialize)]
+struct EngineInfo<'a> {
+    name: &'a str,
+    engine: SearchEngine,
+    /// The template of a custom one.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    url: &'a str,
+    /// In use.
+    on: bool,
 }
 
 /// A Quick Link with its site icon, if one is cached.
@@ -50,6 +64,8 @@ struct LinkInfo<'a> {
     title: &'a str,
     url: &'a str,
     favicon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -113,6 +129,8 @@ struct ChromeState<'a> {
     is_private: bool,
     chrome_height: u32,
     sidebar_width: u32,
+    double_click: TabDoubleClick,
+    wheel_switches: bool,
     appearance: serde_json::Value,
     resolved_theme: Theme,
     groups: &'a [TabGroup],
@@ -129,6 +147,8 @@ struct ChromeState<'a> {
     has_saved_passwords: bool,
     shield: Option<ShieldInfo>,
     downloads: DownloadsInfo,
+    /// The page in front was saved before.
+    has_snapshots: bool,
     active_panel: Option<&'static str>,
     bookmarks_bar: Vec<BarItem<'a>>,
     update: Option<UpdatePill<'a>>,
@@ -141,7 +161,25 @@ impl Browser {
             .or_else(|| {
                 crate::favicons::lookup_favicon_key(&self.favicon_keys, &link.url).map(protocol::favicon_url)
             });
-        LinkInfo { title: &link.title, url: &link.url, favicon }
+        LinkInfo { title: &link.title, url: &link.url, favicon, color: link.color.as_deref() }
+    }
+
+    fn engines(&self) -> Vec<EngineInfo<'_>> {
+        let search = &self.config.search;
+        let custom = search.engine == SearchEngine::Custom;
+        let built_in = SearchEngine::BUILT_IN.iter().map(|&(engine, name)| EngineInfo {
+            name,
+            engine,
+            url: "",
+            on: search.engine == engine,
+        });
+        let saved = search.engines.iter().map(|e| EngineInfo {
+            name: &e.name,
+            engine: SearchEngine::Custom,
+            url: &e.url,
+            on: custom && e.url == search.custom_url,
+        });
+        built_in.chain(saved).collect()
     }
 
     /// Push the top bar state if anything changed since the last push.
@@ -188,6 +226,7 @@ impl Browser {
         let active_panel = match self.overlay.panel {
             Some(super::overlay::PanelKind::Downloads) => Some("downloads"),
             Some(super::overlay::PanelKind::Shield) => Some("shield"),
+            Some(super::overlay::PanelKind::TimeMachine) => Some("timeMachine"),
             Some(super::overlay::PanelKind::TabSearch) => Some("tabSearch"),
             Some(super::overlay::PanelKind::Bookmark) => Some("bookmark"),
             Some(super::overlay::PanelKind::HoverCard) => Some("hoverCard"),
@@ -196,6 +235,7 @@ impl Browser {
             Some(super::overlay::PanelKind::ContextMenu) => Some("contextMenu"),
             Some(super::overlay::PanelKind::PasswordPrompt) => Some("passwordPrompt"),
             Some(super::overlay::PanelKind::PasswordAutofill) => Some("passwordAutofill"),
+            Some(super::overlay::PanelKind::CloseQuestion) => Some("closeQuestion"),
             None => None,
         };
         let on_new_tab = is_new_tab(url);
@@ -274,6 +314,8 @@ impl Browser {
             is_private,
             chrome_height: self.config.appearance.chrome_height_for(on_new_tab),
             sidebar_width: self.config.appearance.sidebar_width_px(),
+            double_click: self.config.tabs.double_click,
+            wheel_switches: self.config.tabs.wheel_switches,
             appearance: self.appearance_payload(),
             resolved_theme: self.resolved_theme(),
             groups: self.tabs.groups(),
@@ -291,6 +333,7 @@ impl Browser {
                 prefs: &self.config.new_tab,
                 wallpaper_url,
                 notes: if is_private { "" } else { &self.notes_text },
+                engines: self.engines(),
             }),
             zoom: active.filter(|t| has_view && !zoom::is_default(t.zoom)).map(|t| zoom::percent(t.zoom)),
             bookmarkable: web && !is_private,
@@ -305,6 +348,7 @@ impl Browser {
                 blocked_cosmetic: active.map_or(0, |t| self.blocked_cosmetic_by_tab.get(&t.id).copied().unwrap_or(0)),
             }),
             downloads,
+            has_snapshots: web && self.has_snapshots(),
             active_panel,
             bookmarks_bar: bar,
             update,

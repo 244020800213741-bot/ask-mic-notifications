@@ -1,8 +1,8 @@
 /* Top bar & vertical sidebar. Heights MUST match Appearance::chrome_height_for() in src/config.rs:
-     Standard + Comfortable: 40 + 42 = 82    Standard + Compact: 34 + 36 = 70
-     Compact / SidebarLeft / SidebarRight + Comfortable: 44
-     Compact / SidebarLeft / SidebarRight + Compact: 38
-     Bookmarks bar (optional): +30 comfortable / +26 compact.
+                                     Compact        Comfortable    Spacious
+     Standard                        34 + 36 = 70   40 + 42 = 82   46 + 48 = 94
+     Compact, tabs on a side         38             44             50
+     Bookmarks bar (optional)        + 26           + 30           + 34
    The exact height also arrives in every state update (#top is sized from it).
    While the active tab shows the New Tab page (or sidebar layout is active)
    this web view fills the window and #sidebar / #ntp are drawn beside the content. */
@@ -37,6 +37,18 @@
   --pad-x: 6px;
   --bm-row-h: 26px;
   --chrome-h: 70px;
+}
+
+:root[data-density="spacious"] {
+  --tab-row-h: 46px;
+  --tool-row-h: 48px;
+  --single-row-h: 50px;
+  --ctl-h: 34px;
+  --tab-h: 35px;
+  --gap: 8px;
+  --pad-x: 10px;
+  --bm-row-h: 34px;
+  --chrome-h: 94px;
 }
 
 html,
@@ -238,6 +250,23 @@ body {
   opacity: 0.35;
 }
 
+.icon-btn.on {
+  color: var(--accent);
+}
+
+/* The number of open tabs, in a small frame like a tab. */
+#tab-count span {
+  min-width: 18px;
+  padding: 0 3px;
+  border: 1.5px solid currentColor;
+  border-radius: var(--radius-xs);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: 15px;
+  text-align: center;
+}
+
 .nav {
   display: flex;
   gap: 2px;
@@ -429,6 +458,13 @@ button.pill:hover {
   color: var(--text-primary);
 }
 
+/* Where the wheel is, while the tab isn't on screen yet. */
+.tab.next:not(.active) {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
 .tab.pinned {
   flex: none;
   min-width: 0;
@@ -496,7 +532,6 @@ button.pill:hover {
   height: 100%;
 }
 
-:root[data-theme="clean-light"] .tab-icon.site:not(.has-img),
 :root[data-polarity="light"] .tab-icon.site:not(.has-img) {
   background: hsl(var(--hue, 220) 32% 88%);
   color: hsl(var(--hue, 220) 42% 28%);
@@ -631,6 +666,7 @@ button.pill:hover {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  line-height: 1.4;
 }
 
 .tab-group-count {
@@ -831,7 +867,26 @@ button.pill:hover {
   opacity: var(--sleep-opacity);
 }
 
-.tab.sleeping .tab-icon::after {
+:root[data-sleeping-tabs="none"] .tab.sleeping:not(:hover) {
+  color: inherit;
+}
+
+:root[data-sleeping-tabs="none"] .tab.sleeping .tab-icon img.ready {
+  opacity: 1;
+}
+
+/* A ring around the icon, which stays as it is. */
+:root[data-sleeping-tabs="ring"] .tab.sleeping .tab-icon {
+  border-radius: 50%;
+  outline: 1.5px solid var(--sleep-dot);
+  outline-offset: 2px;
+}
+
+:root[data-sleeping-tabs="ring"] .tab.sleeping .tab-icon img.ready {
+  opacity: 0.8;
+}
+
+:root[data-sleeping-tabs="dimmed"] .tab.sleeping .tab-icon::after {
   content: "";
   position: absolute;
   top: -3px;
@@ -1011,6 +1066,22 @@ button.pill:hover {
   fill: currentColor;
 }
 
+/* A dot: this page has snapshots. */
+#time-machine {
+  position: relative;
+}
+
+#time-machine.has-snapshots::after {
+  content: "";
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
 /* Downloads button with a progress ring. */
 #downloads {
   position: relative;
@@ -1171,7 +1242,7 @@ button.pill:hover {
 :root[data-layout="compact"] #energy-indicator { order: 8; }
 :root[data-layout="compact"] #update-pill { order: 9; }
 :root[data-layout="compact"] #sleep-indicator { order: 10; }
-:root[data-layout="compact"] #tab-search { order: 11; }
+:root[data-layout="compact"] :is(#tab-count, #tab-search, #bookmarks-btn, #split-btn, #capture, #time-machine) { order: 11; }
 :root[data-layout="compact"] #downloads { order: 12; }
 :root[data-layout="compact"] #new-private { order: 13; }
 :root[data-layout="compact"] #stats-btn { order: 15; }
@@ -1532,20 +1603,207 @@ button.pill:hover {
   margin-left: 0;
 }
 
-/* Hover-expand visual highlight on collapsed sidebar without shifting content layout */
-:root[data-sidebar-hover="true"][data-sidebar-collapsed="true"] #sidebar {
-  transition: background-color var(--ease), border-color var(--ease);
+/* The narrow sidebar that opens over the page while the pointer rests on it. It is laid out open all
+   the time and only its rail shows: no icon moves when it opens. Under a page Rust uncovers the rest
+   (`drawer.rs`, with the same times); over the New Tab page the clip does. */
+:root {
+  --rail-in: 185ms;
+  --rail-out: 150ms;
+  --rail-text: 150ms;
+  --rail-shift: 6px;
+  --rail-ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-:root[data-sidebar-hover="true"][data-sidebar-collapsed="true"] #sidebar:hover {
+:root[data-motion="snappy"] {
+  --rail-in: 115ms;
+  --rail-out: 95ms;
+  --rail-text: 95ms;
+}
+
+:root[data-motion="reduced"] {
+  --rail-in: 0ms;
+  --rail-out: 0ms;
+  --rail-text: 80ms;
+  --rail-shift: 0px;
+}
+
+:root[data-motion="off"],
+:root[data-energy-saver="true"] {
+  --rail-in: 0ms;
+  --rail-out: 0ms;
+  --rail-text: 0ms;
+  --rail-shift: 0px;
+}
+
+:root[data-sidebar-rail] #sidebar {
+  --rail-rest: calc(100% - var(--sidebar-w));
+  width: var(--drawer-w, 224px);
+  border: 0;
+  clip-path: inset(0 var(--rail-rest) 0 0);
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar {
+  clip-path: inset(0 0 0 var(--rail-rest));
+}
+
+:root[data-sidebar-rail]:is([data-sidebar-open], [data-sidebar-closing]) #sidebar {
   background: var(--bg-surface);
-  border-color: var(--border-strong);
 }
 
-:root[data-sidebar-hover="true"][data-sidebar-collapsed="true"] #sidebar:hover .tab,
-:root[data-sidebar-hover="true"][data-sidebar-collapsed="true"] #sidebar:hover .tab.pinned,
-:root[data-sidebar-hover="true"][data-sidebar-collapsed="true"] #sidebar:hover #new-tab {
-  width: 40px;
+:root[data-sidebar-rail][data-sidebar-open] #sidebar,
+:root[data-sidebar-rail][data-sidebar-closing]:not([data-ntp]) #sidebar {
+  box-shadow: 0 0 20px rgb(0 0 0 / 0.28);
+  clip-path: inset(0 -24px 0 0);
+}
+
+:root[data-sidebar-rail][data-sidebar-open][data-layout="sidebarRight"] #sidebar,
+:root[data-sidebar-rail][data-sidebar-closing][data-layout="sidebarRight"]:not([data-ntp]) #sidebar {
+  clip-path: inset(0 0 0 -24px);
+}
+
+:root[data-ntp][data-sidebar-rail][data-sidebar-open] #sidebar {
+  transition: clip-path var(--rail-in) var(--rail-ease);
+}
+
+:root[data-ntp][data-sidebar-rail][data-sidebar-closing] #sidebar {
+  transition: clip-path var(--rail-out) var(--rail-ease);
+}
+
+/* On macOS the edge of the page lets a little of this through (`cut` in platform/macos.rs). */
+:root[data-sidebar-rail="mac"]:is([data-sidebar-open], [data-sidebar-closing]):not([data-ntp]) #sidebar {
+  box-shadow: 0 0 0 24px #000;
+}
+
+/* The edge moves with it. Over a page, Rust draws the one that moves (`drawer_edge`). */
+:root[data-sidebar-rail] #sidebar::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--sidebar-w) - 1px);
+  width: 1px;
+  background: var(--border-subtle);
+  pointer-events: none;
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar::after {
+  left: auto;
+  right: calc(var(--sidebar-w) - 1px);
+}
+
+:root[data-sidebar-rail][data-sidebar-open] #sidebar::after {
+  background: var(--border-strong);
+  transform: translateX(calc(var(--drawer-w, 224px) - var(--sidebar-w)));
+}
+
+:root[data-sidebar-rail][data-sidebar-open][data-layout="sidebarRight"] #sidebar::after {
+  transform: translateX(calc(var(--sidebar-w) - var(--drawer-w, 224px)));
+}
+
+:root[data-ntp][data-sidebar-rail][data-sidebar-open] #sidebar::after {
+  transition: transform var(--rail-in) var(--rail-ease);
+}
+
+:root[data-ntp][data-sidebar-rail][data-sidebar-closing] #sidebar::after {
+  transition: transform var(--rail-out) var(--rail-ease);
+}
+
+:root[data-sidebar-rail] #sidebar-resizer {
+  display: none;
+}
+
+/* Every row has its icon 18 px from the edge of the rail's middle, open or not. */
+:root[data-sidebar-rail] #sidebar :is(.tab, .tab.pinned, .tab.in-group, #new-tab, .tab-group-chip) {
+  width: 36px;
+  min-width: 0;
+  padding: 0 9px;
+  justify-content: flex-start;
+}
+
+:root[data-sidebar-rail] #sidebar .tab-group-chip {
+  padding: 0 9px 0 14px;
+  gap: 12px;
+}
+
+:root[data-sidebar-rail] #sidebar .tab.in-group::before {
+  left: 0;
+}
+
+:root[data-sidebar-rail]:is([data-sidebar-open], [data-sidebar-closing]) #sidebar :is(.tab, .tab.pinned, #new-tab, .tab-group-chip) {
+  width: 100%;
+}
+
+:root[data-sidebar-rail] #sidebar .tab .tab-audio {
+  position: absolute;
+  left: 22px;
+  right: auto;
+  top: -3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--strip-bg);
+}
+
+:root[data-sidebar-rail] #sidebar .tab .tab-audio .icon {
+  width: 10px;
+  height: 10px;
+}
+
+:root[data-sidebar-rail] #sidebar :is(.tab-title, .new-tab-label, .tab-group-label) {
+  transition: opacity var(--rail-text) linear, transform var(--rail-in) var(--rail-ease);
+}
+
+:root[data-sidebar-rail] #sidebar .tab-close {
+  transition: opacity var(--rail-text) linear;
+}
+
+:root[data-sidebar-rail]:not([data-sidebar-open]) #sidebar :is(.tab-title, .new-tab-label, .tab-group-label, .tab-close) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+:root[data-sidebar-rail]:not([data-sidebar-open]) #sidebar :is(.tab-title, .new-tab-label, .tab-group-label) {
+  transform: translateX(calc(-1 * var(--rail-shift)));
+}
+
+:root[data-sidebar-rail]:not([data-sidebar-open], [data-sidebar-closing]) #sidebar .tab-group-label {
+  display: none;
+}
+
+/* On the right everything is the other way round, so the icons stay at the edge of the window. */
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar :is(#tabs, #sidebar-footer) {
+  align-items: flex-end;
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar :is(.tab, #new-tab, .tab-group-chip) {
+  flex-direction: row-reverse;
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar .tab-group-chip {
+  padding: 0 14px 0 9px;
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar .tab-group-chip .tab-group-count {
+  margin-left: 0;
+  margin-right: auto;
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar .tab-title {
+  text-align: right;
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar .tab.in-group::before {
+  left: auto;
+  right: 0;
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"] #sidebar .tab .tab-audio {
+  left: auto;
+  right: 22px;
+}
+
+:root[data-sidebar-rail][data-layout="sidebarRight"]:not([data-sidebar-open]) #sidebar :is(.tab-title, .new-tab-label, .tab-group-label) {
+  transform: translateX(var(--rail-shift));
 }
 
 /* ---------- Narrow windows ----------
@@ -1553,7 +1811,7 @@ button.pill:hover {
    gives way is reachable elsewhere: shortcuts, Settings and the New Tab menu. */
 
 @media (max-width: 1160px) {
-  :root[data-layout="compact"] :is(#stats-btn, #new-private, #energy-indicator, #sleep-indicator) {
+  :root[data-layout="compact"] :is(#stats-btn, #new-private, #energy-indicator, #sleep-indicator, #tab-count, #bookmarks-btn, #split-btn, #capture, #time-machine) {
     display: none;
   }
 }
@@ -1570,6 +1828,11 @@ button.pill:hover {
 
 @media (max-width: 800px) {
   :root[data-layout="compact"] :is(#forward, #tab-search, #shield, #split-swap, #downloads:not(.active)),
+  #tab-count,
+  #bookmarks-btn,
+  #split-btn,
+  #capture,
+  #time-machine,
   #energy-indicator,
   #sleep-indicator,
   #update-pill:not(.ready) {
@@ -1618,8 +1881,8 @@ button.pill:hover {
   --chrome-h: 0px;
 }
 
-/* Backdrop, user-chosen dim, and a dark vignette that keeps text over a
-   wallpaper readable. Fixed, so they stay put while the page scrolls. */
+/* Backdrop (a gradient, a pattern or a picture), the dim that the person chose, and a dark
+   vignette that keeps text over a picture readable. Fixed, so they stay put while the page scrolls. */
 #ntp-bg,
 #ntp-dim,
 #ntp[data-bg="image"]::before {
@@ -1634,7 +1897,37 @@ button.pill:hover {
 }
 
 #ntp-bg {
-  background: var(--bg-page) center / cover;
+  background: var(--bg-page);
+}
+
+#ntp-bg img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: var(--ntp-at) var(--ntp-at);
+}
+
+#ntp[data-fit="contain"] #ntp-bg img {
+  object-fit: contain;
+  object-position: center;
+}
+
+/* Lines and dots in the colour of the text, barely there. */
+.pattern {
+  display: block;
+  width: 100%;
+  height: 100%;
+  color: var(--text-primary);
+  opacity: 0.1;
+}
+
+.pattern[data-pattern="dots"] {
+  opacity: 0.22;
+}
+
+.pattern[data-pattern="grid"] {
+  opacity: 0.06;
 }
 
 #ntp-dim {
@@ -1650,7 +1943,7 @@ button.pill:hover {
 
 /* The four gradients people can pick. */
 #ntp[data-bg="gradient"][data-grad="0"] #ntp-bg,
-.ntp-grad-swatch[data-preset="0"] {
+.ntp-swatch[data-grad="0"] {
   background:
     radial-gradient(ellipse 72% 58% at 50% 0%, rgba(var(--accent-rgb), 0.16), transparent 68%),
     radial-gradient(ellipse 52% 45% at 88% 92%, rgba(var(--accent-rgb), 0.08), transparent 70%),
@@ -1658,7 +1951,7 @@ button.pill:hover {
 }
 
 #ntp[data-bg="gradient"][data-grad="1"] #ntp-bg,
-.ntp-grad-swatch[data-preset="1"] {
+.ntp-swatch[data-grad="1"] {
   background:
     radial-gradient(ellipse 68% 55% at 18% 12%, rgba(99, 102, 241, 0.18), transparent 68%),
     radial-gradient(ellipse 60% 52% at 82% 85%, rgba(56, 189, 248, 0.12), transparent 68%),
@@ -1666,7 +1959,7 @@ button.pill:hover {
 }
 
 #ntp[data-bg="gradient"][data-grad="2"] #ntp-bg,
-.ntp-grad-swatch[data-preset="2"] {
+.ntp-swatch[data-grad="2"] {
   background:
     radial-gradient(ellipse 70% 58% at 22% 8%, rgba(16, 185, 129, 0.16), transparent 68%),
     radial-gradient(ellipse 62% 52% at 80% 90%, rgba(14, 165, 233, 0.11), transparent 70%),
@@ -1674,7 +1967,7 @@ button.pill:hover {
 }
 
 #ntp[data-bg="gradient"][data-grad="3"] #ntp-bg,
-.ntp-grad-swatch[data-preset="3"] {
+.ntp-swatch[data-grad="3"] {
   background:
     radial-gradient(ellipse 70% 58% at 80% 10%, rgba(245, 158, 11, 0.14), transparent 68%),
     radial-gradient(ellipse 62% 54% at 18% 88%, rgba(244, 114, 182, 0.11), transparent 70%),
@@ -1684,6 +1977,8 @@ button.pill:hover {
 /* One centred column; every block inside shares its edges. */
 .ntp-inner {
   --cols: 4;
+  --plate: 56px;
+  --link-min: 94px;
   position: relative;
   z-index: 3;
   width: min(600px, 100%);
@@ -1707,6 +2002,16 @@ button.pill:hover {
   width: min(880px, 100%);
 }
 
+#ntp[data-size="compact"] .ntp-inner {
+  --plate: 44px;
+  --link-min: 76px;
+}
+
+#ntp[data-size="large"] .ntp-inner {
+  --plate: 72px;
+  --link-min: 104px;
+}
+
 /* Over a photo the page always uses light text on dark surfaces, whatever the
    theme. Only the tokens change, so every element follows. */
 #ntp[data-bg="image"] .ntp-inner {
@@ -1725,9 +2030,11 @@ button.pill:hover {
 }
 
 #ntp[data-bg="image"] .ntp-clock,
+#ntp[data-bg="image"] .ntp-date,
 #ntp[data-bg="image"] .ntp-greeting,
 #ntp[data-bg="image"] .wordmark,
 #ntp[data-bg="image"] .links-header,
+#ntp[data-bg="image"] .ntp-summary,
 #ntp[data-bg="image"] .link .name {
   text-shadow: 0 1px 8px rgba(0, 0, 0, 0.6);
 }
@@ -1765,14 +2072,24 @@ button.pill:hover {
   line-height: 1;
 }
 
+.ntp-clock,
+.ntp-date {
+  font-variant-numeric: tabular-nums;
+}
+
+.ntp-date,
 .ntp-greeting {
   margin-top: 8px;
   color: var(--text-secondary);
   font-size: var(--text-lg);
 }
 
+.ntp-date + .ntp-greeting {
+  margin-top: 4px;
+}
+
 /* Without the clock the greeting is the heading. */
-.ntp-clock[hidden] + .ntp-greeting {
+.ntp-clock[hidden] ~ .ntp-greeting {
   margin-top: 0;
   color: var(--text-primary);
   font-size: var(--text-2xl);
@@ -1787,9 +2104,9 @@ button.pill:hover {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   margin-top: 28px;
-  padding: 0 8px 0 16px;
+  padding: 0 8px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-pill);
   background: var(--bg-input);
@@ -1806,6 +2123,40 @@ button.pill:hover {
 
 .search-icon {
   color: var(--text-tertiary);
+}
+
+/* The list of engines lies over its icons, invisible: the system draws its choices. */
+.search-engine {
+  position: relative;
+  height: 30px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px 0 8px;
+  border-radius: var(--radius-pill);
+  color: var(--text-tertiary);
+  transition: background-color var(--ease);
+}
+
+.search-engine:hover {
+  background: var(--bg-hover);
+}
+
+.search-engine:focus-within {
+  box-shadow: var(--focus-ring);
+}
+
+.search-more {
+  width: 10px;
+  height: 10px;
+}
+
+.search-engine select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
 }
 
 .search input {
@@ -1863,7 +2214,7 @@ button.pill:hover {
 
 /* Quiet row above the links and above the notes. */
 .links-header,
-.ntp-notes label {
+.ntp-notes-toggle {
   width: 100%;
   display: flex;
   align-items: center;
@@ -1907,7 +2258,11 @@ button.pill:hover {
 
 /* Line the row up with the outer edges of the first and last icon. */
 .links-header {
-  padding: 0 max(0px, calc(((100% - (var(--cols) - 1) * 8px) / var(--cols) - 56px) / 2));
+  padding: 0 max(0px, calc(((100% - (var(--cols) - 1) * 8px) / var(--cols) - var(--plate)) / 2));
+}
+
+#add-link {
+  margin-left: auto;
 }
 
 .links-header .ghost-btn {
@@ -1917,11 +2272,11 @@ button.pill:hover {
   font-weight: 400;
 }
 
-/* As many of the chosen columns as fit, never narrower than 94px. */
+/* As many of the chosen columns as fit, never narrower than a name needs. */
 .links {
   width: 100%;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(max(94px, calc((100% - (var(--cols) - 1) * 8px) / var(--cols) - 0.1px)), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(max(var(--link-min), calc((100% - (var(--cols) - 1) * 8px) / var(--cols) - 0.1px)), 1fr));
   gap: 8px;
   margin-top: 8px;
 }
@@ -1944,18 +2299,30 @@ button.pill:hover {
 
 .link .mono {
   position: relative;
-  width: 56px;
-  height: 56px;
+  width: var(--plate);
+  height: var(--plate);
   flex: none;
   display: grid;
   place-items: center;
   border: 1px solid var(--border-subtle);
-  border-radius: 14px;
+  border-radius: calc(var(--plate) / 4);
   background: var(--bg-surface);
   color: hsl(var(--hue, 220) 60% 78%);
   font-weight: 600;
-  font-size: var(--text-xl);
+  font-size: calc(var(--plate) * 0.32);
   transition: background-color var(--ease), border-color var(--ease);
+}
+
+/* A colour that the person gave it. */
+.link .mono.tinted,
+:root[data-polarity] #ntp .link .mono.tinted {
+  border-color: transparent;
+  background: var(--tint);
+  color: var(--ink);
+}
+
+.link:hover .mono.tinted {
+  border-color: var(--border-strong);
 }
 
 #ntp[data-shape="square"] .link .mono {
@@ -1987,8 +2354,8 @@ button.pill:hover {
   position: absolute;
   inset: 0;
   margin: auto;
-  width: 28px;
-  height: 28px;
+  width: 50%;
+  height: 50%;
   object-fit: contain;
   opacity: 0;
   transition: opacity var(--ease);
@@ -2004,20 +2371,17 @@ button.pill:hover {
 
 /* The default links: drawn by this page, without a picture to load. */
 .link .mono .mark {
-  width: 28px;
-  height: 28px;
+  width: calc(var(--plate) / 2);
+  height: calc(var(--plate) / 2);
 }
 
 /* The GitHub mark is white; flip it wherever it sits on a light surface. */
-:root[data-theme="clean-light"] .tab-icon img[src$="github.svg"],
 :root[data-polarity="light"] .tab-icon img[src$="github.svg"],
-:root[data-theme="clean-light"] #ntp:not([data-bg="image"]) .mark.github,
 :root[data-polarity="light"] #ntp:not([data-bg="image"]) .mark.github {
   filter: invert(0.88);
 }
 
-:root[data-theme="clean-light"] #ntp:not([data-bg="image"]) .link:not(.add) .mono,
-:root[data-polarity="light"] #ntp:not([data-bg="image"]) .link:not(.add) .mono {
+:root[data-polarity="light"] #ntp:not([data-bg="image"]) .link .mono {
   color: hsl(var(--hue, 220) 45% 36%);
 }
 
@@ -2029,24 +2393,10 @@ button.pill:hover {
   font-size: var(--text-sm);
 }
 
-.link.add:not(:hover) .mono {
-  background: transparent;
-}
-
-.link.add,
-#ntp .link.add .mono {
-  color: var(--text-secondary);
-}
-
-#ntp .link.add:hover,
-#ntp .link.add:hover .mono {
-  color: var(--text-primary);
-}
-
 .link .remove {
   position: absolute;
   top: 0;
-  left: calc(50% + 16px);
+  left: calc(50% + var(--plate) / 2 - 12px);
   width: 20px;
   height: 20px;
   display: grid;
@@ -2071,9 +2421,44 @@ button.pill:hover {
 .link-form {
   width: 100%;
   display: grid;
-  grid-template-columns: 1fr 1.6fr auto auto;
-  gap: 8px;
+  grid-template-columns: 1fr 1.6fr;
+  gap: 12px 8px;
   margin-top: 16px;
+}
+
+.link-form-row {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.link-colors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-right: auto;
+}
+
+.link-color {
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  background: var(--tint, transparent);
+  color: var(--text-secondary);
+}
+
+.link-color .icon {
+  width: 10px;
+  height: 10px;
+}
+
+.link-color[aria-checked="true"] {
+  box-shadow: 0 0 0 2px var(--bg-page), 0 0 0 4px var(--accent);
 }
 
 .link-form .field,
@@ -2152,8 +2537,27 @@ button.pill:hover {
   width: 100%;
 }
 
-.ntp-notes label {
+.ntp-notes-toggle {
+  justify-content: flex-start;
+  gap: 4px;
   margin-top: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: none;
+}
+
+.ntp-notes-toggle:hover {
+  color: var(--text-primary);
+}
+
+.ntp-notes-toggle .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.ntp-notes-toggle[aria-expanded="false"] .icon {
+  transform: rotate(-90deg);
 }
 
 .ntp-notes-input {
@@ -2171,6 +2575,21 @@ button.pill:hover {
   user-select: text;
   -webkit-user-select: text;
   transition: border-color var(--ease);
+}
+
+.ntp-summary {
+  margin-top: 24px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius);
+  background: none;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  transition: color var(--ease);
+}
+
+.ntp-summary:hover {
+  color: var(--text-primary);
 }
 
 /* Customize button, revealed when the pointer nears the corner. */
@@ -2273,17 +2692,37 @@ button.pill:hover {
   font-weight: 500;
 }
 
-.ntp-presets,
-.ntp-gradients,
-.ntp-image-actions {
-  display: flex;
+.ntp-presets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
 
-.ntp-presets > *,
-.ntp-gradients > *,
+.ntp-image-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ntp-swatches {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
 .ntp-image-actions > * {
   flex: 1 1 auto;
+}
+
+.ntp-field {
+  display: grid;
+  gap: 8px;
+}
+
+.ntp-drawer-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--text-sm);
 }
 
 .drawer-btn {
@@ -2356,23 +2795,19 @@ button.pill:hover {
   box-shadow: var(--focus-ring);
 }
 
-.ntp-grad-swatch {
+.ntp-swatch {
   height: 40px;
   padding: 0;
+  background: var(--bg-page);
+  overflow: hidden;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   transition: border-color var(--ease);
 }
 
-.ntp-grad-swatch.active {
+.ntp-swatch.active {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent);
-}
-
-.ntp-image-controls {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
 }
 
 .ntp-range-row input {
@@ -2412,4 +2847,10 @@ button.pill:hover {
   display: grid;
   padding: 12px 16px;
   border-top: 1px solid var(--border-subtle);
+}
+
+/* See `blinkAgain` in app.js. Engines that don't know it go on blinking. */
+.caret-rests input,
+.caret-rests textarea {
+  caret-animation: manual;
 }

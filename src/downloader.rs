@@ -3,6 +3,9 @@
 //! Features:
 //! * No probe: the first request (`GET` with `Range: bytes=0-`) is already the download, and its
 //!   answer tells the size and whether the server sends parts.
+//! * On Windows the web engine got the file first, and holds that answer until ours is known to be
+//!   the same file ([`DownloadRequest::offered`]). Many sites give a file only once, or only to the
+//!   request that the page sent: the engine writes those itself.
 //! * When enabled and the server supports byte ranges for files at or above
 //!   `min_multipart_bytes` (default 2 MiB), splits the transfer into parallel
 //!   segments (up to 16 workers, resolved via [`DownloadAccelConnections`])
@@ -17,14 +20,16 @@
 //!   removal, retry with backoff for transient chunk errors, and throttled
 //!   (~120 ms) progress notifications with smoothed speed & ETA.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::config::DownloadAccelConnections;
+use crate::downloads::{is_taken, unique_path};
 use crate::i18n;
 
 /// Default minimum file size before enabling parallel multi-part segments (2 MiB).
@@ -61,12 +66,19 @@ pub struct DownloadRequest {
     pub id: u64,
     pub url: String,
     pub dest_path: PathBuf,
+    /// The person chose a file that is already there. Without this none is ever replaced.
+    pub replaces: bool,
     pub user_agent: Option<String>,
     pub referer: Option<String>,
     pub cookies: Option<String>,
     pub accelerated: bool,
     pub connections: DownloadAccelConnections,
     pub min_multipart_bytes: u64,
+    /// The web engine holds the file open, and it has this many bytes. Only an answer with the same
+    /// file in parts is taken; any other one ends with [`DownloaderEvent::Refused`].
+    pub offered: Option<u64>,
+    /// The file is no web page. A site that answers with one asks for something else first.
+    pub not_a_page: bool,
 }
 
 impl DownloadRequest {
@@ -82,12 +94,15 @@ impl DownloadRequest {
             id,
             url,
             dest_path,
+            replaces: false,
             user_agent: None,
             referer: None,
             cookies: None,
             accelerated,
             connections,
             min_multipart_bytes: MIN_MULTIPART_BYTES,
+            offered: None,
+            not_a_page: false,
         }
     }
 }
@@ -95,6 +110,14 @@ impl DownloadRequest {
 /// Progress and completion notifications emitted by the downloader.
 #[derive(Debug, Clone)]
 pub enum DownloaderEvent {
+    /// Our answer is the file that the engine holds: it can let go of it.
+    Accepted {
+        id: u64,
+    },
+    /// Our answer is another one, or none came. Nothing was written, and nothing else follows.
+    Refused {
+        id: u64,
+    },
     Progress {
         id: u64,
         received: u64,
@@ -120,8 +143,15 @@ pub enum DownloaderEvent {
 #[derive(Clone, Debug)]
 pub struct DownloadControl {
     paused: Arc<AtomicBool>,
+    /// How many times it was paused: one that is over already counts for a server that hung up meanwhile.
+    pauses: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
     gate: Arc<(Mutex<()>, Condvar)>,
+    /// The unfinished file, while there is one.
+    part: Arc<Mutex<Option<PathBuf>>>,
+    /// Who writes a file that the web engine holds ([`DownloadRequest::offered`]): `true` once that is
+    /// settled, so that never both do.
+    settled: Arc<AtomicBool>,
 }
 
 impl Default for DownloadControl {
@@ -134,12 +164,30 @@ impl DownloadControl {
     pub fn new() -> Self {
         Self {
             paused: Arc::new(AtomicBool::new(false)),
+            pauses: Arc::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
             gate: Arc::new((Mutex::new(()), Condvar::new())),
+            part: Arc::default(),
+            settled: Arc::default(),
         }
     }
 
+    /// The web engine writes the file after all. `false`: too late, this downloader has begun.
+    pub fn withdraw(&self) -> bool {
+        let withdrawn = self.settle();
+        if withdrawn {
+            self.cancel();
+        }
+        withdrawn
+    }
+
+    /// The first who asks decides.
+    fn settle(&self) -> bool {
+        !self.settled.swap(true, Ordering::SeqCst)
+    }
+
     pub fn pause(&self) {
+        self.pauses.fetch_add(1, Ordering::SeqCst);
         self.paused.store(true, Ordering::SeqCst);
     }
 
@@ -149,11 +197,44 @@ impl DownloadControl {
         self.gate.1.notify_all();
     }
 
+    /// Stop for good. The unfinished file goes here and now: a worker can wait a minute more for a
+    /// silent server, and the browser may be closing.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
+        self.drop_part();
         let _guard = self.gate.0.lock();
         self.gate.1.notify_all();
+    }
+
+    fn part(&self) -> MutexGuard<'_, Option<PathBuf>> {
+        self.part.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Remove the unfinished file. The workers may still have it open: no system minds.
+    fn drop_part(&self) {
+        if let Some(path) = self.part().take()
+            && let Err(e) = fs::remove_file(&path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!("an unfinished download could not be removed: {e}");
+        }
+    }
+
+    /// An empty `<dest>.gwpart`. One left by a download that was killed goes away, and so does a link
+    /// somebody put there: the file it points at stays as it is.
+    fn create_part(&self, path: &Path) -> io::Result<File> {
+        let mut part = self.part();
+        if self.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let file = crate::downloads::create_new(path, false)?;
+        *part = Some(path.to_path_buf());
+        Ok(file)
     }
 
     pub fn is_paused(&self) -> bool {
@@ -207,11 +288,18 @@ where
     let ctrl_thread = control.clone();
     let id = request.id;
     let on_event = Arc::new(on_event);
+    let tell = Arc::clone(&on_event);
+    let offered = request.offered.is_some();
     let spawned = std::thread::Builder::new()
         .name(format!("gw-dl-{id}"))
         .spawn(move || run_download(request, ctrl_thread, on_event));
     if let Err(e) = spawned {
         tracing::error!("could not spawn download thread for {id}: {e}");
+        tell(if offered {
+            DownloaderEvent::Refused { id }
+        } else {
+            DownloaderEvent::Finished { id, success: false, cancelled: false, final_path: None, total: None, error: None }
+        });
     }
     control
 }
@@ -233,17 +321,44 @@ struct Opened {
     supports_range: bool,
     /// `None` when the server did not accept that request: a plain one follows.
     answer: Option<Answer>,
+    /// The server said nothing until the time was up.
+    silent: bool,
 }
+
+/// Start of the error of a download whose folder can't be used; the folder follows.
+pub const NO_FOLDER: &str = "no folder: ";
+/// Start of the error of a whole file that another program held for too long or took away.
+pub const TAKEN: &str = "taken by another program: ";
+/// Start of the error of a file that SmartScreen refused.
+pub const BLOCKED: &str = "blocked: ";
+/// Start of the error when the site has no file for us, without a number that says why.
+pub const NOT_GIVEN: &str = "not given: ";
+/// Start of the error when no answer came at all.
+const NO_ANSWER: &str = "no answer: ";
+/// The error of a file that turned out to be a web page.
+const PAGE_INSTEAD: &str = "a page instead of the file";
 
 /// What the download list says about a failure, in the person's language. `error` is our own text
 /// for the log, which has the details.
 pub fn reason_text(language: &str, error: &str) -> String {
+    if let Some(folder) = error.strip_prefix(NO_FOLDER) {
+        return i18n::t(language, "downloads.folderUnavailable").replace("{folder}", folder);
+    }
     if let Some((_, status)) = error.rsplit_once("HTTP status ") {
         return i18n::t(language, "downloads.reasonServer").replace("{status}", status);
     }
     let what = error.split(':').next().unwrap_or_default();
     let disk = what.contains("part file") || what.starts_with("disk write") || what.starts_with("could not");
-    i18n::t(language, if disk { "downloads.reasonDisk" } else { "downloads.reasonConnection" })
+    let key = match error {
+        _ if disk => "downloads.reasonDisk",
+        PAGE_INSTEAD => "downloads.reasonPage",
+        _ if error.starts_with(TAKEN) => "downloads.reasonTaken",
+        _ if error.starts_with(BLOCKED) => "downloads.reasonBlocked",
+        _ if error.starts_with(NOT_GIVEN) => "downloads.reasonNotGiven",
+        _ if error.starts_with(NO_ANSWER) => "downloads.reasonNoAnswer",
+        _ => "downloads.reasonConnection",
+    };
+    i18n::t(language, key)
 }
 
 fn same_origin(a: &str, b: &str) -> bool {
@@ -255,7 +370,8 @@ fn same_origin(a: &str, b: &str) -> bool {
         && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
-fn part_path_for(dest: &Path) -> PathBuf {
+/// Where a download is until it is whole.
+pub fn part_path_for(dest: &Path) -> PathBuf {
     let mut os = dest.as_os_str().to_os_string();
     os.push(".gwpart");
     PathBuf::from(os)
@@ -388,19 +504,36 @@ fn continues_at(res: &Answer, offset: u64, total: Option<u64>) -> bool {
         })
 }
 
+/// Whether an answer is a web page to look at. A server can also call a file so by mistake, but then
+/// it says that the answer is to be saved.
+fn is_page(res: &Answer) -> bool {
+    let header = |name| res.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().trim_start();
+    let starts = |text: &str, with: &str| text.get(..with.len()).is_some_and(|start| start.eq_ignore_ascii_case(with));
+    is_page_type(header("content-type")) && !starts(header("content-disposition"), "attachment")
+}
+
+/// Whether a content type is that of a web page.
+pub fn is_page_type(content_type: &str) -> bool {
+    let kind = content_type.split(';').next().unwrap_or_default().trim();
+    ["text/html", "application/xhtml+xml"].iter().any(|page| kind.eq_ignore_ascii_case(page))
+}
+
 /// Ask for the file at once, from its first byte on. The answer tells its size and whether the server
 /// sends parts, so nothing is asked about it before: each question would be one more round trip, and
 /// often one more connection, before the first byte.
 fn open_download(agent: &ureq::Agent, req: &DownloadRequest) -> Opened {
-    let refused = Opened { final_url: req.url.clone(), total: None, supports_range: false, answer: None };
-    let Ok((final_url, res)) = call_following_redirects(agent, &req.url, req, Some("bytes=0-")) else {
-        return refused;
+    let refused = Opened { final_url: req.url.clone(), total: None, supports_range: false, answer: None, silent: false };
+    let (final_url, res) = match call_following_redirects(agent, &req.url, req, Some("bytes=0-")) {
+        Ok(answered) => answered,
+        Err(e) => return Opened { silent: e.starts_with("timeout"), ..refused },
     };
     match res.status().as_u16() {
         206 if continues_at(&res, 0, None) => {
-            Opened { final_url, total: content_range_total(&res), supports_range: true, answer: Some(res) }
+            Opened { final_url, total: content_range_total(&res), supports_range: true, answer: Some(res), silent: false }
         }
-        200 => Opened { final_url, total: parse_content_length(&res), supports_range: false, answer: Some(res) },
+        200 => {
+            Opened { final_url, total: parse_content_length(&res), supports_range: false, answer: Some(res), silent: false }
+        }
         // An empty file has no first byte, and some servers want no `Range` at all.
         _ => refused,
     }
@@ -444,14 +577,10 @@ const MARK_OF_THE_WEB: &str = "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=about:inter
 /// Put the [`MARK_OF_THE_WEB`] on a file, in its `Zone.Identifier` stream.
 #[cfg(windows)]
 pub fn mark_from_internet(path: &Path) -> io::Result<()> {
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    let mut stream = path.as_os_str().to_owned();
-    stream.push(":Zone.Identifier");
     let mut tries_left = 10;
     loop {
-        match fs::write(&stream, MARK_OF_THE_WEB) {
-            // An antivirus reads new files, and keeps them to itself for a moment.
-            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && tries_left > 0 => {
+        match mark_once(path) {
+            Err(e) if is_in_use(&e) && tries_left > 0 => {
                 tries_left -= 1;
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -460,14 +589,60 @@ pub fn mark_from_internet(path: &Path) -> io::Result<()> {
     }
 }
 
-/// An empty `<dest>.gwpart`. One left by a download that was killed goes away, and so does a link
-/// somebody put there: the file it points at stays as it is.
-fn create_part(path: &Path) -> io::Result<File> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+#[cfg(windows)]
+fn mark_once(path: &Path) -> io::Result<()> {
+    // An antivirus may have taken the file away, and to write the stream would make a new, empty one.
+    fs::metadata(path)?;
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    fs::write(&stream, MARK_OF_THE_WEB)
+}
+
+/// An antivirus reads new files, and keeps them to itself for a moment.
+#[cfg(windows)]
+pub fn is_in_use(e: &io::Error) -> bool {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION))
+}
+
+/// Why a whole file didn't get its name. An antivirus answers with numbers of its own, or takes the file
+/// away: then the folder and the free space have nothing to do with it.
+pub fn save_error(e: &io::Error) -> String {
+    #[cfg(windows)]
+    {
+        const FILE_NOT_FOUND: i32 = 2;
+        const VIRUS_INFECTED: i32 = 225;
+        const VIRUS_DELETED: i32 = 226;
+        if is_in_use(e) || matches!(e.raw_os_error(), Some(FILE_NOT_FOUND | VIRUS_INFECTED | VIRUS_DELETED)) {
+            return format!("{TAKEN}{e}");
+        }
     }
-    crate::downloads::create_new(path, false)
+    format!("could not save file: {e}")
+}
+
+/// Give a whole file its name and its mark, and say which name it got. One try, for a thread that
+/// can't wait: when the file [is in use](is_in_use), ask again a little later.
+#[cfg(windows)]
+pub fn save_once(part: &Path, dest: &Path, replaces: bool) -> io::Result<PathBuf> {
+    match mark_once(part) {
+        Err(e) if is_in_use(&e) => return Err(e),
+        Err(e) => tracing::warn!("a download could not be marked as coming from the Internet: {e}"),
+        Ok(()) => {}
+    }
+    let dest = free_name(dest, replaces);
+    fs::rename(part, &dest)?;
+    Ok(dest)
+}
+
+/// The name for a whole file. Another program may have written one of this name meanwhile.
+fn free_name(dest: &Path, replaces: bool) -> PathBuf {
+    if replaces || !is_taken(dest) {
+        return dest.to_path_buf();
+    }
+    let (dir, name) = (dest.parent().unwrap_or(Path::new("")), dest.file_name().unwrap_or_default());
+    unique_path(dir, &name.to_string_lossy(), is_taken, &HashSet::new())
 }
 
 /// The part file again, for one more worker. Never through a link.
@@ -492,7 +667,7 @@ fn finalize_part_file(part: &Path, dest: &Path) -> io::Result<()> {
     if let Err(e) = mark_from_internet(part) {
         tracing::warn!("a download could not be marked as coming from the Internet: {e}");
     }
-    match fs::rename(part, dest) {
+    match crate::config::patiently(|| fs::rename(part, dest)) {
         Ok(()) => Ok(()),
         Err(first_err) => {
             #[cfg(windows)]
@@ -509,18 +684,20 @@ fn finalize_part_file(part: &Path, dest: &Path) -> io::Result<()> {
     }
 }
 
-struct SpeedTracker {
+/// How fast something arrives, without the jumps, and how long the rest takes.
+#[derive(Debug)]
+pub(crate) struct SpeedTracker {
     last_at: Instant,
     last_bytes: u64,
     smoothed_bps: f64,
 }
 
 impl SpeedTracker {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { last_at: Instant::now(), last_bytes: 0, smoothed_bps: 0.0 }
     }
 
-    fn sample(&mut self, bytes: u64, total: Option<u64>, paused: bool) -> (u64, Option<u64>) {
+    pub(crate) fn sample(&mut self, bytes: u64, total: Option<u64>, paused: bool) -> (u64, Option<u64>) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_at).as_secs_f64();
         if paused {
@@ -634,7 +811,6 @@ impl WorkPool {
 enum MultipartOutcome {
     Done,
     FallbackToSingle,
-    Cancelled,
     Failed(String),
 }
 
@@ -643,180 +819,92 @@ fn run_download(
     control: DownloadControl,
     on_event: Arc<dyn Fn(DownloaderEvent) + Send + Sync>,
 ) {
-    let part_path = part_path_for(&request.dest_path);
-    if let Some(parent) = request.dest_path.parent()
-        && let Err(e) = fs::create_dir_all(parent)
-    {
-        tracing::warn!("could not create download dir {}: {e}", parent.display());
-        on_event(DownloaderEvent::Finished {
-            id: request.id,
-            success: false,
-            cancelled: false,
-            final_path: None,
-            total: None,
-            error: Some(format!("could not create download folder: {e}")),
-        });
-        return;
-    }
-
-    if control.is_cancelled() {
-        let _ = fs::remove_file(&part_path);
-        on_event(DownloaderEvent::Finished {
-            id: request.id,
-            success: false,
-            cancelled: true,
-            final_path: None,
-            total: None,
-            error: None,
-        });
-        return;
-    }
-
+    let mut total = None;
+    let mut dest = request.dest_path.clone();
     let agent = build_agent();
-    let mut opened = open_download(&agent, &request);
-
-    if control.is_cancelled() {
-        let _ = fs::remove_file(&part_path);
-        on_event(DownloaderEvent::Finished {
-            id: request.id,
-            success: false,
-            cancelled: true,
-            final_path: None,
-            total: opened.total,
-            error: None,
-        });
-        return;
+    let opened = open_download(&agent, &request);
+    if let Some(size) = request.offered {
+        let page = request.not_a_page && opened.answer.as_ref().is_some_and(is_page);
+        if !opened.supports_range || opened.total != Some(size) || page || !control.settle() {
+            on_event(DownloaderEvent::Refused { id: request.id });
+            return;
+        }
+        on_event(DownloaderEvent::Accepted { id: request.id });
     }
+    let saved = transfer(&request, &agent, opened, &control, &on_event, &mut total).and_then(|()| {
+        let part = control.part().take().ok_or("cancelled")?;
+        dest = free_name(&dest, request.replaces);
+        let named = finalize_part_file(&part, &dest).or_else(|e| {
+            // Another program may have the file open that it should replace. All of it came, so it stays,
+            // under the next free name.
+            let other = free_name(&dest, false);
+            if other == dest {
+                return Err(e);
+            }
+            dest = other;
+            finalize_part_file(&part, &dest)
+        });
+        // Without any name it stays where it is.
+        named.map_err(|e| save_error(&e))
+    });
+    control.drop_part();
+    // Whatever the transfer says: once cancelled, its file is gone and nothing works.
+    let cancelled = control.is_cancelled();
+    if cancelled && saved.is_ok() {
+        // While the file got its name.
+        let _ = fs::remove_file(&dest);
+    }
+    let success = saved.is_ok() && !cancelled;
+    let error = saved.err().filter(|_| !cancelled);
+    if let Some(error) = &error {
+        tracing::warn!("download {} failed: {error}", request.id);
+    }
+    let final_path = success.then_some(dest);
+    on_event(DownloaderEvent::Finished { id: request.id, success, cancelled, final_path, total, error });
+}
+
+/// Get the whole file into its `.gwpart`. After a cancel the answer means nothing.
+fn transfer(
+    request: &DownloadRequest,
+    agent: &ureq::Agent,
+    mut opened: Opened,
+    control: &DownloadControl,
+    on_event: &Arc<dyn Fn(DownloaderEvent) + Send + Sync>,
+    total: &mut Option<u64>,
+) -> Result<(), String> {
+    if request.not_a_page && opened.answer.as_ref().is_some_and(is_page) {
+        return Err(PAGE_INSTEAD.to_string());
+    }
+    let part_path = part_path_for(&request.dest_path);
+    if let Some(parent) = request.dest_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("could not create download folder: {e}"))?;
+    }
+    *total = opened.total;
 
     let want_multipart = request.accelerated
         && opened.supports_range
         && opened.total.is_some_and(|t| t >= request.min_multipart_bytes && t >= MIN_SLICE_BYTES * 2);
-
     if want_multipart
-        && let Some(total) = opened.total
+        && let Some(size) = opened.total
     {
-        let desired = request.connections.resolve(total).clamp(1, MAX_WORKERS);
-        let max_by_size = (total / MIN_SLICE_BYTES).max(1) as usize;
-        let num_workers = desired.min(max_by_size).clamp(1, MAX_WORKERS);
-        if num_workers > 1 {
+        let max_by_size = (size / MIN_SLICE_BYTES).max(1) as usize;
+        let workers = request.connections.resolve(size).min(max_by_size).clamp(1, MAX_WORKERS);
+        if workers > 1 {
             let first = opened.answer.take();
-            match run_multipart(&request, &opened.final_url, first, &part_path, total, num_workers, &control, &on_event)
-            {
-                MultipartOutcome::Done => {
-                    match finalize_part_file(&part_path, &request.dest_path) {
-                        Ok(()) => {
-                            on_event(DownloaderEvent::Finished {
-                                id: request.id,
-                                success: true,
-                                cancelled: false,
-                                final_path: Some(request.dest_path.clone()),
-                                total: Some(total),
-                                error: None,
-                            });
-                        }
-                        Err(e) => {
-                            tracing::warn!("failed to finalize {}: {e}", request.dest_path.display());
-                            let _ = fs::remove_file(&part_path);
-                            on_event(DownloaderEvent::Finished {
-                                id: request.id,
-                                success: false,
-                                cancelled: false,
-                                final_path: None,
-                                total: Some(total),
-                                error: Some(format!("could not save file: {e}")),
-                            });
-                        }
-                    }
-                    return;
-                }
-                MultipartOutcome::Cancelled => {
-                    let _ = fs::remove_file(&part_path);
-                    on_event(DownloaderEvent::Finished {
-                        id: request.id,
-                        success: false,
-                        cancelled: true,
-                        final_path: None,
-                        total: Some(total),
-                        error: None,
-                    });
-                    return;
-                }
-                MultipartOutcome::Failed(err) => {
-                    tracing::warn!("multi-part download {} failed: {err}", request.id);
-                    let _ = fs::remove_file(&part_path);
-                    on_event(DownloaderEvent::Finished {
-                        id: request.id,
-                        success: false,
-                        cancelled: false,
-                        final_path: None,
-                        total: Some(total),
-                        error: Some(err),
-                    });
-                    return;
-                }
+            match run_multipart(request, &opened.final_url, first, &part_path, size, workers, control, on_event) {
+                MultipartOutcome::Done => return Ok(()),
+                MultipartOutcome::Failed(error) => return Err(error),
                 MultipartOutcome::FallbackToSingle => {
-                    tracing::debug!(
-                        "download {}: server rejected parallel ranges, falling back to single-stream",
-                        request.id
-                    );
-                    let _ = fs::remove_file(&part_path);
+                    tracing::debug!("download {}: no parallel ranges, one stream instead", request.id);
+                    control.drop_part();
                     // Re-resolve from the original URL so expiring signed CDN redirects stay fresh.
                     opened.final_url = request.url.clone();
                 }
             }
         }
     }
-
-    // Single-stream path (either small file, non-range server, accelerated=false, or 403/429 fallback).
-    match run_single_stream(&agent, &request, &part_path, opened, &control, &on_event) {
-        SingleOutcome::Done(final_total) => match finalize_part_file(&part_path, &request.dest_path) {
-            Ok(()) => {
-                on_event(DownloaderEvent::Finished {
-                    id: request.id,
-                    success: true,
-                    cancelled: false,
-                    final_path: Some(request.dest_path.clone()),
-                    total: final_total,
-                    error: None,
-                });
-            }
-            Err(e) => {
-                tracing::warn!("failed to finalize {}: {e}", request.dest_path.display());
-                let _ = fs::remove_file(&part_path);
-                on_event(DownloaderEvent::Finished {
-                    id: request.id,
-                    success: false,
-                    cancelled: false,
-                    final_path: None,
-                    total: final_total,
-                    error: Some(format!("could not save file: {e}")),
-                });
-            }
-        },
-        SingleOutcome::Cancelled(total) => {
-            let _ = fs::remove_file(&part_path);
-            on_event(DownloaderEvent::Finished {
-                id: request.id,
-                success: false,
-                cancelled: true,
-                final_path: None,
-                total,
-                error: None,
-            });
-        }
-        SingleOutcome::Failed(err, total) => {
-            tracing::warn!("download {} failed: {err}", request.id);
-            let _ = fs::remove_file(&part_path);
-            on_event(DownloaderEvent::Finished {
-                id: request.id,
-                success: false,
-                cancelled: false,
-                final_path: None,
-                total,
-                error: Some(err),
-            });
-        }
-    }
+    // Either a small file, a server without ranges, no acceleration, or the 403/429 fallback.
+    run_single_stream(agent, request, &part_path, opened, control, on_event, total)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -833,7 +921,7 @@ fn run_multipart(
     // Pre-allocate exact target size once so every worker can write to its offset
     // through an independent OS file handle with zero lock contention.
     {
-        let file = match create_part(part_path) {
+        let file = match control.create_part(part_path) {
             Ok(f) => f,
             Err(e) => return MultipartOutcome::Failed(format!("create part file: {e}")),
         };
@@ -908,6 +996,10 @@ fn run_multipart(
             break;
         }
         let _ = done_signal.1.wait_timeout(guard, PROGRESS_INTERVAL);
+        if control.is_cancelled() {
+            // Without the workers: one that waits for a silent server ends when its time is up.
+            return MultipartOutcome::Failed("cancelled".to_string());
+        }
         if remaining_workers.load(Ordering::SeqCst) == 0 {
             break;
         }
@@ -926,10 +1018,6 @@ fn run_multipart(
     // Join all workers so every OS file handle on `part_path` is closed before rename/delete.
     for h in handles {
         let _ = h.join();
-    }
-
-    if control.is_cancelled() {
-        return MultipartOutcome::Cancelled;
     }
 
     let (fallback, fatal) = match pool.lock() {
@@ -1165,12 +1253,6 @@ fn multipart_worker(
     }
 }
 
-enum SingleOutcome {
-    Done(Option<u64>),
-    Cancelled(Option<u64>),
-    Failed(String, Option<u64>),
-}
-
 fn run_single_stream(
     agent: &ureq::Agent,
     request: &DownloadRequest,
@@ -1178,21 +1260,23 @@ fn run_single_stream(
     opened: Opened,
     control: &DownloadControl,
     on_event: &Arc<dyn Fn(DownloaderEvent) + Send + Sync>,
-) -> SingleOutcome {
-    let file = match create_part(part_path) {
-        Ok(f) => f,
-        Err(e) => return SingleOutcome::Failed(format!("create part file: {e}"), opened.total),
-    };
+    total: &mut Option<u64>,
+) -> Result<(), String> {
+    let cancelled = || Err("cancelled".to_string());
+    let file = control.create_part(part_path).map_err(|e| format!("create part file: {e}"))?;
     let mut buf = vec![0u8; WORKER_BUF_BYTES];
     let mut received = 0u64;
-    let Opened { final_url: mut current_url, mut total, mut supports_range, answer: mut first } = opened;
+    let Opened { final_url: mut current_url, total: _, mut supports_range, answer: mut first, silent } = opened;
     let mut tracker = SpeedTracker::new();
     let mut last_emit = Instant::now() - PROGRESS_INTERVAL;
-    let mut attempt = 0usize;
+    // A server that says nothing gets one more request, not three: each takes half a minute.
+    let mut attempt = if silent { SINGLE_RETRY_BACKOFF_MS.len() } else { 0 };
+    // Paused with the connection open, because the server can't go on from the middle. It may close it.
+    let mut pauses = control.pauses.load(Ordering::SeqCst);
 
     loop {
         if !control.wait_if_paused() {
-            return SingleOutcome::Cancelled(total);
+            return cancelled();
         }
 
         let resuming = received > 0 && supports_range;
@@ -1212,53 +1296,56 @@ fn run_single_stream(
                     let delay = Duration::from_millis(SINGLE_RETRY_BACKOFF_MS[attempt]);
                     attempt += 1;
                     if !control.sleep_interruptible(delay) {
-                        return SingleOutcome::Cancelled(total);
+                        return cancelled();
                     }
                     continue;
                 }
-                return SingleOutcome::Failed(format!("network error: {e}"), total);
+                return Err(if received == 0 { format!("{NO_ANSWER}{e}") } else { format!("network error: {e}") });
             }
         };
 
         let status = res.status().as_u16();
+        if received == 0 && request.not_a_page && (200..=299).contains(&status) && is_page(&res) {
+            return Err(PAGE_INSTEAD.to_string());
+        }
         if (500..=599).contains(&status) {
             if attempt < SINGLE_RETRY_BACKOFF_MS.len() && (received == 0 || supports_range) {
                 let delay = Duration::from_millis(SINGLE_RETRY_BACKOFF_MS[attempt]);
                 attempt += 1;
                 if !control.sleep_interruptible(delay) {
-                    return SingleOutcome::Cancelled(total);
+                    return cancelled();
                 }
                 continue;
             }
-            return SingleOutcome::Failed(format!("HTTP status {status}"), total);
+            return Err(format!("HTTP status {status}"));
         }
         if resuming && status == 200 {
             // Server ignored Range on resume: restart cleanly from byte 0.
             supports_range = false;
             received = 0;
             if let Err(e) = file.set_len(0) {
-                return SingleOutcome::Failed(format!("truncate part file: {e}"), total);
+                return Err(format!("truncate part file: {e}"));
             }
             if let Some(cl) = parse_content_length(&res) {
-                total = Some(cl);
+                *total = Some(cl);
             }
         } else if resuming && status == 206 {
-            if !continues_at(&res, received, total) {
+            if !continues_at(&res, received, *total) {
                 // Not the part we are missing: start over, without asking for parts.
                 supports_range = false;
                 received = 0;
                 if let Err(e) = file.set_len(0) {
-                    return SingleOutcome::Failed(format!("truncate part file: {e}"), total);
+                    return Err(format!("truncate part file: {e}"));
                 }
                 continue;
             }
-            total = content_range_total(&res).or(total);
+            *total = content_range_total(&res).or(*total);
         } else if (200..=299).contains(&status) {
             // A `206` can carry less than the whole file.
             if status != 206
                 && let Some(cl) = parse_content_length(&res)
             {
-                total = Some(cl);
+                *total = Some(cl);
             }
             if res
                 .headers()
@@ -1269,7 +1356,7 @@ fn run_single_stream(
                 supports_range = true;
             }
         } else {
-            return SingleOutcome::Failed(format!("HTTP status {status}"), total);
+            return Err(format!("HTTP status {status}"));
         }
 
         let mut reader = res.body_mut().as_reader();
@@ -1278,14 +1365,14 @@ fn run_single_stream(
 
         loop {
             if control.is_cancelled() {
-                return SingleOutcome::Cancelled(total);
+                return cancelled();
             }
             if control.is_paused() {
-                let (_, _) = tracker.sample(received, total, true);
+                let (_, _) = tracker.sample(received, *total, true);
                 on_event(DownloaderEvent::Progress {
                     id: request.id,
                     received,
-                    total,
+                    total: *total,
                     speed_bps: 0,
                     eta_secs: None,
                     segments: 1,
@@ -1296,7 +1383,7 @@ fn run_single_stream(
                     break;
                 }
                 if !control.wait_if_paused() {
-                    return SingleOutcome::Cancelled(total);
+                    return cancelled();
                 }
             }
 
@@ -1304,17 +1391,17 @@ fn run_single_stream(
                 Ok(0) => break,
                 Ok(n) => {
                     if let Err(e) = write_all_at(&file, received, &buf[..n]) {
-                        return SingleOutcome::Failed(format!("disk write failed: {e}"), total);
+                        return Err(format!("disk write failed: {e}"));
                     }
                     received += n as u64;
                     attempt = 0;
                     if last_emit.elapsed() >= PROGRESS_INTERVAL {
                         last_emit = Instant::now();
-                        let (speed_bps, eta_secs) = tracker.sample(received, total, false);
+                        let (speed_bps, eta_secs) = tracker.sample(received, *total, false);
                         on_event(DownloaderEvent::Progress {
                             id: request.id,
                             received,
-                            total,
+                            total: *total,
                             speed_bps,
                             eta_secs,
                             segments: 1,
@@ -1332,44 +1419,54 @@ fn run_single_stream(
         if paused_reconnect {
             continue;
         }
+        // Without a length, the end of the connection looks like the end of the file.
+        let has_end = total.is_some() || res.headers().contains_key("transfer-encoding");
+        // The pause can also come while this waits for the server.
+        let before = std::mem::replace(&mut pauses, control.pauses.load(Ordering::SeqCst));
+        if before != pauses && (stream_err.is_some() || !has_end || total.is_some_and(|t| received < t)) {
+            tracing::debug!("download {}: the server did not wait, from the start again", request.id);
+            received = 0;
+            file.set_len(0).map_err(|e| format!("truncate part file: {e}"))?;
+            continue;
+        }
         if let Some(err) = stream_err {
             if supports_range && attempt < SINGLE_RETRY_BACKOFF_MS.len() {
                 let delay = Duration::from_millis(SINGLE_RETRY_BACKOFF_MS[attempt]);
                 attempt += 1;
                 if !control.sleep_interruptible(delay) {
-                    return SingleOutcome::Cancelled(total);
+                    return cancelled();
                 }
                 continue;
             }
-            return SingleOutcome::Failed(format!("stream error: {err}"), total);
+            return Err(format!("stream error: {err}"));
         }
-        if let Some(expected) = total
+        if let Some(expected) = *total
             && received < expected
         {
             if supports_range && attempt < SINGLE_RETRY_BACKOFF_MS.len() {
                 let delay = Duration::from_millis(SINGLE_RETRY_BACKOFF_MS[attempt]);
                 attempt += 1;
                 if !control.sleep_interruptible(delay) {
-                    return SingleOutcome::Cancelled(total);
+                    return cancelled();
                 }
                 continue;
             }
-            return SingleOutcome::Failed(format!("short read: {received}/{expected}"), total);
+            return Err(format!("short read: {received}/{expected}"));
         }
 
         let _ = file.sync_data();
         drop(file);
-        let final_total = Some(total.unwrap_or(received));
-        let (speed_bps, _) = tracker.sample(received, final_total, false);
+        *total = Some(total.unwrap_or(received));
+        let (speed_bps, _) = tracker.sample(received, *total, false);
         on_event(DownloaderEvent::Progress {
             id: request.id,
             received,
-            total: final_total,
+            total: *total,
             speed_bps,
             eta_secs: Some(0),
             segments: 1,
         });
-        return SingleOutcome::Done(final_total);
+        return Ok(());
     }
 }
 
@@ -1436,6 +1533,136 @@ mod tests {
         });
 
         TestServer { addr, stop, requests }
+    }
+
+    /// A server that can't send parts, and that hangs up in the middle of the first answer, a moment
+    /// after `paused`.
+    fn impatient_server(payload: Vec<u8>, with_length: bool, paused: Arc<AtomicBool>) -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (addr, answers) = (listener.local_addr().unwrap(), Arc::new(AtomicUsize::new(0)));
+        let count = Arc::clone(&answers);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                while lines.next().is_some_and(|line| line.is_ok_and(|line| !line.is_empty())) {}
+                let length = if with_length { format!("Content-Length: {}\r\n", payload.len()) } else { String::new() };
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n").as_bytes());
+                let _ = stream.write_all(if first { &payload[..payload.len() / 2] } else { &payload });
+                if first {
+                    while !paused.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
+        });
+        (addr, answers)
+    }
+
+    #[test]
+    fn a_pause_that_the_server_does_not_wait_for_costs_a_new_start() {
+        // At once, or when the download waits for more already.
+        for (with_length, pause_after, rests) in
+            [(true, 0, 1200), (false, 0, 1200), (true, 300, 1200), (false, 300, 1200), (true, 300, 0)]
+        {
+            let payload = deterministic_payload(300_000);
+            let was_paused = Arc::new(AtomicBool::new(false));
+            let (addr, answers) = impatient_server(payload.clone(), with_length, Arc::clone(&was_paused));
+            let dir = tempfile::tempdir().unwrap();
+            let request = DownloadRequest::new(
+                1,
+                format!("http://{addr}/file"),
+                dir.path().join("file.bin"),
+                true,
+                DownloadAccelConnections::Auto,
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            let control = spawn(request, move |event| drop(tx.send(event)));
+            let mut paused = false;
+            let ended = loop {
+                match rx.recv_timeout(Duration::from_secs(20)).expect("the download ends") {
+                    DownloaderEvent::Progress { received, .. } if received > 0 && !paused => {
+                        paused = true;
+                        let (control, was_paused) = (control.clone(), Arc::clone(&was_paused));
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(pause_after));
+                            control.pause();
+                            was_paused.store(true, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(rests));
+                            control.resume();
+                        });
+                    }
+                    DownloaderEvent::Finished { success, final_path, error, .. } => break (success, final_path, error),
+                    _ => {}
+                }
+            };
+            assert!(paused, "it went on after a pause");
+            assert_eq!(ended, (true, Some(dir.path().join("file.bin")), None));
+            assert!(fs::read(dir.path().join("file.bin")).unwrap() == payload, "the whole file, once");
+            assert_eq!(answers.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[test]
+    fn a_file_that_appeared_meanwhile_is_not_replaced() {
+        let payload = Arc::new(deterministic_payload(200_000));
+        let server = start_test_server(Arc::clone(&payload), false, Some(400_000));
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = dir.path().join("report.pdf");
+        for (replaces, name, expected) in [(false, "report (1).pdf", "theirs"), (true, "report.pdf", "")] {
+            let _ = fs::remove_file(&theirs);
+            let mut request = DownloadRequest::new(
+                1,
+                format!("http://{}/file", server.addr),
+                theirs.clone(),
+                false,
+                DownloadAccelConnections::Auto,
+            );
+            request.replaces = replaces;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _control = spawn(request, move |event| drop(tx.send(event)));
+            fs::write(&theirs, "theirs").unwrap();
+            let path = loop {
+                if let DownloaderEvent::Finished { final_path, .. } = rx.recv_timeout(Duration::from_secs(20)).unwrap() {
+                    break final_path.expect("it worked");
+                }
+            };
+            assert_eq!(path, dir.path().join(name));
+            assert!(fs::read(&path).unwrap() == *payload);
+            assert!(replaces || fs::read_to_string(&theirs).unwrap() == expected);
+        }
+    }
+
+    /// The person replaces a file that another program still has open.
+    #[cfg(windows)]
+    #[test]
+    fn a_whole_file_is_never_thrown_away() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let payload = Arc::new(deterministic_payload(50_000));
+        let server = start_test_server(Arc::clone(&payload), false, None);
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = dir.path().join("report.pdf");
+        fs::write(&theirs, "theirs").unwrap();
+        let only_to_read = File::options().read(true).share_mode(1).open(&theirs).unwrap();
+        let url = format!("http://{}/file", server.addr);
+        let mut request = DownloadRequest::new(1, url, theirs.clone(), false, DownloadAccelConnections::Auto);
+        request.replaces = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _control = spawn(request, move |event| drop(tx.send(event)));
+        let path = loop {
+            if let DownloaderEvent::Finished { final_path, .. } = rx.recv_timeout(Duration::from_secs(20)).unwrap() {
+                break final_path.expect("it has another name");
+            }
+        };
+        assert_eq!(path, dir.path().join("report (1).pdf"));
+        assert!(fs::read(&path).unwrap() == *payload);
+        drop(only_to_read);
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "theirs");
+
+        let taken_away = dir.path().join("setup.exe.gwpart");
+        assert!(save_once(&taken_away, &dir.path().join("setup.exe"), false).is_err());
+        assert!(!taken_away.exists() && !dir.path().join("setup.exe").exists(), "no empty file in its place");
     }
 
     fn handle_test_conn(mut stream: TcpStream, payload: &[u8], support_range: bool, rate_bps: Option<u64>, log: &Mutex<Vec<String>>) {
@@ -1685,6 +1912,11 @@ mod tests {
         for error in ["HTTP status 404", "unexpected range HTTP status 404"] {
             assert!(say(error).contains("404") && !say(error).contains("HTTP"), "{error}");
         }
+        let error = format!("{NO_FOLDER}D:\\Fotos: 2026");
+        for lang in ["en", "pt-BR", "fr", "ru"] {
+            let text = reason_text(lang, &error);
+            assert!(text.contains("D:\\Fotos: 2026") && !text.contains(NO_FOLDER), "{text}");
+        }
     }
 
     #[test]
@@ -1791,6 +2023,189 @@ mod tests {
         assert!(was_cancelled.load(Ordering::SeqCst));
         assert!(!dest.exists(), "cancelled download must not leave final file");
         assert!(!part.exists(), "cancelled download must delete .gwpart");
+    }
+
+    /// A server that stops in the middle: nothing arrives that would wake the workers up.
+    #[test]
+    fn cancel_does_not_wait_for_a_silent_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for mut stream in listener.incoming().flatten() {
+                let mut ask = [0; 1024];
+                let n = stream.read(&mut ask).unwrap_or(0);
+                let ask = String::from_utf8_lossy(&ask[..n]).to_ascii_lowercase();
+                let parts = ask.contains("/parts");
+                let from: u64 = ask.split_once("range: bytes=").map_or(0, |(_, r)| r.split_once('-').unwrap().0.parse().unwrap());
+                let head = if parts {
+                    format!("206 Partial Content\r\nContent-Range: bytes {from}-999999/1000000\r\nContent-Length: {}", 1_000_000 - from)
+                } else {
+                    "200 OK\r\nContent-Length: 1000000".to_string()
+                };
+                let _ = write!(stream, "HTTP/1.1 {head}\r\n\r\nbegin");
+                open.push(stream); // and not a byte more
+            }
+        });
+        for kind in ["parts", "stream"] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("file.bin");
+            let url = format!("http://{addr}/{kind}");
+            let mut req = DownloadRequest::new(21, url, dest.clone(), true, DownloadAccelConnections::Four);
+            req.min_multipart_bytes = 1;
+            let (tell, told) = std::sync::mpsc::channel();
+            let control = spawn(req, move |ev| drop(tell.send(ev)));
+            let started = Instant::now();
+            while !part_path_for(&dest).exists() && started.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(part_path_for(&dest).exists(), "{kind}: it started");
+            control.cancel();
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "{kind}: the partial file goes with the cancel");
+            if kind == "parts" {
+                let end = told.iter().find_map(|ev| match ev {
+                    DownloaderEvent::Finished { success, cancelled, .. } => Some((success, cancelled)),
+                    _ => None,
+                });
+                assert_eq!(end, Some((false, true)));
+                assert!(started.elapsed() < Duration::from_secs(20), "it does not wait for its workers");
+            }
+            // The same place is free for another try.
+            assert!(DownloadControl::new().create_part(&part_path_for(&dest)).is_ok());
+        }
+    }
+
+    /// A server with one answer for everything. An empty one means that it says nothing.
+    fn server_that_says(head: &'static str, body: &'static [u8]) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for mut stream in listener.incoming().flatten() {
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                while lines.next().is_some_and(|line| line.is_ok_and(|line| !line.is_empty())) {}
+                if head.is_empty() {
+                    open.push(stream);
+                    continue;
+                }
+                let _ = write!(stream, "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(body);
+            }
+        });
+        addr
+    }
+
+    /// Ask for a file that the web engine holds, with this many bytes. Everything that is told.
+    fn take_over(addr: SocketAddr, size: u64, dest: &Path) -> Vec<DownloaderEvent> {
+        let url = format!("http://{addr}/file");
+        let mut request = DownloadRequest::new(1, url, dest.to_path_buf(), true, DownloadAccelConnections::Four);
+        (request.offered, request.not_a_page) = (Some(size), true);
+        let (tell, told) = std::sync::mpsc::channel();
+        let _control = spawn(request, move |event| drop(tell.send(event)));
+        told.iter().filter(|event| !matches!(event, DownloaderEvent::Progress { .. })).collect()
+    }
+
+    #[test]
+    fn the_file_that_the_engine_holds_is_taken_only_when_it_is_the_same() {
+        let payload = Arc::new(deterministic_payload(300_000));
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("setup.exe");
+        let size = payload.len() as u64;
+
+        let with_parts = start_test_server(Arc::clone(&payload), true, None);
+        let told = take_over(with_parts.addr, size, &dest);
+        assert!(
+            matches!(told[..], [DownloaderEvent::Accepted { id: 1 }, DownloaderEvent::Finished { success: true, .. }]),
+            "{told:?}"
+        );
+        assert!(fs::read(&dest).unwrap() == *payload);
+        fs::remove_file(&dest).unwrap();
+
+        let in_one_piece = start_test_server(Arc::clone(&payload), false, None);
+        for (addr, size, what) in [
+            (with_parts.addr, size + 1, "another size"),
+            (in_one_piece.addr, size, "no parts"),
+            (server_that_says("403 Forbidden", b"no"), size, "only for the browser"),
+            (server_that_says("410 Gone", b"gone"), size, "only once"),
+            (server_that_says("200 OK\r\nContent-Type: text/html", b"<h1>Just a moment"), size, "a page"),
+        ] {
+            let told = take_over(addr, size, &dest);
+            assert!(matches!(told[..], [DownloaderEvent::Refused { id: 1 }]), "{what}: {told:?}");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "{what}: nothing is written");
+        }
+    }
+
+    #[test]
+    fn only_one_writes_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ask = |addr: SocketAddr| {
+            let url = format!("http://{addr}/file");
+            let dest = dir.path().join("a.iso");
+            let mut request = DownloadRequest::new(1, url, dest, true, DownloadAccelConnections::Four);
+            request.offered = Some(300_000);
+            let (tell, told) = std::sync::mpsc::channel();
+            (spawn(request, move |event| drop(tell.send(event))), told)
+        };
+        let (control, _told) = ask(server_that_says("", b""));
+        assert!(control.withdraw(), "no answer yet: the engine writes it");
+        assert!(control.is_cancelled());
+        assert!(!control.withdraw(), "that is settled");
+
+        let slow = start_test_server(Arc::new(deterministic_payload(300_000)), true, Some(100_000));
+        let (control, told) = ask(slow.addr);
+        assert!(matches!(told.recv_timeout(Duration::from_secs(20)), Ok(DownloaderEvent::Accepted { .. })));
+        assert!(!control.withdraw(), "too late, this one has begun");
+        assert!(!control.is_cancelled());
+        control.cancel();
+    }
+
+    #[test]
+    fn a_page_is_not_saved_as_a_program() {
+        let get = |addr: SocketAddr, not_a_page| {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("setup.exe");
+            let url = format!("http://{addr}/setup.exe");
+            let mut request = DownloadRequest::new(1, url, dest, true, DownloadAccelConnections::Four);
+            request.not_a_page = not_a_page;
+            let (tell, told) = std::sync::mpsc::channel();
+            let _control = spawn(request, move |event| drop(tell.send(event)));
+            let error = told.iter().find_map(|event| match event {
+                DownloaderEvent::Finished { error, .. } => Some(error),
+                _ => None,
+            });
+            (error.unwrap(), fs::read_dir(dir.path()).unwrap().count())
+        };
+        let page = server_that_says("200 OK\r\nContent-Type: text/html; charset=utf-8", b"<h1>Sign in</h1>");
+        assert_eq!(get(page, true), (Some(PAGE_INSTEAD.to_string()), 0));
+        assert_eq!(get(page, false), (None, 1), "a page is what was asked for");
+        let odd = "200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=setup.exe";
+        assert_eq!(get(server_that_says(odd, b"MZ"), true), (None, 1), "a server that names every file so");
+    }
+
+    #[test]
+    fn each_end_has_its_reason() {
+        for (error, key) in [
+            (PAGE_INSTEAD, "downloads.reasonPage"),
+            ("no answer: timeout: global", "downloads.reasonNoAnswer"),
+            ("not given: 33", "downloads.reasonNotGiven"),
+            ("blocked: 5", "downloads.reasonBlocked"),
+            ("disk write failed: 3", "downloads.reasonDisk"),
+            ("could not save file: Access denied", "downloads.reasonDisk"),
+            ("taken by another program: x", "downloads.reasonTaken"),
+            ("network error: 9", "downloads.reasonConnection"),
+        ] {
+            assert_eq!(reason_text("en", error), i18n::t("en", key), "{error}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_created_after_a_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = DownloadControl::new();
+        control.cancel();
+        assert!(control.create_part(&dir.path().join("a.gwpart")).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

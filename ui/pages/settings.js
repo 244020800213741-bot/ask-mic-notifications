@@ -21,12 +21,13 @@
     availableEnergyModes: ["off", "always"],
     autostartEnabled: false,
     autostartBlocked: false,
-    adblockSources: [],
-    adblockRuleCount: 0,
+    adblockLists: { inUse: [], missing: [], rules: 0 },
     wallpaperUrl: null,
     latestImportBatch: null,
     restartRequired: [],
+    systemDark: true,
     defaultDownloadFolder: "",
+    shortcuts: {},
   };
   var update = { stage: "idle" }; // the last "updateStatus" from Rust
 
@@ -67,6 +68,7 @@
     hide: ["M1.8 8S4 3.8 8 3.8 14.2 8 14.2 8 12 12.2 8 12.2 1.8 8 1.8 8Z", "M3 13 13 3"],
     copy: ["M6.5 5.5h6v8h-6Z", "M9.5 5.5v-3h-6v8h3"],
     edit: ["m10.6 3.2 2.2 2.2-7 7H3.6v-2.2Z"],
+    restore: ["M3.5 6.2A5 5 0 1 1 3 8.6M3.2 3v3.4h3.4"],
     remove: ["M3 4.5h10M6 4.5V3.2a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.3M4.5 4.5l.6 8.3a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.3"],
     search: ["M7 2.75a4.25 4.25 0 1 0 0 8.5 4.25 4.25 0 0 0 0-8.5Z", "m10.2 10.2 3.3 3.3"],
   };
@@ -86,7 +88,7 @@
   }
 
   function iconButton(name, titleKey, onClick) {
-    var b = button("row-action", null, onClick);
+    var b = button("row-action", null, MB.single(onClick));
     b.title = MB.t(titleKey);
     b.setAttribute("aria-label", b.title);
     b.appendChild(icon(name));
@@ -162,18 +164,52 @@
     toastTimer = setTimeout(function () { node.classList.remove("show"); }, 1800);
   }
 
+  var saver = MB.saver();
   var saveTimer = null;
+  var saidLater = false; // the texts of the language just picked are still on their way
   function save(delay) {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(function () {
       saveTimer = null;
-      MB.send({ cmd: "saveConfig", config: config });
-      toast(MB.t("settings.saved"));
+      saidLater = config.language !== MB.meta.language;
+      saver.send(config);
+      if (!saidLater) toast(MB.t("settings.saved"));
     }, delay || 0);
   }
 
   function rerender(id) {
-    if (config && activeSection === id && mounted[id]) mounted[id].render();
+    if (!config || activeSection !== id || !mounted[id]) return;
+    mounted[id].render();
+    lockPrivate($(id));
+  }
+
+  // A private window can't change what belongs to the normal profile (`data-private="no"`): Rust
+  // refuses it, and here it is off, with the reason above it. A row keeps its text and says it there,
+  // and a single button in its tooltip.
+  function lockPrivate(section) {
+    if (!state.isPrivate) return;
+    var scope = $("private-scope");
+    scope.hidden = false;
+    section.querySelector("header").after(scope);
+    section.querySelectorAll('[data-private="no"]').forEach(function (node) {
+      var reason = node.dataset.privateNote || "settings.privacy.privateNotice";
+      var row = node.classList.contains("setting");
+      if (node.tagName === "BUTTON") {
+        node.disabled = true;
+        node.dataset.i18nTitle = reason;
+        node.title = MB.t(reason);
+        return;
+      }
+      if (row) node.querySelectorAll("button, input, select").forEach(function (c) { c.disabled = true; });
+      else node.inert = true;
+      node.classList.add(row ? "disabled" : "locked");
+      if ("told" in node.dataset) return; // once, however often the section is drawn
+      node.dataset.told = "";
+      var note = label(row ? "div" : "p", row ? "hint" : "private-note", reason);
+      note.textContent = MB.t(reason);
+      if (row) node.querySelector(".text").appendChild(note);
+      else node.before(note);
+    });
   }
 
   // ------------------------------------------------------------------
@@ -181,10 +217,9 @@
   // ------------------------------------------------------------------
 
   function resolvedTheme(a) {
-    var dark = a.theme === "clean-light" ? "default-dark" : a.theme;
-    if (a.colorMode === "light") return "clean-light";
-    if (a.colorMode === "system" && !window.matchMedia("(prefers-color-scheme: dark)").matches) return "clean-light";
-    return dark;
+    // The program knows the mode of the system: pages are told what the person chose for sites.
+    var light = a.colorMode === "light" || (a.colorMode === "system" && state.systemDark === false);
+    return light ? a.lightTheme : a.theme;
   }
 
   function applyLocalAppearance() {
@@ -317,10 +352,22 @@
     renderDependencies(section);
   }
 
-  // Rows that only matter while another switch is on.
+  // "path" is a switch that must be on, "path=a|b" a choice that must be one of these. All of them.
+  function meets(requires) {
+    return requires.split(" ").every(function (rule) {
+      var at = rule.indexOf("=");
+      if (at === -1) return !!getPath(config, rule);
+      return rule.slice(at + 1).split("|").indexOf(String(getPath(config, rule.slice(0, at)))) !== -1;
+    });
+  }
+
+  // Rows that only matter while something else is chosen. A group that has nothing to do with the
+  // choice goes away.
   function renderDependencies(section) {
+    section.querySelectorAll("[data-shown-for]").forEach(function (part) { part.hidden = !meets(part.dataset.shownFor); });
     section.querySelectorAll("[data-requires]").forEach(function (row) {
-      var on = !!getPath(config, row.dataset.requires);
+      // A row in a group that is off is off too.
+      var on = meets(row.dataset.requires) && !row.parentElement.closest("[data-requires].disabled");
       row.classList.toggle("disabled", !on);
       row.querySelectorAll("input, select").forEach(function (c) { c.disabled = !on; });
     });
@@ -330,16 +377,14 @@
   var AFTER_CHANGE = {
     "appearance.toolbarButtons.home": function (on) { config.appearance.showHomeButton = on; },
     "appearance.toolbarButtons.sleepIndicator": function (on) { config.appearance.showMemoryIndicator = on; },
+    "newTab.page": function (page) {
+      if (page !== "address" || config.newTab.customUrl) return true;
+      // Nothing to open yet: saved once there is an address.
+      rerender("newtab");
+      $("nt-address").focus();
+      return false;
+    },
     "appearance.bookmarksBarMode": function (mode) { config.appearance.showBookmarksBar = mode === "always"; },
-    // The custom theme and the regular border setting stay in step.
-    "appearance.customTheme.borderIntensity": function (value) {
-      config.appearance.borderIntensity = value;
-      renderControls($("appearance"));
-    },
-    "appearance.borderIntensity": function (value) {
-      if (config.appearance.theme === "custom") config.appearance.customTheme.borderIntensity = value;
-      renderControls($("appearance"));
-    },
     "adblock.enabled": function (on) {
       config.privacy.adBlocker = on;
       syncPrivacyProfile();
@@ -377,7 +422,10 @@
       var root = $(id);
       MB.applyI18n(root);
       root.addEventListener("mousedown", function (e) {
-        if (e.target === root && openDialog) openDialog.close();
+        // Not with the second press of a double click, which opened the dialog.
+        if (e.target !== root || !openDialog) return;
+        if (e.detail < 2) openDialog.close();
+        else e.preventDefault(); // the focus stays in the dialog
       });
     });
     wireConfirmDialog();
@@ -407,7 +455,7 @@
       e.stopPropagation();
       openDialog.close();
     } else if (e.key === "Tab") {
-      var stops = Array.prototype.filter.call(openDialog.root.querySelectorAll("button, input"), function (node) {
+      var stops = Array.prototype.filter.call(openDialog.root.querySelectorAll("button, input, .import-sum"), function (node) {
         return !node.disabled && node.offsetParent !== null;
       });
       if (!stops.length) return e.preventDefault();
@@ -421,8 +469,8 @@
 
   var confirmation = null;
 
-  // opts: title, desc, confirmLabel, onConfirm; optional items (list), and one of
-  // ack (tick a box first) or word (type it first). `safe` marks a harmless action.
+  // opts: title, desc, confirmLabel, onConfirm; optional onCancel, items (list), extra (a node that
+  // scrolls), and one of ack (tick a box first) or word (type it first). `safe` marks a harmless action.
   function confirmAction(opts) {
     mountDialogs();
     confirmation = opts;
@@ -435,6 +483,11 @@
     (opts.items || []).forEach(function (text) { list.appendChild(el("li", "", text)); });
     list.hidden = !list.childNodes.length;
 
+    $("modal-extra").replaceChildren();
+    if (opts.extra) $("modal-extra").appendChild(opts.extra);
+    $("modal-extra").hidden = !opts.extra;
+    $("modal").classList.toggle("wide", !!opts.extra);
+
     $("modal-check-row").hidden = !opts.ack;
     $("modal-ack").checked = false;
     $("modal-ack-label").textContent = opts.ack || "";
@@ -446,7 +499,12 @@
     $("modal-confirm").textContent = opts.confirmLabel;
     $("modal-confirm").className = "btn " + (opts.safe ? "primary" : "confirm");
     updateConfirmButton();
-    showDialog($("modal-backdrop"), $(opts.word ? "modal-type-input" : "modal-cancel"), hideDialog);
+    showDialog($("modal-backdrop"), $(opts.word ? "modal-type-input" : "modal-cancel"), cancelConfirm);
+  }
+
+  function cancelConfirm() {
+    hideDialog();
+    if (confirmation.onCancel) confirmation.onCancel();
   }
 
   function updateConfirmButton() {
@@ -460,12 +518,76 @@
     $("modal-ack").addEventListener("change", updateConfirmButton);
     $("modal-type-input").addEventListener("input", updateConfirmButton);
     onEnter($("modal-type-input"), function () { confirm.click(); });
-    onClick("modal-cancel", hideDialog);
+    onClick("modal-cancel", cancelConfirm);
     confirm.addEventListener("click", function () {
       hideDialog();
       confirmation.onConfirm();
     });
   }
+
+  // The name of a setting, as its row says it. The rows of a section that was not opened yet are in
+  // its template.
+  function nameOf(path) {
+    if (path === "adblock.tier") return MB.t("settings.adblock.listsGroup");
+    var found = null;
+    [document].concat(Array.prototype.map.call(document.querySelectorAll(".section template"), function (t) { return t.content; }))
+      .some(function (root) { return (found = root.querySelector('[data-switch="' + path + '"]')); });
+    return found ? MB.t(found.dataset.label) : path;
+  }
+
+  // A file with settings changes nothing until the person has seen what it would do.
+  handlers.importPreview = function (msg) {
+    function text(key) { return MB.t("settings.importPreview." + key); }
+    var sum = document.createDocumentFragment();
+
+    var counts = el("dl");
+    [["look", msg.look], ["use", msg.use], ["safety", msg.safety]].forEach(function (row) {
+      var line = el("div");
+      line.append(el("dt", "", text(row[0])), el("dd", "", row[1] ? MB.plural("settings.importPreview.changes", row[1]) : text("noChanges")));
+      counts.appendChild(line);
+    });
+    sum.append(el("h4", "", text("counts")), counts);
+
+    if (msg.notes.length || msg.weaker.length) {
+      var notes = el("dl");
+      msg.notes.forEach(function (note) {
+        var line = el("div");
+        var values = el("dd");
+        var none = text(note.what === "downloads" ? "systemFolder" : "none");
+        values.append(el("s", "", note.from || none), " ", el("span", "", note.to || none));
+        line.append(el("dt", "", text(note.what)), values);
+        notes.appendChild(line);
+      });
+      if (msg.weaker.length) {
+        var off = el("div");
+        off.append(el("dt", "", text("weaker")), el("dd", "", msg.weaker.map(nameOf).join(", ")));
+        notes.appendChild(off);
+      }
+      sum.append(el("h4", "", text("attention")), notes);
+    }
+
+    if (msg.scripts.length) {
+      var list = el("ul");
+      msg.scripts.forEach(function (rule) {
+        var kinds = [rule.js && "JavaScript", rule.css && "CSS", rule.here && text("here")].filter(Boolean).join(", ");
+        var line = el("li", "", (rule.name || rule.pattern) + (kinds ? " (" + kinds + ")" : ""));
+        line.appendChild(el("code", "", rule.pattern));
+        list.appendChild(line);
+      });
+      sum.append(el("h4", "", text("scripts")), el("p", "import-warning", text("scriptsWarning")), list);
+    }
+
+    function answer(accept) { MB.send({ cmd: "answerImport", number: msg.number, accept: accept }); }
+    confirmAction({
+      title: text(msg.whole ? "title" : "titleLook"),
+      desc: text("text"),
+      extra: sum,
+      confirmLabel: MB.t("settings.migration.importJson"),
+      safe: true,
+      onConfirm: function () { answer(true); },
+      onCancel: function () { answer(false); },
+    });
+  };
 
   var uninstalling = false;
 
@@ -506,7 +628,10 @@
   }
 
   handlers.uninstallResult = function (msg) {
-    if (!msg.ok && uninstalling) setUninstalling(false, MB.t("uninstall.error", { error: msg.error || "" }), true);
+    if (msg.ok || !uninstalling) return;
+    var key = msg.private ? "settings.privacy.privateNotice" : msg.errorKey;
+    var text = key ? MB.t(key) : MB.t("uninstall.error", { error: msg.error || "" });
+    setUninstalling(false, text, true);
   };
 
   // ------------------------------------------------------------------
@@ -529,7 +654,8 @@
     tablist.addEventListener("keydown", function (e) {
       var step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
       if (!step) return;
-      var next = tabs[(tabs.indexOf(document.activeElement) + step + tabs.length) % tabs.length];
+      var shown = tabs.filter(function (t) { return !t.hidden; });
+      var next = shown[(shown.indexOf(document.activeElement) + step + shown.length) % shown.length];
       next.focus();
       activate(next);
     });
@@ -584,68 +710,98 @@
   // 1. Appearance
   // ------------------------------------------------------------------
 
-  var THEMES = [
-    "default-dark", "oled-black", "graphite", "midnight", "nord-dark", "clean-light",
-    "catppuccin-mocha", "tokyo-night", "rose-pine", "warm-charcoal", "custom",
-  ];
-  var ACCENTS = {
-    blue: "#5e8bff",
-    violet: "#8b7bff",
-    purple: "#c678dd",
-    pink: "#ff6b8b",
-    amber: "#f5a524",
-    green: "#4cc38a",
-    teal: "#2ec4b6",
-    gray: "#9aa4b2",
-  };
   var DEFAULT_CUSTOM_THEME = {
     baseColor: "#0f1117",
     surfaceColor: "#181c26",
     accentColor: "#5e8bff",
     borderIntensity: "subtle",
+    contrast: "normal",
   };
-
-  // Miniature browser window, coloured per theme in pages.css.
-  var THEME_PREVIEW =
-    '<span class="tp-tabs"><span class="tp-dots"><i></i><i></i><i></i></span><span class="tp-tab"><span class="tp-tab-icon"></span>' +
-    '<span class="tp-tab-bar"></span><span class="tp-tab-x"></span></span><span class="tp-plus"></span></span>' +
-    '<span class="tp-nav"><span class="tp-arrows"><i></i><i></i></span><span class="tp-omni"></span>' +
-    '<span class="tp-tools"><i></i><i></i></span></span>';
+  var MAX_SAVED_THEMES = 30;
 
   SECTIONS.appearance = function () {
     var renderLanguage = bindLanguage($("language-select"));
     var renderZoom = bindRange("default-zoom", "defaultZoom", MB.percent);
     var renderMinSize = bindRange("web-font-min-size", "appearance.webFonts.minSize", function (v) { return v + " px"; });
 
-    // Theme cards
-    var cards = THEMES.map(function (id) {
-      var card = button("theme-card", null, function () { pickTheme(id); });
-      var preview = el("span", "theme-preview");
-      preview.dataset.themePreview = id;
-      preview.innerHTML = THEME_PREVIEW;
-      card.dataset.themeId = id;
-      card.setAttribute("role", "radio");
-      card.appendChild(preview);
-      card.appendChild(label("span", "theme-name", "settings.appearance.themes." + id));
-      $("theme-grid").appendChild(card);
-      return card;
+    // The whole customization in a file, and the way back to the first appearance.
+    function lookStatus(text, isError) {
+      setStatus($("look-status"), text, isError ? "error" : "ok");
+    }
+    onClick("look-export", function () { MB.send({ cmd: "exportCustomization" }); });
+    handlers.customizationExported = function (msg) {
+      if (msg.ok) lookStatus(MB.t("settings.migration.fileSaved", { path: msg.path || "" }));
+      else lookStatus(MB.t("settings.migration.exportFailed", { error: msg.error || "" }), true);
+    };
+    pickFile("look-import", "look-import-file", function (file) {
+      MB.readFile(file, function (text) {
+        MB.send({ cmd: "previewImport", json: text, whole: false });
+      }, function (error) { handlers.importFailed({ error: error }); });
+    });
+    handlers.customizationImported = function (msg) {
+      if (!msg.ok) lookStatus(MB.t("settings.customization.none"), true);
+      else if (msg.engine) lookStatus(MB.t("settings.customization.importedSearch", { engine: msg.engine }));
+      else lookStatus(MB.t("settings.customization.imported"));
+    };
+    onClick("look-restore", function () {
+      confirmAction({
+        title: MB.t("settings.customization.restoreTitle"),
+        desc: MB.t("settings.customization.restoreText"),
+        confirmLabel: MB.t("settings.customization.restoreConfirm"),
+        onConfirm: function () {
+          MB.send({ cmd: "resetAppearance" });
+          lookStatus(MB.t("settings.customization.restored"));
+        },
+      });
     });
 
-    function pickTheme(id) {
-      if (!config) return;
-      config.appearance.theme = id;
-      if (id === "clean-light") config.appearance.colorMode = "light";
-      else if (config.appearance.colorMode === "light") config.appearance.colorMode = "dark";
-      apply();
-      save();
+    // Theme cards: one list for each mode, and the person's own theme in both.
+    function themeGrid(host, place, ids) {
+      return ids.concat("custom").map(function (id) {
+        var card = button("theme-card", null, function () {
+          if (!config) return;
+          config.appearance[place] = id;
+          apply();
+          save();
+        });
+        var preview = el("span", "theme-preview");
+        preview.dataset.themePreview = id;
+        preview.innerHTML = MB.THEME_PREVIEW;
+        card.dataset.themeId = id;
+        card.setAttribute("role", "radio");
+        card.appendChild(preview);
+        card.appendChild(label("span", "theme-name", "settings.appearance.themes." + id));
+        host.appendChild(card);
+        return card;
+      });
+    }
+    var grids = {
+      theme: themeGrid($("dark-themes"), "theme", MB.THEMES.dark),
+      lightTheme: themeGrid($("light-themes"), "lightTheme", MB.THEMES.light),
+    };
+
+    function usesCustom() {
+      return resolvedTheme(config.appearance) === "custom";
+    }
+
+    // A colour typed as text, with or without the "#".
+    function bindHex(id, use) {
+      var input = $(id);
+      input.addEventListener("input", function () { setInvalid(input, false); });
+      input.addEventListener("change", function () {
+        var color = input.value.trim().toLowerCase().replace(/^#?/, "#");
+        if (/^#[0-9a-f]{3}$/.test(color)) color = color.replace(/[0-9a-f]/g, "$&$&");
+        setInvalid(input, !isHexColor(color));
+        if (config && isHexColor(color)) use(color);
+      });
     }
 
     // Accent
     var customAccent = $("custom-color");
-    var swatches = Object.keys(ACCENTS).map(function (name) {
-      var swatch = button("swatch", null, function () { setAccent(ACCENTS[name]); });
-      swatch.dataset.color = ACCENTS[name];
-      swatch.style.setProperty("--c", ACCENTS[name]);
+    var swatches = Object.keys(MB.ACCENTS).map(function (name) {
+      var swatch = button("swatch", null, function () { setAccent(MB.ACCENTS[name]); });
+      swatch.dataset.color = MB.ACCENTS[name];
+      swatch.style.setProperty("--c", MB.ACCENTS[name]);
       swatch.setAttribute("data-i18n-title", "settings.appearance.accents." + name);
       $("swatches").insertBefore(swatch, $("custom-color-wrap"));
       return swatch;
@@ -654,35 +810,48 @@
     function setAccent(color, delay) {
       if (!config) return;
       config.appearance.accentColor = color;
-      if (config.appearance.theme === "custom") config.appearance.customTheme.accentColor = color;
+      if (usesCustom()) config.appearance.customTheme.accentColor = color;
+      else config.appearance.accentFromTheme = false;
       apply();
       save(delay);
     }
     customAccent.addEventListener("input", function () { setAccent(customAccent.value.toLowerCase(), 250); });
+    bindHex("custom-color-hex", setAccent);
 
-    // Custom theme
+    // The person's own theme
     var colors = [
-      { key: "baseColor", input: $("ct-base") },
-      { key: "surfaceColor", input: $("ct-surface") },
-      { key: "accentColor", input: $("ct-accent") },
+      { key: "baseColor", input: $("ct-base"), preview: "--tp-bg" },
+      { key: "surfaceColor", input: $("ct-surface"), preview: "--tp-omni" },
+      { key: "accentColor", input: $("ct-accent"), preview: "--tp-accent" },
     ];
     colors.forEach(function (c) {
-      c.input.addEventListener("input", function () {
+      function use(color, delay) {
         if (!config) return;
-        config.appearance.customTheme[c.key] = c.input.value.toLowerCase();
-        if (c.key === "accentColor") config.appearance.accentColor = c.input.value.toLowerCase();
+        config.appearance.customTheme[c.key] = color;
         apply();
-        save(200);
-      });
+        save(delay);
+      }
+      c.input.addEventListener("input", function () { use(c.input.value.toLowerCase(), 200); });
+      bindHex(c.input.id + "-hex", use);
     });
 
     function useCustomTheme(theme) {
-      config.appearance.customTheme = theme;
-      config.appearance.accentColor = theme.accentColor;
-      config.appearance.borderIntensity = theme.borderIntensity;
+      config.appearance.customTheme = Object.assign({ name: "" }, DEFAULT_CUSTOM_THEME, theme);
       apply();
       save();
     }
+
+    // Any theme can be the start: its colours are those of its card.
+    var from = $("ct-from");
+    from.addEventListener("change", function () {
+      var card = $("custom-theme-card-wrap").parentNode.querySelector('[data-theme-preview="' + from.value + '"]');
+      from.value = "";
+      if (!config || !card) return;
+      var look = getComputedStyle(card);
+      var theme = {};
+      colors.forEach(function (c) { theme[c.key] = look.getPropertyValue(c.preview).trim().toLowerCase(); });
+      useCustomTheme(theme);
+    });
 
     onClick("ct-export", function () {
       if (!config) return;
@@ -702,20 +871,109 @@
           toast(MB.t("settings.customTheme.invalidFile"));
           return;
         }
-        config.appearance.theme = "custom";
-        config.appearance.colorMode = "dark";
         useCustomTheme({
+          name: typeof theme.name === "string" ? theme.name.trim().slice(0, 40) : "",
           baseColor: theme.baseColor.toLowerCase(),
           surfaceColor: theme.surfaceColor.toLowerCase(),
           accentColor: theme.accentColor.toLowerCase(),
-          borderIntensity: ["none", "subtle", "crisp"].indexOf(theme.borderIntensity) !== -1 ? theme.borderIntensity : "subtle",
+          borderIntensity: ["none", "subtle", "crisp", "strong"].indexOf(theme.borderIntensity) !== -1 ? theme.borderIntensity : "subtle",
+          contrast: ["low", "normal", "high"].indexOf(theme.contrast) !== -1 ? theme.contrast : "normal",
         });
       }, toast);
     });
 
     onClick("ct-reset", function () {
-      if (config) useCustomTheme(Object.assign({}, DEFAULT_CUSTOM_THEME));
+      if (config) useCustomTheme({});
     });
+
+    // Themes kept under a name. Saving under a name that exists replaces that theme.
+    var themeName = $("ct-name");
+    var renaming = null;
+
+    function savedAt(name) {
+      return config.appearance.savedThemes.findIndex(function (t) { return t.name.toLowerCase() === name.toLowerCase(); });
+    }
+
+    function keepTheme() {
+      if (!config) return;
+      var saved = config.appearance.savedThemes;
+      var name = themeName.value.trim();
+      var at = savedAt(name);
+      setInvalid(themeName, !name);
+      if (!name) return themeName.focus();
+      if (at === -1 && saved.length >= MAX_SAVED_THEMES) return toast(MB.t("settings.customTheme.tooMany", { count: MAX_SAVED_THEMES }));
+      config.appearance.customTheme.name = name;
+      saved.splice(at === -1 ? saved.length : at, at === -1 ? 0 : 1, Object.assign({}, config.appearance.customTheme));
+      renderSaved();
+      save();
+    }
+    onClick("ct-save", keepTheme);
+    onEnter(themeName, keepTheme);
+    themeName.addEventListener("input", function () { setInvalid(themeName, false); });
+
+    function renameTheme(theme, name) {
+      renaming = null;
+      var at = savedAt(name);
+      if (name && (at === -1 || config.appearance.savedThemes[at] === theme)) {
+        if (config.appearance.customTheme.name === theme.name) config.appearance.customTheme.name = name;
+        theme.name = name;
+        save();
+      } else if (name) {
+        toast(MB.t("settings.customTheme.nameTaken"));
+      }
+      renderSaved();
+    }
+
+    function removeTheme(theme) {
+      config.appearance.savedThemes = config.appearance.savedThemes.filter(function (t) { return t !== theme; });
+      renderSaved();
+      save();
+    }
+
+    function renderSaved() {
+      var a = config.appearance;
+      var list = $("ct-saved");
+      list.textContent = "";
+      list.hidden = !a.savedThemes.length;
+      a.savedThemes.forEach(function (theme) {
+        var row = el("div", "saved-theme");
+        if (renaming === theme.name) {
+          var input = el("input", "field");
+          input.maxLength = 40;
+          input.value = theme.name;
+          onEnter(input, function () { renameTheme(theme, input.value.trim()); });
+          input.addEventListener("keydown", function (e) { if (e.key === "Escape") renameTheme(theme, ""); });
+          row.appendChild(input);
+          row.appendChild(button("btn", MB.t("newtab.save"), function () { renameTheme(theme, input.value.trim()); }));
+          list.appendChild(row);
+          input.focus();
+          input.select();
+          return;
+        }
+        var use = button("saved-theme-name", null, function () { useCustomTheme(theme); });
+        use.setAttribute("aria-pressed", String(a.customTheme.name === theme.name));
+        colors.forEach(function (c) {
+          var dot = el("i");
+          dot.style.background = theme[c.key];
+          use.appendChild(dot);
+        });
+        use.appendChild(el("span", "", theme.name));
+        row.appendChild(use);
+        row.appendChild(iconButton("edit", "settings.customTheme.rename", function () {
+          renaming = theme.name;
+          renderSaved();
+        }));
+        row.appendChild(iconButton("remove", "newtab.remove", function () { removeTheme(theme); }));
+        list.appendChild(row);
+      });
+      if (document.activeElement !== themeName) themeName.value = a.customTheme.name || "";
+    }
+
+    // The accent and the kind of theme change which rows matter.
+    AFTER_CHANGE["appearance.accentFromTheme"] = AFTER_CHANGE["appearance.colorMode"] = function () {
+      applyLocalAppearance();
+      renderTheme();
+    };
 
     function apply() {
       applyLocalAppearance();
@@ -725,30 +983,39 @@
 
     function renderTheme() {
       var a = config.appearance;
-      var custom = a.theme === "custom";
-      cards.forEach(function (card) {
-        var on = card.dataset.themeId === a.theme;
-        card.classList.toggle("selected", on);
-        card.setAttribute("aria-checked", on ? "true" : "false");
+      var custom = usesCustom();
+      $("dark-theme-row").hidden = a.colorMode === "light";
+      $("light-theme-row").hidden = a.colorMode === "dark";
+      Object.keys(grids).forEach(function (place) {
+        grids[place].forEach(function (card) {
+          var on = card.dataset.themeId === a[place];
+          card.classList.toggle("selected", on);
+          card.setAttribute("aria-checked", on ? "true" : "false");
+        });
       });
 
+      var accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim().toLowerCase();
+      var chosen = custom || !a.accentFromTheme;
       var preset = false;
       swatches.forEach(function (swatch) {
-        var on = swatch.dataset.color === a.accentColor.toLowerCase();
+        var on = chosen && swatch.dataset.color === accent;
         preset = preset || on;
         swatch.classList.toggle("selected", on);
         swatch.setAttribute("aria-pressed", on ? "true" : "false");
       });
-      $("custom-color-wrap").classList.toggle("selected", !preset);
-      customAccent.value = a.accentColor;
+      $("accent-theme-row").hidden = custom;
+      $("custom-color-wrap").classList.toggle("selected", chosen && !preset);
+      customAccent.value = accent;
+      if (document.activeElement !== $("custom-color-hex")) $("custom-color-hex").value = accent;
 
       $("custom-theme-card-wrap").hidden = !custom;
       $("border-row").hidden = custom; // the custom theme has its own border setting
       if (!custom) return;
       colors.forEach(function (c) {
         var value = isHexColor(a.customTheme[c.key]) ? a.customTheme[c.key].toLowerCase() : DEFAULT_CUSTOM_THEME[c.key];
+        var hex = $(c.input.id + "-hex");
         c.input.value = value;
-        $(c.input.id + "-hex").textContent = value;
+        if (document.activeElement !== hex) hex.value = value;
       });
       // MB.applyAppearance picks light or dark text from the base colour.
       var ink = document.documentElement.dataset.polarity === "light" ? "#14171f" : "#eef1f6";
@@ -757,6 +1024,20 @@
         ratio: ratio.toFixed(1),
       }));
       $("ct-contrast").classList.toggle("low", ratio < 4.5);
+      renderSaved();
+    }
+
+    function renderFrom() {
+      if (from.dataset.language === MB.meta.language) return; // it may be open
+      from.dataset.language = MB.meta.language;
+      from.textContent = "";
+      ["", "dark", "light"].forEach(function (kind) {
+        (kind ? MB.THEMES[kind] : [""]).forEach(function (id) {
+          var option = el("option", "", MB.t(id ? "settings.appearance.themes." + id : "settings.customTheme.choose"));
+          option.value = id;
+          from.appendChild(option);
+        });
+      });
     }
 
     return {
@@ -764,25 +1045,34 @@
         renderLanguage();
         renderZoom();
         renderMinSize();
+        renderFrom();
         renderTheme();
       },
     };
   };
 
   // ------------------------------------------------------------------
-  // 2. Toolbar & tabs
+  // 2. Layout & toolbar
   // ------------------------------------------------------------------
 
+  // In the order they have on the screen.
   var TOOLBAR_BUTTONS = {
     backForward: "btnBackForward",
     reload: "btnReload",
     home: "btnHome",
+    zoom: "btnZoom",
+    shield: "btnShield",
+    star: "btnStar",
+    sidebar: "btnSidebar",
+    tabCount: "btnTabCount",
     tabSearch: "tabSearchBtn",
+    bookmarks: "btnBookmarks",
+    splitView: "btnSplitView",
+    capture: "btnCapture",
+    timeMachine: "btnTimeMachine",
     downloads: "btnDownloads",
     privateWindow: "btnPrivate",
     stats: "btnStats",
-    shield: "btnShield",
-    star: "btnStar",
     sleepIndicator: "btnSleep",
     energyIndicator: "energyIndicatorBtn",
   };
@@ -797,61 +1087,108 @@
       row.appendChild(label("span", "", "settings.appearance." + TOOLBAR_BUTTONS[name]));
       $("toolbar-buttons").appendChild(row);
     });
-    return { render: function () {} };
+
+    var renderWidth = bindRange("sidebar-width", "appearance.sidebarWidth", function (px) { return px + " px"; });
+    var home = $("home-page");
+    var ownPage = MB.meta.scheme + "://newtab";
+    home.addEventListener("input", function () { setInvalid(home, false); });
+    home.addEventListener("change", function () {
+      if (!config) return;
+      var url = home.value.trim() ? normalizeStartupUrl(home.value) : ownPage;
+      setInvalid(home, !url);
+      if (!url || url === config.homePage) return;
+      config.homePage = url;
+      save();
+    });
+    return {
+      render: function () {
+        renderWidth();
+        if (document.activeElement !== home) home.value = config.homePage === ownPage ? "" : config.homePage;
+      },
+    };
   };
 
   // ------------------------------------------------------------------
   // 3. New Tab page, with a miniature that mirrors every option
   // ------------------------------------------------------------------
 
-  var NEW_TAB_PRESETS = {
-    minimal: { backgroundMode: "solid", showClock: false, showGreeting: false, showSearch: true, showNotes: false, linksColumns: 4 },
-    focus: { backgroundMode: "gradient", showClock: true, showGreeting: true, showSearch: true, showNotes: false, linksColumns: 4 },
-    dashboard: { showClock: true, showGreeting: true, showSearch: true, showNotes: true, linksColumns: 6 },
-  };
-  var MAX_WALLPAPER_BYTES = 2800000;
   var LINK_ICONS = { "wikipedia.org": "wikipedia", "github.com": "github", "youtube.com": "youtube", "news.ycombinator.com": "hackernews" };
 
   SECTIONS.newtab = function () {
+    var root = $("newtab");
     var stage = $("nt-preview-stage");
+    var backdropEl = $("nt-pv-bg");
+    var backdrop = "";
     var greeting = $("nt-greeting-text");
+    var address = $("nt-address");
     var clockTimer = null;
     var renderedLinks = "";
-    var renderDim = bindRange("nt-image-dim", "newTab.imageDim", MB.percent, renderPreview);
+    var renderRanges = [
+      bindRange("nt-image-dim", "newTab.imageDim", MB.percent, renderPreview),
+      bindRange("nt-image-blur", "newTab.imageBlur", function (v) { return MB.percent(Math.round(v * 2.5)); }),
+      bindRange("nt-image-position", "newTab.imagePosition", MB.percent, renderPreview),
+    ];
 
-    Object.keys(NEW_TAB_PRESETS).forEach(function (name) {
-      onClick("nt-preset-" + name, function () {
+    var presets = MB.newTab.PRESETS.map(function (name) {
+      var card = button("preset-card", null, function () {
         if (!config) return;
-        Object.assign(config.newTab, NEW_TAB_PRESETS[name]);
-        renderControls($("newtab"));
+        Object.assign(config.newTab, MB.newTab.start(config.newTab, name));
+        renderControls(root);
         render();
         save();
       });
+      card.innerHTML = MB.newTab.presetCard(name, true);
+      $("nt-presets").appendChild(card);
+      return function () {
+        var on = MB.newTab.follows(config.newTab, name);
+        card.classList.toggle("selected", on);
+        card.setAttribute("aria-pressed", String(on));
+      };
+    });
+    MB.applyI18n($("nt-presets"));
+
+    address.addEventListener("change", function () {
+      if (!config) return;
+      var url = normalizeStartupUrl(address.value);
+      setInvalid(address, !url);
+      if (!url) return;
+      config.newTab.customUrl = url;
+      render();
+      save();
     });
 
-    var gradients = [0, 1, 2, 3].map(function (n) {
-      var swatch = button("gradient-swatch", null, function () {
-        if (!config) return;
-        config.newTab.gradientPreset = n;
-        render();
-        save();
+    // One button for each background of a kind; `pref` keeps the one that is chosen.
+    function choices(box, pref, values, dress) {
+      return values.map(function (value) {
+        var swatch = button("backdrop-swatch", null, function () {
+          if (!config) return;
+          config.newTab[pref] = value;
+          render();
+          save();
+        });
+        swatch.setAttribute("role", "radio");
+        dress(swatch, value);
+        box.appendChild(swatch);
+        return function () {
+          var on = config.newTab[pref] === value;
+          swatch.classList.toggle("selected", on);
+          swatch.setAttribute("aria-checked", String(on));
+        };
       });
+    }
+    var renderChoices = choices($("nt-gradients"), "gradientPreset", [0, 1, 2, 3], function (swatch, n) {
       swatch.dataset.grad = String(n);
-      swatch.setAttribute("role", "radio");
       swatch.setAttribute("aria-label", String(n + 1));
-      $("nt-gradient-grid").appendChild(swatch);
-      return swatch;
-    });
+    }).concat(choices($("nt-patterns"), "pattern", MB.newTab.PATTERNS, function (swatch, name) {
+      swatch.innerHTML = MB.newTab.pattern(name);
+      swatch.setAttribute("data-i18n-title", "newtab.pattern" + name[0].toUpperCase() + name.slice(1));
+    }));
+    MB.applyI18n($("nt-patterns"));
 
     pickFile("nt-upload-image", "nt-image-file", function (file) {
-      if (file.type.indexOf("image/") !== 0) return;
-      if (file.size > MAX_WALLPAPER_BYTES) {
-        toast(MB.t("settings.newtab.pictureTooLarge"));
-        return;
-      }
-      var reader = new FileReader();
-      reader.onload = function () { MB.send({ cmd: "setNewTabWallpaper", dataUrl: reader.result }); };
-      reader.readAsDataURL(file);
+      MB.newTab.picture(file).then(function (url) {
+        MB.send({ cmd: "setNewTabWallpaper", dataUrl: url });
+      }, function () { toast(MB.t("newtab.pictureFailed")); });
     });
     onClick("nt-clear-image", function () { MB.send({ cmd: "clearNewTabWallpaper" }); });
     onClick("nt-open-newtab", function () { MB.send({ cmd: "newTab" }); });
@@ -863,14 +1200,9 @@
       save(350);
     });
 
+    // The picture itself comes with the next state.
     handlers.wallpaperResult = function (msg) {
-      if (!msg.ok) return;
-      state.wallpaperUrl = msg.wallpaperUrl || null;
-      config.newTab.hasWallpaper = !!state.wallpaperUrl;
-      if (state.wallpaperUrl) config.newTab.backgroundMode = "image";
-      renderControls($("newtab"));
-      render();
-      toast(MB.t("settings.saved"));
+      toast(MB.t(msg.ok ? "settings.saved" : "newtab.pictureFailed"));
     };
 
     function renderClock() {
@@ -880,7 +1212,12 @@
       setText($("nt-pv-clock"), new Intl.DateTimeFormat(MB.meta.language || undefined, {
         hour: nt.clock24h ? "2-digit" : "numeric",
         minute: "2-digit",
+        second: nt.clockSeconds ? "2-digit" : undefined,
         hourCycle: nt.clock24h ? "h23" : "h12",
+      }).format(now));
+      $("nt-pv-date").hidden = !(nt.showClock && nt.showDate);
+      setText($("nt-pv-date"), new Intl.DateTimeFormat(MB.meta.language || undefined, {
+        weekday: "long", day: "numeric", month: "long",
       }).format(now));
       var hour = now.getHours();
       var hello = MB.t(hour < 12 ? "newtab.greetingMorning" : hour < 18 ? "newtab.greetingAfternoon" : "newtab.greetingEvening");
@@ -910,20 +1247,21 @@
     }
 
     function renderLinks() {
-      // Two rows at most. Four links and the "add" tile share one row of five.
-      var all = config.quickLinks || [];
-      var columns = config.newTab.linksColumns === 4 && all.length === 4 ? 5 : config.newTab.linksColumns;
-      var links = all.slice(0, columns * 2 - 1);
-      var grid = $("nt-pv-links");
-      grid.style.setProperty("--cols", String(columns));
-      $("nt-pv-shortcuts").dataset.cols = String(columns);
-      $("nt-pv-shortcuts").dataset.shape = config.newTab.linksShape;
-      var key = JSON.stringify([links, MB.meta.language]);
+      var nt = config.newTab;
+      // Two rows at most.
+      var links = (config.quickLinks || []).slice(0, nt.linksColumns * 2);
+      var box = $("nt-pv-shortcuts");
+      box.hidden = !nt.showLinks;
+      box.dataset.cols = String(nt.linksColumns);
+      box.dataset.shape = nt.linksShape;
+      box.dataset.size = nt.linksSize;
+      var key = JSON.stringify(links);
       if (key === renderedLinks) return;
       renderedLinks = key;
+      var grid = $("nt-pv-links");
       grid.textContent = "";
       links.forEach(function (link) {
-        var known = LINK_ICONS[MB.hostOf(link.url)];
+        var known = !link.color && LINK_ICONS[MB.hostOf(link.url)];
         var mark;
         if (known) {
           mark = el("img");
@@ -933,23 +1271,44 @@
           mark = el("span", "nt-pv-mono", MB.monogram(link.title, link.url));
           mark.style.setProperty("--hue", String(MB.hueFor(MB.hostOf(link.url) || link.title || "")));
         }
-        grid.appendChild(previewLink(link.title, mark));
+        var tile = previewLink(link.title, mark);
+        if (link.color) {
+          tile.firstChild.style.background = link.color;
+          tile.firstChild.style.color = MB.contrastRatio(link.color, "#ffffff") >= 3 ? "#ffffff" : "#14171d";
+        }
+        grid.appendChild(tile);
       });
-      grid.appendChild(previewLink(MB.t("newtab.addLink"), el("span", "", "+")));
+    }
+
+    function renderBackdrop() {
+      var nt = config.newTab;
+      var url = nt.backgroundMode === "image" && nt.hasWallpaper && state.wallpaperUrl;
+      var mode = nt.page !== "own" || (nt.backgroundMode === "image" && !url) ? "solid" : nt.backgroundMode;
+      stage.dataset.bg = mode;
+      backdropEl.dataset.grad = String(clamp(nt.gradientPreset, 0, 3));
+      backdropEl.style.backgroundSize = nt.imageFit;
+      var at = nt.imageFit === "contain" ? "50%" : nt.imagePosition + "%";
+      backdropEl.style.backgroundPosition = at + " " + at;
+      $("nt-pv-dim").style.opacity = mode === "image" ? String(clamp(nt.imageDim, 0, 85) / 100) : "0";
+      var wanted = mode + (mode === "pattern" ? nt.pattern : mode === "image" ? url : "");
+      if (wanted === backdrop) return;
+      backdrop = wanted;
+      backdropEl.innerHTML = mode === "pattern" ? MB.newTab.pattern(nt.pattern, stage.clientWidth / 900) : "";
+      backdropEl.style.backgroundImage = mode === "image" ? 'url("' + url.replace(/"/g, "") + '")' : "";
     }
 
     function renderPreview() {
       var nt = config.newTab;
-      var image = nt.backgroundMode === "image" && nt.hasWallpaper && state.wallpaperUrl;
-      stage.dataset.bg = nt.backgroundMode === "gradient" ? "gradient" : image ? "image" : "solid";
-      $("nt-pv-bg").dataset.grad = String(clamp(nt.gradientPreset, 0, 3));
-      $("nt-pv-bg").style.backgroundImage = image ? 'url("' + state.wallpaperUrl.replace(/"/g, "") + '")' : "";
-      $("nt-pv-dim").style.opacity = image ? String(clamp(nt.imageDim, 0, 85) / 100) : "0";
+      renderBackdrop();
+      $("nt-pv-page").hidden = nt.page !== "own";
       // The page shows its name only when there is no clock or greeting.
-      $("nt-pv-brand").hidden = nt.showClock || nt.showGreeting;
+      $("nt-pv-brand").hidden = nt.showClock || nt.showGreeting || !nt.showBrand;
       setText($("nt-pv-wordmark"), MB.meta.appName || "");
       $("nt-pv-search").hidden = !nt.showSearch;
+      $("nt-pv-summary").hidden = !nt.showSummary;
+      setText($("nt-pv-summary"), MB.plural("newtab.summaryBlocked", state.stats ? state.stats.blocked || 0 : 0));
       $("nt-pv-notes").hidden = !nt.showNotes;
+      $("nt-pv-note").hidden = nt.notesCollapsed;
       renderClock();
       renderLinks();
       syncClock();
@@ -957,16 +1316,15 @@
 
     function render() {
       var nt = config.newTab;
+      $("nt-address-row").hidden = nt.page !== "address";
+      if (document.activeElement !== address) address.value = nt.customUrl;
       $("nt-gradient-row").hidden = nt.backgroundMode !== "gradient";
-      $("nt-image-row").hidden = nt.backgroundMode !== "image";
-      $("nt-dim-row").hidden = nt.backgroundMode !== "image";
+      $("nt-pattern-row").hidden = nt.backgroundMode !== "pattern";
+      root.querySelectorAll(".nt-image").forEach(function (row) { row.hidden = nt.backgroundMode !== "image"; });
       $("nt-clear-image").hidden = !nt.hasWallpaper;
-      gradients.forEach(function (swatch, n) {
-        swatch.classList.toggle("selected", n === nt.gradientPreset);
-        swatch.setAttribute("aria-checked", n === nt.gradientPreset ? "true" : "false");
-      });
-      renderDim();
+      renderChoices.concat(renderRanges, presets).forEach(function (each) { each(); });
       if (document.activeElement !== greeting) greeting.value = nt.greetingText || "";
+      renderDependencies(root);
       renderPreview();
     }
 
@@ -974,7 +1332,330 @@
   };
 
   // ------------------------------------------------------------------
-  // 4. On startup
+  // 4. Tabs & browsing
+  // ------------------------------------------------------------------
+
+  SECTIONS.tabs = function () {
+    return { render: function () {} };
+  };
+
+  // ------------------------------------------------------------------
+  // 5. Search & shortcuts
+  // ------------------------------------------------------------------
+
+  // One click adds them: name, keyword, address. `{lang}`: the language of the interface.
+  var READY_ENGINES = [
+    ["YouTube", "yt", "https://www.youtube.com/results?search_query=%s"],
+    ["GitHub", "gh", "https://github.com/search?q=%s"],
+    ["Wikipedia", "w", "https://{lang}.wikipedia.org/w/index.php?search=%s"],
+    ["Google", "g", "https://www.google.com/search?q=%s"],
+    ["Google Maps", "maps", "https://www.google.com/maps/search/%s"],
+    ["Reddit", "r", "https://www.reddit.com/search/?q=%s"],
+    ["Stack Overflow", "so", "https://stackoverflow.com/search?q=%s"],
+    ["MDN", "mdn", "https://developer.mozilla.org/search?q=%s"],
+  ];
+
+  SECTIONS.engines = function () {
+    var select = $("engine");
+    var editor = $("engine-editor");
+    var nameInput = $("engine-name");
+    var keywordInput = $("engine-keyword");
+    var urlInput = $("engine-url");
+    var editing = null; // the engine being edited; null for a new one
+
+    function answersAll(engine) {
+      return config.search.engine === "custom" && config.search.customUrl === engine.url;
+    }
+
+    function keep() {
+      render();
+      save();
+    }
+
+    select.addEventListener("change", function () {
+      if (!config) return;
+      var own = config.search.engines[select.value];
+      config.search.engine = own ? "custom" : select.value;
+      if (own) config.search.customUrl = own.url;
+      save();
+    });
+
+    function say(problem) {
+      $("engine-hint").classList.toggle("error", !!problem);
+      setText($("engine-hint"), problem || MB.t("settings.engines.urlHint"));
+    }
+
+    function openEditor(engine) {
+      editing = engine;
+      nameInput.value = engine ? engine.name : "";
+      keywordInput.value = engine ? engine.keyword : "";
+      urlInput.value = engine ? engine.url : "";
+      [keywordInput, urlInput].forEach(function (input) { setInvalid(input, false); });
+      say("");
+      editor.hidden = false;
+      nameInput.focus();
+    }
+
+    function closeEditor() {
+      editing = null;
+      editor.hidden = true;
+    }
+
+    // Marks the field, says what is wrong and stops the save.
+    function refuse(input, text) {
+      setInvalid(input, true);
+      say(text);
+      input.focus();
+    }
+
+    function saveEngine() {
+      if (!config) return;
+      var url = urlInput.value.trim();
+      if (url && !/^[a-z][a-z0-9+.-]*:/i.test(url)) url = "https://" + url;
+      var keyword = keywordInput.value.trim().toLowerCase();
+      var holder = keyword && config.search.engines.filter(function (e) { return e !== editing && e.keyword === keyword; })[0];
+      [keywordInput, urlInput].forEach(function (input) { setInvalid(input, false); });
+      if (/\s/.test(keyword)) return refuse(keywordInput, MB.t("settings.engines.keywordSpaces"));
+      if (holder) return refuse(keywordInput, MB.t("settings.engines.keywordTaken", { name: holder.name }));
+      if (!/^https?:\/\/[^\s/?#%]+[/?#]\S*%s/i.test(url)) return refuse(urlInput, MB.t("settings.engines.urlInvalid"));
+
+      var engine = { name: nameInput.value.trim() || MB.hostOf(url), keyword: keyword, url: url };
+      var at = config.search.engines.indexOf(editing);
+      if (at === -1) {
+        config.search.engines.push(engine);
+      } else {
+        if (answersAll(editing)) config.search.customUrl = url;
+        config.search.engines[at] = engine;
+      }
+      closeEditor();
+      keep();
+    }
+
+    function removeEngine(engine) {
+      confirmAction({
+        title: MB.t("modal.deleteItemTitle", { name: engine.name }),
+        confirmLabel: MB.t("modal.delete"),
+        onConfirm: function () {
+          if (answersAll(engine)) config.search.engine = "duckDuckGo";
+          config.search.engines = config.search.engines.filter(function (e) { return e.url !== engine.url || e.keyword !== engine.keyword; });
+          closeEditor();
+          keep();
+        },
+      });
+    }
+
+    function buildRow(engine) {
+      var row = el("div", "setting");
+      var text = el("div", "text");
+      var name = el("div", "label", engine.name);
+      if (engine.keyword) name.appendChild(el("kbd", "keyword", engine.keyword));
+      text.appendChild(name);
+      text.appendChild(el("div", "hint code", engine.url));
+      var tools = el("div", "row-tools");
+      tools.appendChild(iconButton("edit", "settings.scripts.edit", function () { openEditor(engine); }));
+      tools.appendChild(iconButton("remove", "settings.scripts.delete", function () { removeEngine(engine); }));
+      row.appendChild(text);
+      row.appendChild(tools);
+      return row;
+    }
+
+    function render() {
+      var engines = config.search.engines;
+      select.querySelectorAll(".own").forEach(function (option) { option.remove(); });
+      engines.forEach(function (engine, i) {
+        var option = el("option", "own", engine.name);
+        option.value = String(i);
+        select.appendChild(option);
+      });
+      var own = engines.findIndex(answersAll);
+      select.value = own === -1 ? config.search.engine : String(own);
+
+      var list = $("engine-list");
+      list.replaceChildren.apply(list, engines.map(buildRow));
+      if (!engines.length) list.appendChild(el("p", "empty", MB.t("settings.engines.empty")));
+
+      var ready = $("engine-ready-list");
+      ready.textContent = "";
+      READY_ENGINES.forEach(function (r) {
+        var engine = { name: r[0], keyword: r[1], url: r[2].replace("{lang}", MB.meta.language.split("-")[0]) };
+        if (engines.some(function (e) { return e.url === engine.url; })) return;
+        // The person may use its keyword for something else.
+        if (engines.some(function (e) { return e.keyword === engine.keyword; })) engine.keyword = "";
+        ready.appendChild(button("btn", engine.name, function () {
+          config.search.engines.push(engine);
+          keep();
+        }));
+      });
+      $("engines-ready").hidden = !ready.children.length;
+    }
+
+    onClick("engine-add", function () { openEditor(null); });
+    onClick("engine-cancel", closeEditor);
+    onClick("engine-save", saveEngine);
+    [nameInput, keywordInput, urlInput].forEach(function (input) {
+      onEnter(input, saveEngine);
+      input.addEventListener("input", function () {
+        setInvalid(input, false);
+        say("");
+      });
+    });
+
+    var shortcuts = shortcutList();
+    return {
+      render: function () {
+        render();
+        shortcuts.render();
+      },
+      hide: shortcuts.stop,
+    };
+  };
+
+  // The keys of each command. Rust sees them before this page does: while a button waits, it says
+  // which ones were pressed.
+  function shortcutList() {
+    var rows = {};
+    var waiting = null; // the command that gets the next keys
+
+    function nameOf(id) {
+      return rows[/^tab-\d$/.test(id) ? "tab-1" : id].name.textContent;
+    }
+
+    // Under the name of the command.
+    function say(row, text, isProblem) {
+      row.hint.hidden = !text;
+      row.hint.classList.toggle("error", !!isProblem);
+      setText(row.hint, text);
+    }
+
+    function wait(id) {
+      stop();
+      waiting = id;
+      MB.send({ cmd: "recordShortcut", on: true });
+      var row = rows[id];
+      setText(row.button, MB.t("settings.shortcuts.press"));
+      row.button.classList.add("waiting");
+      say(row, MB.t("settings.shortcuts.cancelHint"));
+    }
+
+    function stop() {
+      if (!waiting) return;
+      var id = waiting;
+      waiting = null;
+      MB.send({ cmd: "recordShortcut", on: false });
+      renderRow(id);
+    }
+
+    function change(id, keys) {
+      var changes = config.shortcuts;
+      Object.keys(changes).forEach(function (other) {
+        if (keys && changes[other] === keys) delete changes[other];
+      });
+      if (keys === state.shortcuts[id].usual) delete changes[id];
+      else changes[id] = keys;
+      save();
+    }
+
+    function give(id, keys, label) {
+      var holder = Object.keys(state.shortcuts).filter(function (other) {
+        return other !== id && state.shortcuts[other].keys.indexOf(keys) !== -1;
+      })[0];
+      if (!holder) return change(id, keys);
+      confirmAction({
+        safe: true,
+        title: MB.t("settings.shortcuts.takenTitle", { keys: label }),
+        desc: MB.t("settings.shortcuts.takenText", { command: nameOf(holder), other: nameOf(id) }),
+        confirmLabel: MB.t("settings.shortcuts.take"),
+        onConfirm: function () { change(id, keys); },
+      });
+    }
+
+    handlers.shortcutRecorded = function (msg) {
+      if (!waiting) return MB.send({ cmd: "recordShortcut", on: false });
+      if (msg.problem) return say(rows[waiting], MB.t("settings.shortcuts.refused"), true);
+      var id = waiting;
+      stop();
+      if (msg.keys !== state.shortcuts[id].keys[0]) give(id, msg.keys, msg.label);
+    };
+
+    // What Rust leaves to the page: Escape, and keys that no command can have.
+    function onKey(e) {
+      if (waiting !== this.closest("[data-command]").dataset.command) return;
+      var held = e.ctrlKey || e.metaKey || e.altKey;
+      if (e.key === "Tab" && !held) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") stop();
+      else if (!/^(Control|Shift|Alt|AltGraph|Meta)$/.test(e.key)) {
+        say(rows[waiting], MB.t(held ? "settings.shortcuts.refused" : "settings.shortcuts.writes"), true);
+      }
+    }
+
+    document.querySelectorAll("#shortcut-list [data-command]").forEach(function (node) {
+      var id = node.dataset.command;
+      var text = node.querySelector(".text");
+      var row = rows[id] = { name: text.querySelector(".label"), hint: el("div", "hint") };
+      text.appendChild(row.hint);
+      if (id === "tab-1") {
+        row.fixed = node.appendChild(el("div", "keys fixed"));
+        return;
+      }
+      var tools = node.appendChild(el("div", "row-tools"));
+      row.restore = iconButton("restore", "settings.shortcuts.restore", function () {
+        give(id, state.shortcuts[id].usual, state.shortcuts[id].usualLabel);
+      });
+      row.remove = iconButton("remove", "settings.shortcuts.remove", function () { change(id, ""); });
+      row.button = button("btn keys", "", function () { if (waiting !== id) wait(id); });
+      row.button.setAttribute("aria-labelledby", row.name.id + " keys-" + id);
+      row.button.id = "keys-" + id;
+      row.button.addEventListener("keydown", onKey);
+      row.button.addEventListener("blur", stop);
+      [row.restore, row.remove, row.button].forEach(function (b) { tools.appendChild(b); });
+    });
+
+    function renderRow(id) {
+      var row = rows[id];
+      var now = state.shortcuts[id];
+      if (row.fixed) {
+        var labels = [];
+        for (var n = 1; n <= 8; n++) labels.push(state.shortcuts["tab-" + n].labels[0]);
+        var all = labels.every(Boolean);
+        return setText(row.fixed, all ? labels[0] + " … " + labels[7] : labels.filter(Boolean).join(", "));
+      }
+      if (waiting === id) return;
+      setText(row.button, now.labels[0] || MB.t("settings.shortcuts.set"));
+      row.button.classList.remove("waiting");
+      row.button.classList.toggle("ghost", !now.labels.length);
+      say(row, now.labels.length > 1 ? MB.t("settings.shortcuts.also", { keys: now.labels[1] }) : "");
+      row.remove.hidden = !now.keys.length;
+      row.restore.hidden = !now.usual || now.keys[0] === now.usual;
+      row.restore.title = MB.t("settings.shortcuts.restore", { keys: now.usualLabel });
+      row.restore.setAttribute("aria-label", row.restore.title);
+    }
+
+    onClick("shortcuts-restore", function () {
+      confirmAction({
+        safe: true,
+        title: MB.t("settings.shortcuts.restoreAll"),
+        desc: MB.t("settings.shortcuts.restoreAllText"),
+        confirmLabel: MB.t("settings.shortcuts.restoreAll"),
+        onConfirm: function () {
+          config.shortcuts = {};
+          save();
+        },
+      });
+    });
+
+    return {
+      stop: stop,
+      render: function () {
+        Object.keys(rows).forEach(renderRow);
+        $("shortcuts-restore").disabled = !Object.keys(config.shortcuts).length;
+      },
+    };
+  }
+
+  // ------------------------------------------------------------------
+  // 6. On startup
   // ------------------------------------------------------------------
 
   function normalizeStartupUrl(raw) {
@@ -1070,7 +1751,7 @@
   };
 
   // ------------------------------------------------------------------
-  // 5. Performance & memory
+  // 7. Performance & memory
   // ------------------------------------------------------------------
 
   var ENERGY_MODES = {
@@ -1137,7 +1818,7 @@
   };
 
   // ------------------------------------------------------------------
-  // 6. Search & privacy
+  // 8. Privacy & security
   // ------------------------------------------------------------------
 
   // [Standard, Strict] value of every protection the level controls.
@@ -1147,6 +1828,7 @@
     blockWebgl: [false, true],
     blockWebgpu: [false, true],
     webrtcIpProtection: [true, true],
+    webrtcRelayOnly: [false, true],
     blockHardwareSensors: [false, true],
     blockBeaconPing: [true, true],
     clipboardPermissionsGuard: [false, true],
@@ -1180,54 +1862,9 @@
   };
 
   SECTIONS.privacy = function () {
-    var engine = $("engine");
-    var customUrl = $("custom-url");
     var rules = $("adblock-custom-rules");
-    var urlError = false;
     var clearError = false;
-    var listStatus = ""; // "" | updating | updated | upToDate | updateError
-
-    // Search engine
-    function isSearchTemplate(url) {
-      return /^https?:\/\/[^\s/?#]+\.[^\s]+$/i.test(url);
-    }
-
-    function renderUrlHint() {
-      setInvalid(customUrl, urlError);
-      $("custom-hint").classList.toggle("error", urlError);
-      setText($("custom-hint"), MB.t(urlError ? "settings.privacy.customUrlInvalid" : "settings.privacy.customUrlHint"));
-    }
-
-    function useCustomEngine() {
-      if (!config) return;
-      var url = customUrl.value.trim();
-      urlError = !!url && !isSearchTemplate(url);
-      renderUrlHint();
-      if (!url || urlError) return;
-      config.search.engine = "custom";
-      config.search.customUrl = url;
-      save();
-    }
-
-    engine.addEventListener("change", function () {
-      if (!config) return;
-      var custom = engine.value === "custom";
-      $("custom-engine").hidden = !custom;
-      if (custom && !isSearchTemplate(customUrl.value.trim())) {
-        customUrl.focus();
-      } else if (custom) {
-        useCustomEngine();
-      } else {
-        config.search.engine = engine.value;
-        save();
-      }
-    });
-    customUrl.addEventListener("change", useCustomEngine);
-    onEnter(customUrl, useCustomEngine);
-    customUrl.addEventListener("input", function () {
-      urlError = false;
-      renderUrlHint();
-    });
+    var listResult = ""; // of the last check: "" | updated | upToDate | updatedPartly | updateError
 
     // Filter lists
     rules.addEventListener("input", function () {
@@ -1235,31 +1872,35 @@
       config.adblock.customRules = rules.value;
       save(400);
     });
-    onClick("update-adblock-lists", function () {
-      listStatus = "updating";
-      renderLists();
-      MB.send({ cmd: "updateAdblockLists" });
-    });
-    handlers.adblockUpdateStatus = function (msg) {
-      if (typeof msg.ruleCount === "number") state.adblockRuleCount = msg.ruleCount;
-      listStatus = msg.status === "updated" || msg.status === "upToDate" ? msg.status : "updateError";
+    onClick("update-adblock-lists", function () { MB.send({ cmd: "updateAdblockLists" }); });
+    handlers.adblockLists = function (msg) {
+      state.adblockLists = msg.lists;
+      listResult = msg.lists.checking ? "" : msg.result || listResult;
       renderLists();
     };
 
     function renderLists() {
-      var names = state.adblockSources.map(function (s) { return s.name; }).filter(Boolean).join(", ");
+      var lists = state.adblockLists;
+      var rules = lists.rules.toLocaleString(MB.meta.language || undefined);
       setText($("adblock-in-use"), [
-        names,
-        state.adblockRuleCount
-          ? MB.t("settings.adblock.ruleCount", { count: state.adblockRuleCount.toLocaleString(MB.meta.language || undefined) })
-          : "",
+        lists.inUse.join(", ") || MB.t("settings.adblock.onlyBuiltIn"),
+        lists.rules ? MB.t("settings.adblock.ruleCount", { count: rules }) : "",
       ].filter(Boolean).join(". "));
+      var missing = $("adblock-missing");
+      var lines = lists.missing.map(function (list) {
+        return MB.t("settings.adblock." + (list.kept ? "listOld" : "listMissing"), { name: list.name }) +
+          " " + MB.t("settings.adblock.reasons." + list.reason);
+      });
+      if (lines.length && lists.triesAgain) lines.push(MB.t("settings.adblock.triesAgain"));
+      missing.replaceChildren.apply(missing, lines.map(function (line) { return el("div", "", line); }));
+      missing.hidden = !lines.length;
+      var status = lists.checking ? "updating" : listResult;
       setStatus(
         $("adblock-update-status"),
-        listStatus ? MB.t("settings.adblock." + listStatus) : "",
-        listStatus === "updateError" ? "error" : listStatus === "updated" ? "ok" : ""
+        status ? MB.t("settings.adblock." + status) : "",
+        status === "updateError" || status === "updatedPartly" ? "error" : status === "updated" ? "ok" : ""
       );
-      $("update-adblock-lists").disabled = listStatus === "updating";
+      $("update-adblock-lists").disabled = !!lists.checking;
     }
 
     function renderAllowedSites() {
@@ -1332,22 +1973,14 @@
 
     return {
       render: function () {
-        if (document.activeElement !== customUrl && document.activeElement !== engine) {
-          engine.value = config.search.engine;
-          customUrl.value = config.search.customUrl || "";
-          $("custom-engine").hidden = config.search.engine !== "custom";
-        }
         if (document.activeElement !== rules) rules.value = config.adblock.customRules || "";
         if (state.stats) setText($("blocked-count"), MB.t("settings.privacy.blockedCount", { count: state.stats.blocked }));
-        $("erase-private-notice").hidden = !state.isPrivate;
         // Windows only. Private windows never use it.
         var smartScreen = $("smart-screen");
         if (smartScreen) {
           smartScreen.classList.toggle("disabled", !!state.isPrivate);
           smartScreen.querySelector("input").disabled = !!state.isPrivate;
         }
-        $("delete-all-bookmarks").disabled = $("factory-reset").disabled = !!state.isPrivate;
-        renderUrlHint();
         renderClearHint();
         renderLists();
         renderAllowedSites();
@@ -1355,9 +1988,117 @@
     };
   };
 
+  // ------------------------------------------------------------------
+  // Time Machine
+  // ------------------------------------------------------------------
+
+  SECTIONS.timemachine = function () {
+    var usage = null;
+    var asked = 0;
+
+    function ask(what, done) {
+      asked += 1;
+      waiting[asked] = done;
+      MB.send({ cmd: "timeMachine", n: asked, ask: { what: what } });
+    }
+    var waiting = {};
+    handlers.timeMachine = function (msg) {
+      var done = waiting[msg.n];
+      delete waiting[msg.n];
+      if (done) done(msg.ok ? msg.data : null);
+    };
+    // Another page saved or deleted something.
+    handlers.timeMachineChanged = function () { if (activeSection === "timemachine") measure(); };
+
+    function measure() {
+      if (state.isPrivate) return;
+      ask("usage", function (data) {
+        usage = data;
+        renderUsage();
+      });
+    }
+
+    function renderUsage() {
+      if (!usage) return;
+      var limit = config.timeMachine.limitMb * 1024 * 1024;
+      setText($("machine-used"), MB.t("settings.machine.usedOf", {
+        used: size(usage.used), limit: size(limit), snapshots: usage.snapshots, pinned: usage.pinned,
+      }));
+      $("machine-bar").style.transform = "scaleX(" + Math.min(1, usage.used / limit) + ")";
+      $("machine-clear").disabled = usage.snapshots <= usage.pinned;
+    }
+    function size(bytes) {
+      var mb = bytes / 1024 / 1024;
+      if (mb >= 1024) return MB.t("downloads.gb", { n: (Math.round(mb / 102.4) / 10).toLocaleString(MB.meta.language) });
+      return MB.t("downloads.mb", { n: (Math.round(mb * 10) / 10).toLocaleString(MB.meta.language) });
+    }
+
+    onClick("machine-clear", function () {
+      confirmAction({
+        title: MB.t("settings.machine.clearTitle"),
+        desc: MB.t("settings.machine.clearDesc", { count: usage ? usage.snapshots - usage.pinned : 0 }),
+        confirmLabel: MB.t("settings.machine.clearYes"),
+        onConfirm: function () {
+          ask("deleteUnpinned", function (data) {
+            toast(MB.t(data ? "settings.machine.cleared" : "settings.privacy.clearFailed"));
+            usage = data || usage;
+            renderUsage();
+          });
+        },
+      });
+    });
+
+    function renderSites(id, name, removeKey) {
+      var list = $(id);
+      list.textContent = "";
+      config.timeMachine[name].forEach(function (site) {
+        var row = el("li");
+        row.appendChild(el("span", "", site));
+        var remove = button("btn ghost", MB.t(removeKey), function () {
+          config.timeMachine[name] = config.timeMachine[name].filter(function (s) { return s !== site; });
+          renderSites(id, name, removeKey);
+          save();
+        });
+        remove.setAttribute("aria-label", MB.t(removeKey) + ": " + site);
+        row.appendChild(remove);
+        list.appendChild(row);
+      });
+      list.hidden = !list.childNodes.length;
+    }
+
+    var input = $("never-site");
+    input.addEventListener("input", function () { setInvalid(input, false); });
+    $("never-form").addEventListener("submit", function (e) {
+      e.preventDefault();
+      var typed = input.value.trim().toLowerCase();
+      if (!typed) return;
+      var host;
+      try { host = new URL(typed.indexOf("://") > 0 ? typed : "https://" + typed).hostname.replace(/^www\./, ""); } catch (_) { host = ""; }
+      setInvalid(input, host.indexOf(".") < 1);
+      if (host.indexOf(".") < 1) return;
+      if (config.timeMachine.never.indexOf(host) < 0) config.timeMachine.never.unshift(host);
+      input.value = "";
+      renderSites("never-sites", "never", "settings.machine.remove");
+      save();
+    });
+
+    return {
+      render: function () {
+        renderSites("never-sites", "never", "settings.machine.remove");
+        renderSites("watched-sites", "watched", "settings.machine.unwatch");
+        setText($("watched-hint"), MB.t(config.timeMachine.watched.length ? "settings.machine.watchedSitesHint" : "settings.machine.noWatched"));
+        if (usage) renderUsage();
+        else measure();
+      },
+    };
+  };
+
   function clearedToast(doneKey) {
-    return function (msg) { toast(MB.t(msg.ok ? doneKey : "settings.privacy.clearFailed")); };
+    return function (msg) {
+      toast(MB.t(msg.private ? "settings.privacy.privateNotice" : msg.ok ? doneKey : "settings.privacy.clearFailed"));
+    };
   }
+  handlers.privateRefused = clearedToast("");
   // Files and passwords share this answer: the section that is open shows it.
   handlers.importFailed = function (msg) {
     if (activeSection === "migration") handlers.importResult(Object.assign({ ok: false }, msg));
@@ -1365,13 +2106,10 @@
   };
   handlers.cleared = clearedToast("settings.privacy.cleared");
   handlers.bookmarksDeleted = clearedToast("settings.privacy.bookmarksDeleted");
-  handlers.factoryResetDone = function (msg) {
-    if (msg.private) toast(MB.t("settings.privacy.privateNotice"));
-    else clearedToast("settings.privacy.profileErased")(msg);
-  };
+  handlers.factoryResetDone = clearedToast("settings.privacy.profileErased");
 
   // ------------------------------------------------------------------
-  // 7. Autofill & vault (asked from Rust only when the section opens)
+  // 9. Autofill & vault (asked from Rust only when the section opens)
   // ------------------------------------------------------------------
 
   function formatExpiry(month, year) {
@@ -1702,7 +2440,19 @@
       return { render: renderList, closeForm: closeForm };
     }
 
+    /// The tab of the passwords and the one with these switches are always there.
+    function showTabs() {
+      Array.prototype.forEach.call($("vault-subtabs").children, function (tab) {
+        tab.hidden = config.autofill[tab.dataset.tab + "Enabled"] === false && tab.dataset.tab !== "passwords";
+      });
+    }
+
+    ["payments", "contacts", "documents"].forEach(function (tab) {
+      AFTER_CHANGE["autofill." + tab + "Enabled"] = showTabs;
+    });
+
     function render() {
+      showTabs();
       $("vault-private-notice").hidden = !state.isPrivate;
       ["vp-import-csv", "vp-export-csv", "vp-clear-all", "vault-wipe-all"].forEach(function (id) {
         $(id).disabled = state.isPrivate;
@@ -1770,9 +2520,10 @@
       if (msg.ok) {
         setEntries(msg);
         counts = msg.counts || {};
+        if (msg.damaged) toast(MB.t("passwords.someDamaged"));
       } else {
         requested = false;
-        if (msg.error) toast(msg.error);
+        toast(msg.error || MB.t("settings.autofill.actionFailed"));
       }
       render();
     };
@@ -1832,10 +2583,12 @@
     };
     handlers.vaultExportResult = function (msg) {
       toast(msg.ok
-        ? MB.t("settings.autofill.csvExported", { path: msg.path || "" })
+        ? MB.t(msg.marked ? "settings.autofill.csvExportedMarked" : "settings.autofill.csvExported", { path: msg.path || "", count: msg.marked || 0 })
         : MB.t("settings.migration.exportFailed", { error: msg.error || "" }));
     };
-    handlers.secretCopied = function () { toast(MB.t("settings.autofill.copied")); };
+    handlers.secretCopied = function (msg) {
+      toast(MB.t(msg.ok ? "settings.autofill.copied" : "settings.autofill.actionFailed"));
+    };
 
     return {
       render: render,
@@ -1847,7 +2600,7 @@
   };
 
   // ------------------------------------------------------------------
-  // 8. Downloads
+  // 10. Downloads
   // ------------------------------------------------------------------
 
   SECTIONS.downloads = function () {
@@ -1913,7 +2666,7 @@
   };
 
   // ------------------------------------------------------------------
-  // 9. Site scripts & styles
+  // 11. Site scripts & styles
   // ------------------------------------------------------------------
 
   SECTIONS.userscripts = function () {
@@ -2031,7 +2784,7 @@
   };
 
   // ------------------------------------------------------------------
-  // 10. Import & export
+  // 12. Import & export
   // ------------------------------------------------------------------
 
   SECTIONS.migration = function () {
@@ -2040,6 +2793,7 @@
     var scanning = false;
     var scanned = false;
     var preview = null;
+    var previewWarning = "";
     var loadingPreview = false;
     var importing = false;
     var pendingFile = null; // "html" | "json"
@@ -2152,7 +2906,7 @@
     onClick("wiz-next-1", function () {
       if (!selected()) return;
       setStep(2);
-      if (!preview || preview.browserId !== selectedId) requestPreview();
+      if (!preview || preview.browserId !== selectedId || previewWarning) requestPreview();
       else renderPreview();
     });
     onClick("wiz-back-2", function () { setStep(1); });
@@ -2168,8 +2922,11 @@
     historyRange.addEventListener("change", function () { if (selected()) requestPreview(); });
 
     handlers.browserPreview = function (msg) {
+      // The answer about what was chosen before can come last.
+      if (msg.preview.browserId !== selectedId || msg.preview.historyRange !== historyRange.value) return;
       loadingPreview = false;
-      preview = msg.preview || null;
+      preview = msg.preview;
+      previewWarning = msg.warning || "";
       renderPreview();
     };
 
@@ -2178,7 +2935,8 @@
       if (!b) return;
       setText($("wiz-selected-name"), b.profileName && b.profileName !== b.name ? b.name + " (" + b.profileName + ")" : b.name);
       var engineName = preview && preview.detectedDefaultSearch && preview.detectedDefaultSearch.name;
-      setStatus($("wiz-preview-hint"), loadingPreview
+      if (preview && previewWarning) setStatus($("wiz-preview-hint"), previewWarning, "error");
+      else setStatus($("wiz-preview-hint"), loadingPreview
         ? MB.t("settings.migration.previewLoading")
         : engineName ? MB.t("settings.migration.previewEngine", { name: engineName }) : "");
       $("import-kinds").querySelectorAll("[data-count]").forEach(function (node) {
@@ -2214,9 +2972,7 @@
     var PROGRESS_TEXT = {
       history: "progressHistory",
       search: "progressSearch",
-      searchEngines: "progressSearch",
       saving: "progressSaving",
-      done: "progressSaving",
     };
 
     function showProgress(stage, percent) {
@@ -2237,7 +2993,7 @@
       renderImportButton();
       showProgress("reading", 5);
       MB.send({
-        cmd: "importFromBrowserV3",
+        cmd: "importFromBrowser",
         browserId: selectedId,
         bookmarks: chosen(impBookmarks),
         preserveFolders: chosen(impFolders),
@@ -2280,9 +3036,8 @@
       }
 
       var fromFile = kind === "html" || kind === "json" || kind === "portable";
-      var error = msg.error || (Array.isArray(msg.errors) ? msg.errors.join("; ") : "");
-      if (msg.ok === false || (error && msg.ok !== true)) {
-        var failed = MB.t("settings.migration.importFailed", { error: error });
+      if (msg.ok === false) {
+        var failed = MB.t("settings.migration.importFailed", { error: msg.error || "" });
         if (fromFile) {
           setStatus($("files-status"), failed, "error");
           toast(failed);
@@ -2294,12 +3049,14 @@
         return;
       }
       if (fromFile) {
-        setStatus($("files-status"), MB.t("settings.migration.jsonImported"), "ok");
+        var done = MB.t("settings.migration.jsonImported");
+        if (msg.scripts) done += " " + MB.plural("settings.importPreview.scriptsAdded", msg.scripts);
+        setStatus($("files-status"), done, "ok");
         MB.send({ cmd: "getState" });
         MB.send({ cmd: "getUserscripts" });
         return;
       }
-      showResult("", "", [
+      showResult(msg.warning || "", "error", [
         ["importBookmarks", pick(msg.bookmarksImported, msg.bookmarksAdded)],
         ["foldersAdded", msg.foldersAdded || 0],
         ["importHistory", pick(msg.historyImported, msg.historyAdded)],
@@ -2329,7 +3086,7 @@
     function importJson(file) {
       MB.readFile(file, function (text) {
         pendingFile = "json";
-        MB.send({ cmd: "importPortableConfig", json: text });
+        MB.send({ cmd: "previewImport", json: text, whole: true });
       }, fileFailed);
     }
     function importAnyFile(file) {
@@ -2388,7 +3145,7 @@
   };
 
   // ------------------------------------------------------------------
-  // 11. About & updates
+  // 13. About & updates
   // ------------------------------------------------------------------
 
   SECTIONS.about = function () {
@@ -2543,6 +3300,7 @@
     if (!config) return;
     renderControls($(id));
     mounted[id].render();
+    lockPrivate($(id));
   }
 
   function mountSection(id) {
@@ -2557,6 +3315,7 @@
 
   function showSection() {
     var id = location.hash.slice(1);
+    if (id === "search") setTimeout(focusSearch); // opened by a shortcut
     if (id === "scripts") id = "userscripts";
     if (!Object.prototype.hasOwnProperty.call(SECTIONS, id)) id = "appearance";
     if (id === activeSection) return;
@@ -2735,6 +3494,12 @@
 
   window.mbOnLocaleChange = function () {
     document.title = MB.t("settings.title");
+    if (openDialog) openDialog.close();
+    // What was said about a file or a past change was in the other language.
+    ["files-status", "import-status"].forEach(function (id) { if ($(id)) setStatus($(id), ""); });
+    if (saidLater) toast(MB.t("settings.saved"));
+    else $("toast").classList.remove("show");
+    saidLater = false;
     renderSection(activeSection);
     searchIndex = null;
     renderSearch();
@@ -2745,11 +3510,13 @@
   };
 
   handlers.state = function (msg) {
-    // An edit waiting to be saved is newer than what Rust knows.
-    if (!config || !saveTimer) config = msg.config;
+    // An edit that Rust doesn't know yet is newer than what it says.
+    var knowsAll = saver.knowsAll(msg);
+    if (!config || (knowsAll && !saveTimer)) config = msg.config;
     Object.keys(state).forEach(function (key) {
       if (msg[key] !== undefined) state[key] = msg[key];
     });
+    if (msg.appearance) state.systemDark = msg.appearance.systemDark !== false;
     state.autostartEnabled = state.autostartEnabled && !state.autostartBlocked;
     if (msg.update) update = msg.update;
 
@@ -2770,7 +3537,8 @@
   Object.keys(SECTIONS).forEach(function (id) {
     sectionRoot(id).querySelectorAll("[data-os], [data-store]").forEach(function (row) {
       var data = row.dataset;
-      if ((data.os && data.os !== MB.meta.platform) || (data.store && data.store !== store)) row.remove();
+      var elsewhere = data.os && data.os.split(" ").indexOf(MB.meta.platform) < 0;
+      if (elsewhere || (data.store && data.store !== store)) row.remove();
     });
   });
 

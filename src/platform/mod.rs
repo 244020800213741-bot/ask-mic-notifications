@@ -1,5 +1,5 @@
 //! Cross-platform seam. Everything OS-specific (how child web views are
-//! hosted, native dark title bars, native menus, engine tuning, content
+//! hosted, native dark title bars, the menu bar, engine tuning, content
 //! filtering, audio state, popups, downloads) lives in the per-OS files below
 //! and is exposed through the same small API:
 //!
@@ -8,8 +8,12 @@
 //! * [`attach_console`], [`activation_token`], [`raise_window`] and
 //!   [`InstanceListener`] — command line output and handing a launch over to
 //!   the copy that is already running.
+//! * [`keep_hooks_out`] — no file of another program is loaded into this one (Windows).
+//! * [`keep_event_window`] and [`Handling`] — nobody closes the window that brings the events, and no
+//!   timer enters the handler of the event loop a second time (Windows).
 //! * [`apply_window_theme`] — dark native window frame.
 //! * [`set_page_theme`] — the colour scheme that pages see (`prefers-color-scheme`).
+//! * [`run_at_start`] — one more script for the next pages of a view that is open.
 //! * [`configure_window_builder`] — native frameless / titlebar window setup.
 //! * [`install_window_hooks`] / [`set_titlebar_metrics`] — window frame hooks,
 //!   mouse back/forward buttons, native shortcuts, maximize/activate signals.
@@ -32,13 +36,18 @@
 //! * [`configure_builder`] — per-engine builder options.
 //! * [`relate_to_chrome`] — internal pages share the top bar's web process.
 //! * [`share_engine`] — a new view uses the engine object of the top bar instead of its own.
-//! * [`show_context_menu`] — pops up a native menu at a window position.
+//! * [`set_menu_bar`] and [`on_menu`] — the menu bar (macOS).
 //! * [`allow_tooltip`] — no tooltip over an open popover.
 //! * [`stop_loading`] — end the load of a view, whatever it got so far.
+//! * [`take_picture`] — what a view shows, as an image file.
+//! * [`since_input`] — how long nobody has touched the keyboard or the mouse;
 //! * [`last_input`] — when the person last clicked, typed or scrolled in one of our windows.
 //! * [`edit`] — native undo, cut, copy, paste and select all in a page.
 //! * [`refocus`] — the window is active again: the keyboard goes back to the view that had it.
-//! * [`copy_text`], [`copy_image`] — the system clipboard. Scripts may only write to it while
+//! * [`take_offer`], [`drop_offer`], [`offered_bytes`], [`check_downloads`], [`keep_download`],
+//!   [`pause_download`], [`has_downloads`] and [`end_downloads`] — the files that the engine writes
+//!   itself (Windows).
+//! * [`copy_text`], [`copy_secret`], [`copy_image`] — the system clipboard. Scripts may only write to it while
 //!   their page has the keyboard, which the top bar never has when a menu closes.
 //! * [`clear_copied_text`] — empties it again, unless something else was copied since.
 //! * [`paste_from_menu`] — the engine's own paste, which asks the site for no permission.
@@ -55,6 +64,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use crate::keys::Pressed;
 use crate::loads::{LoadId, LoadSeq};
 use crate::adblock::{NativeFilter, ResourceType};
 
@@ -85,21 +95,65 @@ pub use linux::*;
 #[cfg(target_os = "linux")]
 pub use linux_chooser::attach_file_inputs;
 #[cfg(target_os = "linux")]
-pub use linux_copy::{clear_copied_text, close_page_menu, copy_image, copy_text};
+pub use linux_copy::{clear_copied_text, close_page_menu, copy_image, copy_secret, copy_text};
 #[cfg(target_os = "linux")]
 pub use linux_engine_end::engine_ended;
 
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
+mod windows_downloads;
+#[cfg(target_os = "windows")]
+mod windows_edge;
+#[cfg(target_os = "windows")]
 pub use windows::*;
+#[cfg(target_os = "windows")]
+pub use windows_downloads::{
+    check_downloads, drop_offer, end_downloads, has_downloads, keep_download, offered_bytes, pause_download, take_offer,
+};
+#[cfg(target_os = "windows")]
+pub use windows_edge::DrawerEdge;
+
+/// Elsewhere the engine asks where a file goes before it writes, and tells the end of each download.
+#[cfg(not(target_os = "windows"))]
+mod no_offers {
+    use std::path::Path;
+    use std::time::Instant;
+
+    pub fn offered_bytes(_token: u64) -> u64 {
+        0
+    }
+    pub fn drop_offer(_token: u64) {}
+    pub fn take_offer(_token: u64, _id: u64, _dest: &Path, _replaces: bool) -> bool {
+        false
+    }
+    pub fn pause_download(_id: u64, _paused: bool) -> bool {
+        false
+    }
+    pub fn keep_download(_id: u64) {}
+    pub fn check_downloads(_now: Instant) -> Option<Instant> {
+        None
+    }
+    pub fn has_downloads(_view: &wry::WebView) -> bool {
+        false
+    }
+    pub fn end_downloads(_view: &wry::WebView) {}
+}
+#[cfg(not(target_os = "windows"))]
+pub use no_offers::*;
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 mod macos_loads;
 #[cfg(target_os = "macos")]
+mod macos_menu;
+#[cfg(target_os = "macos")]
 pub use macos::*;
+#[cfg(target_os = "macos")]
+pub use macos_loads::{AddressWatch, ending_download, name_download, watch_address};
+#[cfg(target_os = "macos")]
+pub use macos_menu::{on_menu, set_menu_bar};
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 compile_error!("This browser currently supports Windows, Linux and macOS only.");
@@ -115,6 +169,36 @@ pub fn last_input() -> Option<std::time::Instant> {
     LAST_INPUT.lock().ok().and_then(|at| *at)
 }
 
+/// This thread gives way to the others: pages and the window come first.
+pub fn give_way() {
+    // SAFETY: only the priority of the calling thread changes.
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use ::windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    // SAFETY: as above. On Linux 0 is the calling thread, and not its process.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+    }
+    // SAFETY: as above.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
+/// How long ago the person last used the keyboard or the mouse. Windows says it for the whole
+/// computer, the others for our own windows.
+pub fn since_input() -> std::time::Duration {
+    #[cfg(target_os = "windows")]
+    let since = windows::since_input();
+    #[cfg(not(target_os = "windows"))]
+    let since = last_input().map(|at| at.elapsed());
+    since.unwrap_or(std::time::Duration::MAX)
+}
+
 #[cfg(not(target_os = "windows"))]
 fn note_input() {
     if let Ok(mut at) = LAST_INPUT.lock() {
@@ -126,11 +210,119 @@ fn note_input() {
 #[cfg(not(target_os = "linux"))]
 pub fn attach_file_inputs(_view: &wry::WebView, _text: Rc<dyn Fn(&str) -> String>) {}
 
+/// What the person chose in the menu bar that is not for the system itself (macOS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuChoice {
+    About,
+    Settings,
+    Quit,
+}
+
+/// The windows have their own menus.
+#[cfg(not(target_os = "macos"))]
+pub fn set_menu_bar(_text: &dyn Fn(&str) -> String) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn on_menu(_chosen: impl Fn(MenuChoice) + Send + Sync + 'static) {}
+
+/// Whether [`Engine::set_muted`] works. WKWebView has no public way to do it.
+pub const CAN_MUTE: bool = cfg!(not(target_os = "macos"));
+
+/// Whoever tells about a view's address, for as long as the view is there (macOS).
+#[cfg(not(target_os = "macos"))]
+pub struct AddressWatch;
+
+/// The portable handlers don't give the engine's download: only macOS uses them.
+#[cfg(not(target_os = "macos"))]
+pub fn name_download(_url: &str, _id: u64, _path: std::path::PathBuf) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn ending_download() -> Option<u64> {
+    None
+}
+
+/// Only Windows loads files of other programs into this one.
+#[cfg(not(target_os = "windows"))]
+pub fn keep_hooks_out() {}
+
+/// Whether a click or a key of the person was behind a window that a website opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gesture {
+    /// The website opens it by itself.
+    None,
+    /// The engine saw one in the page of the tab, and takes our own scripts for one too.
+    InPage,
+    Seen,
+}
+
+/// WebKit answers for the windows that nobody asked for by itself.
+#[cfg(not(target_os = "windows"))]
+pub fn gesture_for(_: &str) -> Gesture {
+    Gesture::Seen
+}
+
+/// Only on Windows the event loop has a window that others could close.
+#[cfg(not(target_os = "windows"))]
+pub fn keep_event_window() {}
+
+/// Only on Windows a timer of the event loop could enter its handler twice.
+#[cfg(not(target_os = "windows"))]
+pub struct Handling(());
+
+#[cfg(not(target_os = "windows"))]
+impl Handling {
+    pub fn start() -> Self {
+        Self(())
+    }
+}
+
 /// GTK closes the windows of sites with the window they came from; on macOS sites get tabs instead.
 #[cfg(not(target_os = "windows"))]
 pub fn close_popups(_view: &wry::WebView) -> usize {
     0
 }
+
+/// What is left out of a view, at its left and right side, and the size it has (physical pixels). The
+/// top bar under it shows there and gets the pointer. Nothing in the view is laid out again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Cut {
+    pub left: u32,
+    pub right: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Here [`cut`] draws the edge of the open sidebar on the page itself.
+#[cfg(not(target_os = "windows"))]
+pub struct DrawerEdge;
+
+#[cfg(not(target_os = "windows"))]
+impl DrawerEdge {
+    pub fn new(_window: &tao::window::Window, _look: &crate::drawer::EdgeLook) -> Option<Self> {
+        None
+    }
+
+    pub fn place(&self, _x: i32, _y: i32) {}
+}
+
+/// Gets the image file (PNG or JPEG), or nothing when the engine could not draw it. Another thread
+/// may call it.
+pub type PictureDone = Box<dyn FnOnce(Option<Vec<u8>>) + Send>;
+
+/// Gets the answer of a script that read a page, or nothing. Never called when the page is gone.
+pub type PageText = Box<dyn FnOnce(Option<String>)>;
+
+/// Gets the files of a page that the engine still has. Never called when the page is gone.
+pub type FilesDone = Box<dyn FnOnce(crate::timemachine::files::PageFiles)>;
+/// Stops waiting for more files: what came is the answer.
+pub type Enough = Box<dyn Fn()>;
+
+/// The script world of the Time Machine: a page can neither see nor change what runs in it.
+const OWN_WORLD: &str = "time-machine";
+
+/// Gets what the process of a page takes, or nothing when the system can't tell. Another thread may
+/// call it.
+pub type MemoryDone = Box<dyn FnOnce(Option<crate::memory::PageMemory>) + Send>;
 
 /// What the engine reads only when it starts: a change waits for the next start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +332,8 @@ pub struct EngineSwitches {
     pub smart_screen: bool,
     /// Windows: videos are drawn with the page, so recordings and shared screens show them.
     pub capture_videos: bool,
+    /// Windows: the tabs of a site share one process.
+    pub share_sites: bool,
 }
 
 /// Options that affect how a web view is created.
@@ -150,8 +344,10 @@ pub struct EngineOptions {
     pub is_chrome: bool,
     /// True for isolated Private Browsing windows.
     pub is_private: bool,
-    /// True when the active theme is dark; false for Clean Light.
-    pub dark_theme: bool,
+    /// What pages are told about light and dark.
+    pub dark_pages: bool,
+    /// The engine keeps what is typed in the forms of websites and suggests it, where it can.
+    pub remember_forms: bool,
     /// Restrict third-party cookies natively where supported.
     pub block_third_party_cookies: bool,
     /// Disable WebGL natively where supported.
@@ -168,11 +364,13 @@ pub struct WindowThemeColors {
     pub bg: (u8, u8, u8),
     pub text: (u8, u8, u8),
     pub dark: bool,
+    /// What pages are told, which the person can choose apart.
+    pub dark_pages: bool,
 }
 
 impl Default for WindowThemeColors {
     fn default() -> Self {
-        Self { bg: (13, 15, 18), text: (0xee, 0xf1, 0xf6), dark: true }
+        Self { bg: (13, 15, 18), text: (0xee, 0xf1, 0xf6), dark: true, dark_pages: true }
     }
 }
 
@@ -204,22 +402,63 @@ pub struct WebContextMenuInfo {
     pub is_editable: bool,
 }
 
+/// How the person clicked on a link to get it in a tab of its own: with the middle button, or with
+/// Ctrl (Cmd on macOS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub struct LinkClick {
+    /// With Shift the tab goes where the settings don't send it.
+    #[serde(default)]
+    pub shift: bool,
+}
+
+impl LinkClick {
+    /// `middle`: the middle button; `command`: Ctrl, or Cmd on macOS.
+    #[cfg(not(target_os = "windows"))]
+    fn of(middle: bool, command: bool, shift: bool) -> Option<Self> {
+        (middle || command).then_some(Self { shift })
+    }
+}
+
+/// Whether a link can have a tab of its own. The others (`mailto:`, `blob:`, `javascript:`) belong
+/// to the page that has them.
+#[cfg(not(target_os = "windows"))]
+fn opens_in_tab(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || crate::protocol::is_internal(url)
+}
+
+/// The engine tells about these clicks before it asks for a window.
+#[cfg(not(target_os = "windows"))]
+pub fn link_click_now() -> Option<LinkClick> {
+    None
+}
+
 /// Something the engine reported about a tab.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TabSignal {
     /// The page started or stopped playing sound.
     PlayingAudio(bool),
+    /// The address of the page, or its place in the history, may have changed without a load.
+    AddressChanged,
     /// The content blocker stopped a request on this page.
     Blocked {
         domain: Option<String>,
         is_tracker: bool,
+        /// The address, when it was of a picture or a frame: its box stays on the page.
+        shown: Option<String>,
     },
+    /// A website tried to open this address in a window, without a click or a key of the person.
+    WindowRefused(String),
     /// User right-clicked inside a website tab (rendered in the Gunwale overlay).
     ContextMenu(WebContextMenuInfo),
     /// Ctrl+Scroll: +1 zoom in, -1 zoom out.
     ZoomStep(i8),
     /// A link asked for a new window but should open as a tab.
     OpenTab(String),
+    /// The person wants this link in a tab of its own. Only where [`TELLS_LINK_CLICKS`].
+    OpenLink {
+        url: String,
+        click: LinkClick,
+    },
     /// The page opened a small window of its own (a sign-in).
     PopupOpened,
     /// The page called `window.close()`.
@@ -243,20 +482,25 @@ pub enum TabSignal {
     },
     /// The address opened in the tab was a file, now handled by the engine's own downloads.
     BecameDownload,
-    /// An HTTP(S) download was intercepted natively and handed off to the Rust downloader.
-    DownloadRequested {
-        url: String,
-        suggested_name: String,
-        referer: Option<String>,
-        user_agent: Option<String>,
-        cookies: Option<String>,
-        total_bytes: Option<u64>,
-    },
-    /// A non-HTTP(S) download (`blob:`, `data:`) needs an off-thread Save As path.
-    BlobDownloadAskPath {
-        token: u64,
-        suggested_name: String,
-    },
+    /// The engine has a file for the person, and holds it until it is known who writes it (Windows).
+    DownloadRequested(PendingDownload),
+}
+
+/// A file that a page gave, or that is asked for again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingDownload {
+    pub url: String,
+    pub suggested_name: String,
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+    pub cookies: Option<String>,
+    pub total_bytes: Option<u64>,
+    /// It is no web page. A site that answers with one asks for something else first.
+    pub not_a_page: bool,
+    /// SmartScreen is on in the view that it comes from.
+    pub checked: bool,
+    /// The engine holds the answer of the server: [`take_offer`] or [`drop_offer`] ends that.
+    pub offer: Option<u64>,
 }
 
 /// `(url, page_url, type) -> block?` (also counts blocked requests). `None`: the rules are still
@@ -267,7 +511,7 @@ pub type WaitFn = Rc<dyn Fn(Box<dyn FnOnce()>)>;
 /// `(url, suggested file name)` -> session id and destination, or `None` to cancel.
 pub type DownloadStartFn = Rc<dyn Fn(&str, &str) -> Option<(u64, PathBuf)>>;
 /// `(url, explicit destination path)` -> session id.
-pub type DownloadStartAtFn = Rc<dyn Fn(&str, PathBuf) -> u64>;
+pub type DownloadStartAtFn = Rc<dyn Fn(&str, PathBuf) -> (u64, PathBuf)>;
 /// URL -> session id of the running download.
 pub type DownloadLookupFn = Rc<dyn Fn(&str) -> Option<u64>>;
 
@@ -285,6 +529,8 @@ pub struct TabHooks {
     pub when_rules_ready: WaitFn,
     /// Should the content filter be active on this page URL?
     pub filter_active: Rc<dyn Fn(&str) -> bool>,
+    /// Windows: may this page open windows without a click or a key of the person?
+    pub opens_windows: Rc<dyn Fn(&str) -> bool>,
     /// Current live privacy request/permission policy.
     pub privacy_policy: Rc<dyn Fn() -> PrivacyRequestPolicy>,
     /// Interface text by locale key, for native dialogs.
@@ -298,12 +544,16 @@ pub struct TabHooks {
 pub struct DownloadHooks {
     /// `(url, suggested file name)` -> session id and destination, or `None` to cancel.
     pub start: DownloadStartFn,
-    /// `(url, explicit destination path)` -> session id (used after Save As dialog).
+    /// `(url, path chosen in the save dialog)` -> session id and destination.
     pub start_at: DownloadStartAtFn,
     /// `(id, received bytes, total bytes)` -> `false` when the user cancelled and the engine must stop.
     pub progress: Rc<dyn Fn(u64, u64, Option<u64>) -> bool>,
     /// `(id, success, final path)`.
     pub finish: Rc<dyn Fn(u64, bool, Option<PathBuf>)>,
+    /// Why a download failed, before `finish` says so: a text for `downloader::reason_text`.
+    pub failed: Rc<dyn Fn(u64, String)>,
+    /// The file is whole, but SmartScreen doesn't know it or gives no answer: the person decides.
+    pub unsure: Rc<dyn Fn(u64)>,
     /// Session id of the running download for a URL (portable handlers only
     /// report the URL when a download completes).
     pub by_url: DownloadLookupFn,
@@ -313,6 +563,9 @@ pub struct DownloadHooks {
     pub folder: Rc<dyn Fn() -> PathBuf>,
 }
 
+/// Cmd does what Ctrl does elsewhere, and both exist.
+pub const MAC_KEYS: bool = cfg!(target_os = "macos");
+
 /// Signals emitted by the native window frame, mouse back/forward buttons,
 /// or native keyboard accelerator hooks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,14 +573,16 @@ pub enum WindowEventSignal {
     /// Mouse back/forward button (`XButton1`/`XButton2`, Linux 8/9, APPCOMMAND).
     NavigateBack,
     NavigateForward,
-    /// Global keyboard shortcut captured natively (deduplicated).
-    Shortcut(String),
+    /// Keys that the browser answers instead of the page.
+    Keys(Pressed),
     /// Window maximize/restore state changed.
     MaximizedChanged(bool),
     /// Window re-activated (`WM_ACTIVATE` WA_ACTIVE/WA_CLICKACTIVE, focus-in).
     Activated,
     /// The charger was connected or disconnected, or the battery charge changed.
     PowerChanged,
+    /// The system went from light to dark, or back.
+    SystemThemeChanged,
 }
 
 /// Draggable titlebar geometry in logical pixels, used by native frameless
@@ -346,11 +601,21 @@ pub struct TitlebarMetrics {
     pub maximized: bool,
 }
 
-/// Which engine-side data "Clear browsing data" removes.
+/// Which engine-side data "Clear browsing data" removes. An engine that keeps nothing of a kind has
+/// nothing to do for it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClearKinds {
     pub cache: bool,
     pub cookies: bool,
+    /// WebView2 has a history of its own, for the colour of visited links.
+    pub history: bool,
+    pub downloads: bool,
+    /// What was typed in the forms of websites.
+    pub forms: bool,
+    /// What the person answered to sites that asked for the camera, the location and so on.
+    pub permissions: bool,
+    /// All that the engine has, also what has no name here.
+    pub everything: bool,
     /// Optional Unix timestamp cutoff (when set, clear only data at or after this time).
     pub since_epoch_secs: Option<i64>,
 }

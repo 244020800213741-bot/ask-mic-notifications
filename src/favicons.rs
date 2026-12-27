@@ -15,13 +15,13 @@
 //!   icons from the internal scheme (`<scheme>://favicon/<key>`) with random,
 //!   unguessable keys, so websites cannot probe which sites were visited.
 
-use std::collections::hash_map::RandomState;
+use std::collections::hash_map::{DefaultHasher, RandomState};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{BuildHasher, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::io::Cursor;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use url::Url;
 
@@ -198,7 +198,8 @@ pub fn declared_icon<'a>(page_url: &str, result: &'a str) -> Option<&'a str> {
 
 /// Decide which URL to fetch for a page: the declared icon if it is a usable
 /// web or `data:` URL, otherwise `/favicon.ico` of the page's origin.
-/// Icons on local-network addresses are only accepted for local pages.
+/// Icons on local-network addresses are only accepted for local pages, and those of secure pages
+/// are asked for in a secure way, as the engines do with pictures.
 pub fn choose_icon_url(page_url: &str, declared: &str) -> Option<String> {
     let page = Url::parse(page_url).ok()?;
     if !matches!(page.scheme(), "http" | "https") {
@@ -208,16 +209,28 @@ pub fn choose_icon_url(page_url: &str, declared: &str) -> Option<String> {
     if declared.starts_with("data:image/") && declared.len() <= (MAX_DOWNLOAD as usize) * 2 {
         return Some(declared.to_string());
     }
-    if let Ok(icon) = Url::parse(declared)
+    if let Ok(mut icon) = Url::parse(declared)
         && matches!(icon.scheme(), "http" | "https")
+        && (is_local(&page) || !is_local(&icon))
     {
-        let page_local = page.host_str().is_some_and(crate::navigation::is_local_host);
-        let icon_local = icon.host_str().is_some_and(crate::navigation::is_local_host);
-        if !icon_local || page_local {
-            return Some(icon.to_string());
+        if page.scheme() == "https" && !is_local(&icon) {
+            let _ = icon.set_scheme("https");
         }
+        return Some(icon.to_string());
     }
     page.join("/favicon.ico").ok().map(|u| u.to_string())
+}
+
+fn is_local(url: &Url) -> bool {
+    url.host_str().is_some_and(crate::navigation::is_local_host)
+}
+
+/// Where a redirect leads, unless a site on the Internet sends us into the local network, or from a
+/// secure address to one that isn't.
+fn next_address(from: &Url, location: &str) -> Option<Url> {
+    let to = from.join(location.trim()).ok()?;
+    let is_as_safe = to.scheme() == "https" || to.scheme() == "http" && from.scheme() == "http";
+    (is_as_safe && (is_local(from) || !is_local(&to))).then_some(to)
 }
 
 // ---------------------------------------------------------------------------
@@ -411,6 +424,30 @@ impl Fetcher {
     }
 }
 
+/// What was asked for a moment ago: several tabs of a site want the same icon at once, and a site
+/// without one would be asked again with every page.
+#[derive(Default)]
+struct Recent(HashMap<u64, Instant>);
+
+impl Recent {
+    const WITH_ICON: Duration = Duration::from_secs(10);
+    const WITHOUT: Duration = Duration::from_secs(10 * 60);
+
+    /// The icon can be in its address, so only a number of it is kept.
+    fn id(origin: &str, url: &str) -> u64 {
+        BuildHasherDefault::<DefaultHasher>::default().hash_one((origin, url))
+    }
+
+    fn is_waiting(&self, origin: &str, url: &str, now: Instant) -> bool {
+        self.0.get(&Self::id(origin, url)).is_some_and(|until| now < *until)
+    }
+
+    fn note(&mut self, origin: &str, url: &str, found: bool, now: Instant) {
+        self.0.retain(|_, until| now < *until);
+        self.0.insert(Self::id(origin, url), now + if found { Self::WITH_ICON } else { Self::WITHOUT });
+    }
+}
+
 /// Start the fetcher. Downloads run one at a time (icons are tiny), each with
 /// a hard time limit, and results go to the storage thread.
 pub fn spawn_fetcher(storage: StorageHandle) -> Fetcher {
@@ -425,31 +462,27 @@ pub fn spawn_fetcher(storage: StorageHandle) -> Fetcher {
             )
             .timeout_global(Some(Duration::from_secs(8)))
             .timeout_connect(Some(Duration::from_secs(4)))
-            .max_redirects(4)
+            .max_redirects(0)
             .http_status_as_error(true)
             .user_agent("Mozilla/5.0 (favicon)")
             .build()
             .into();
-        let mut recent: HashSet<String> = HashSet::new();
+        let mut recent = Recent::default();
         for (origin, url) in rx {
-            // The same origin is often requested by several tabs at once.
-            if !recent.insert(format!("{origin} {url}")) {
+            if recent.is_waiting(&origin, &url, Instant::now()) {
                 continue;
             }
-            if recent.len() > 512 {
-                recent.clear();
-            }
-            match download(&agent, &url).and_then(|(ct, body)| process(&ct, &body)) {
-                Some((mime, data)) => storage.send(Job::PutFavicon { origin, mime, data }),
-                None => {
-                    // Fall back to /favicon.ico when the declared icon failed.
-                    let fallback = Url::parse(&origin).ok().and_then(|o| o.join("/favicon.ico").ok());
-                    if let Some(fb) = fallback.map(|u| u.to_string()).filter(|fb| *fb != url)
-                        && let Some((mime, data)) = download(&agent, &fb).and_then(|(ct, b)| process(&ct, &b))
-                    {
-                        storage.send(Job::PutFavicon { origin, mime, data });
-                    }
+            let icon = download(&agent, &url).and_then(|(ct, body)| process(&ct, &body)).or_else(|| {
+                // Fall back to /favicon.ico when the declared icon failed.
+                let fallback = Url::parse(&origin).ok()?.join("/favicon.ico").ok()?.to_string();
+                if fallback == url {
+                    return None;
                 }
+                download(&agent, &fallback).and_then(|(ct, body)| process(&ct, &body))
+            });
+            recent.note(&origin, &url, icon.is_some(), Instant::now());
+            if let Some((mime, data)) = icon {
+                storage.send(Job::PutFavicon { origin, mime, data });
             }
         }
     });
@@ -459,14 +492,26 @@ pub fn spawn_fetcher(storage: StorageHandle) -> Fetcher {
     Fetcher { tx }
 }
 
+const MAX_REDIRECTS: usize = 4;
+
+/// Redirects are followed here, one by one, because of where they may lead.
 fn download(agent: &ureq::Agent, url: &str) -> Option<(String, Vec<u8>)> {
     if url.starts_with("data:") {
         return decode_data_url(url);
     }
-    let mut res = agent.get(url).call().ok()?;
-    let ct = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let body = res.body_mut().with_config().limit(MAX_DOWNLOAD).read_to_vec().ok()?;
-    Some((ct, body))
+    let mut url = Url::parse(url).ok()?;
+    for _ in 0..=MAX_REDIRECTS {
+        let mut res = agent.get(url.as_str()).call().ok()?;
+        let header = |name| res.headers().get(name).and_then(|v| v.to_str().ok());
+        if res.status().is_redirection() {
+            url = next_address(&url, header("location")?)?;
+            continue;
+        }
+        let ct = header("content-type").unwrap_or("").to_string();
+        let body = res.body_mut().with_config().limit(MAX_DOWNLOAD).read_to_vec().ok()?;
+        return Some((ct, body));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -502,6 +547,23 @@ mod tests {
         assert_eq!(shrink_to_fit((256, 128), (64, 64)), Some((64, 32)));
         assert_eq!(shrink_to_fit((4000, 3000), (1920, 1080)), Some((1440, 1080)));
         assert_eq!(shrink_to_fit((5000, 1), (64, 64)), Some((64, 1)));
+    }
+
+    #[test]
+    fn an_icon_is_asked_for_again_after_a_while() {
+        let start = Instant::now();
+        let later = |secs| start + Duration::from_secs(secs);
+        let mut recent = Recent::default();
+        recent.note("https://a.example", "https://a.example/i.png", true, start);
+        recent.note("https://b.example", "https://b.example/favicon.ico", false, start);
+        assert!(recent.is_waiting("https://a.example", "https://a.example/i.png", later(1)));
+        assert!(!recent.is_waiting("https://a.example", "https://a.example/other.png", later(1)));
+        // After "clear browsing data" the next page of the site brings its icon back.
+        assert!(!recent.is_waiting("https://a.example", "https://a.example/i.png", later(10)));
+        assert!(recent.is_waiting("https://b.example", "https://b.example/favicon.ico", later(599)));
+        assert!(!recent.is_waiting("https://b.example", "https://b.example/favicon.ico", later(600)));
+        recent.note("https://c.example", "https://c.example/i.png", true, later(600));
+        assert_eq!(recent.0.len(), 1, "what is over leaves the memory");
     }
 
     #[test]
@@ -611,6 +673,55 @@ mod tests {
             Some("http://localhost:3000/i.png")
         );
         assert_eq!(choose_icon_url(&crate::branding::internal_url("newtab"), ""), None);
+        assert_eq!(
+            choose_icon_url("https://example.com/", "http://cdn.example.com/i.png").as_deref(),
+            Some("https://cdn.example.com/i.png"),
+            "nobody on the way sees which page it is for"
+        );
+    }
+
+    #[test]
+    fn a_redirect_cannot_lead_an_icon_into_the_local_network() {
+        let next = |from: &str, to: &str| next_address(&Url::parse(from).unwrap(), to).map(String::from);
+        let (site, lan) = ("https://example.com/i.png", "http://192.168.1.1/");
+        assert_eq!(next(site, "/icons/i.png").as_deref(), Some("https://example.com/icons/i.png"));
+        assert_eq!(next(site, "https://cdn.test/i.png").as_deref(), Some("https://cdn.test/i.png"));
+        assert_eq!(next("http://example.com/i.png", site).as_deref(), Some(site));
+        assert_eq!(next("http://example.com/", "http://example.com/i.png").as_deref(), Some("http://example.com/i.png"));
+        assert_eq!(next(lan, "/i.png").as_deref(), Some("http://192.168.1.1/i.png"));
+        for to in ["http://192.168.1.1/reboot", "https://localhost/", "http://[::1]/", "file:///etc/passwd", "http://example.com/i.png"] {
+            assert_eq!(next(site, to), None, "{to}");
+        }
+        assert_eq!(next("http://example.com/", "http://10.0.0.1/"), None);
+    }
+
+    #[test]
+    fn an_icon_is_found_behind_redirects() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                let asked = lines.next().unwrap_or_default();
+                while lines.next().is_some_and(|line| !line.is_empty()) {}
+                let answer = if asked.contains("/icon") {
+                    "200 OK\r\nContent-Type: image/png\r\nContent-Length: 3\r\n\r\nabc"
+                } else if asked.contains("/one") {
+                    "301 Moved\r\nLocation: /two\r\nContent-Length: 0\r\n\r\n"
+                } else if asked.contains("/two") {
+                    "302 Found\r\nLocation: icon\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    "302 Found\r\nLocation: /round\r\nContent-Length: 0\r\n\r\n"
+                };
+                // Each answer ends its connection. Without saying so, the next request may take it again.
+                let _ = write!(stream, "HTTP/1.1 {}", answer.replacen("\r\n", "\r\nConnection: close\r\n", 1));
+            }
+        });
+        let agent: ureq::Agent = ureq::Agent::config_builder().max_redirects(0).build().into();
+        let icon = download(&agent, &format!("{address}/one"));
+        assert_eq!(icon, Some(("image/png".to_string(), b"abc".to_vec())));
+        assert_eq!(download(&agent, &format!("{address}/round")), None, "it leads nowhere");
     }
 
     #[test]

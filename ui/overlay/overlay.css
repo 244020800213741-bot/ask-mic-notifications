@@ -93,6 +93,10 @@ body::after {
   text-wrap: pretty;
 }
 
+.note.warn {
+  color: var(--warning);
+}
+
 .section {
   padding: 12px 15px;
   border-top: 1px solid var(--border-subtle);
@@ -448,7 +452,6 @@ body::after {
   text-align: center;
 }
 
-:root[data-theme="clean-light"] .mono,
 :root[data-polarity="light"] .mono {
   background: hsl(var(--hue, 220) 32% 88%);
   color: hsl(var(--hue, 220) 42% 28%);
@@ -513,6 +516,16 @@ body::after {
 
 .count-row span {
   color: var(--text-primary);
+}
+
+.refused {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.refused .note {
+  flex: 1;
 }
 
 #panel[data-panel="shield"] .actions .btn {
@@ -636,6 +649,14 @@ body::after {
 
 .dl-size.failed {
   color: var(--danger);
+}
+
+.dl-ask {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 16px;
 }
 
 .dl-bar {
@@ -794,6 +815,37 @@ body::after {
   pointer-events: none;
 }
 
+/* As wide as the card, with the shape that `pictures::CARD` in Rust has. Its place is there before the
+   picture is, so the card doesn't move when it comes. */
+.hc-picture {
+  display: grid;
+  place-items: center;
+  width: calc(100% + 30px);
+  margin: -12px -15px 8px;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  background: var(--bg-page);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.hc-picture > img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top;
+}
+
+.hc-picture .site-icon,
+.hc-picture .site-icon > * {
+  width: 32px;
+  height: 32px;
+  font-size: var(--text-md);
+}
+
+.hc-picture .ship-mark {
+  color: var(--text-tertiary);
+}
+
 .hc-title {
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -814,16 +866,48 @@ body::after {
   font-size: var(--text-sm);
 }
 
+.hc-address,
 .hc-meta {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: 6px;
   color: var(--text-secondary);
+}
+
+.hc-address .icon {
+  width: 12px;
+  height: 12px;
+  color: var(--text-tertiary);
+}
+
+.hc-address.is-insecure .icon {
+  color: var(--warning);
+}
+
+.hc-path {
+  color: var(--text-tertiary);
+}
+
+.hc-meta {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .hc-meta .hc-line {
   flex: 1;
+}
+
+.hc-memory {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+.hc-memory.is-text {
+  color: var(--text-secondary);
+  font-family: inherit;
 }
 
 /* ---------- Context menus ---------- */
@@ -909,4 +993,74 @@ body::after {
 
 .accounts {
   padding-top: 0;
+}
+
+/* ---------- Time Machine ---------- */
+.machine-line {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 8px 8px 15px;
+  font-size: var(--text-sm);
+}
+
+.machine-line span {
+  flex: 1;
+}
+
+.machine-line .icon {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.machine-line[data-state="saved"] .icon {
+  color: var(--accent-text);
+}
+
+.snapshots {
+  margin: -6px -8px 0;
+}
+
+.snapshot {
+  width: 100%;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  text-align: left;
+}
+
+.snapshot:hover {
+  background: var(--bg-hover);
+}
+
+.snapshot .when {
+  flex: 1;
+}
+
+.snapshot .delta,
+.snapshot .hash {
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.snapshot .delta {
+  display: flex;
+  gap: 6px;
+}
+
+.snapshot .plus {
+  color: var(--success);
+}
+
+.snapshot .minus {
+  color: var(--danger);
 }

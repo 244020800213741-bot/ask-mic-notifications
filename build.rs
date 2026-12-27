@@ -131,6 +131,7 @@ mod asset_minify {
         "ui/pages/pages.css",
         "ui/pages/settings.css",
         "ui/pages/stats.css",
+        "ui/pages/timemachine.css",
         "ui/pages/welcome.css",
         "ui/pages/error.css",
         "ui/overlay/overlay.css",
@@ -138,7 +139,8 @@ mod asset_minify {
 
     const JS_FILES: &[&str] = &[
         "ui/shared/common.js",
-        "ui/shared/shortcuts.js",
+        "ui/shared/newtab.js",
+        "ui/shared/link_preview.js",
         "ui/chrome/app.js",
         "ui/chrome/ntp.js",
         "ui/overlay/overlay.js",
@@ -155,6 +157,8 @@ mod asset_minify {
         "ui/pages/passwords.js",
         "ui/pages/error.js",
         "ui/pages/stats.js",
+        "ui/pages/timemachine.js",
+        "ui/pages/timemachine_compare.js",
     ];
 
     const HTML_FILES: &[&str] = &[
@@ -168,6 +172,7 @@ mod asset_minify {
         "ui/pages/notfound.html",
         "ui/pages/https_warning.html",
         "ui/pages/welcome.html",
+        "ui/pages/timemachine.html",
         "ui/pages/passwords.html",
         "ui/pages/error.html",
         "ui/pages/stats.html",
@@ -301,7 +306,9 @@ mod windows_rc {
         let rc_path = out_dir.join("gunwale.rc");
         let res_path = out_dir.join("gunwale.res");
 
-        let rc_contents = generate_rc(&icon_path);
+        let manifest = manifest_dir.join("packaging").join("windows").join("gunwale.manifest");
+        println!("cargo:rerun-if-changed={}", manifest.display());
+        let rc_contents = generate_rc(&icon_path, &manifest);
         if let Err(err) = fs::write(&rc_path, rc_contents) {
             println!("cargo:warning=Failed to write {}: {err}", rc_path.display());
             return;
@@ -333,8 +340,9 @@ mod windows_rc {
         }
     }
 
-    fn generate_rc(icon_path: &Path) -> String {
+    fn generate_rc(icon_path: &Path, manifest: &Path) -> String {
         let escaped_icon = escape_rc_string(&icon_path.to_string_lossy());
+        let escaped_manifest = escape_rc_string(&manifest.to_string_lossy());
         let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
         let escaped_version = escape_rc_string(&version);
         let major = parse_u16_env("CARGO_PKG_VERSION_MAJOR");
@@ -345,6 +353,7 @@ mod windows_rc {
             concat!(
                 "#pragma code_page(65001)\r\n",
                 "1 ICON \"{icon}\"\r\n",
+                "1 24 \"{manifest}\"\r\n",
                 "\r\n",
                 "1 VERSIONINFO\r\n",
                 "FILEVERSION {major},{minor},{patch},0\r\n",
@@ -376,6 +385,7 @@ mod windows_rc {
                 "END\r\n",
             ),
             icon = escaped_icon,
+            manifest = escaped_manifest,
             major = major,
             minor = minor,
             patch = patch,

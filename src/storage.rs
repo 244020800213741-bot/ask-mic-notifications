@@ -27,7 +27,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::functions::{Context, FunctionFlags};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::autocomplete::{Candidates, Typed};
@@ -166,7 +167,7 @@ pub enum DownloadState {
 }
 
 impl DownloadState {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::InProgress => "inProgress",
             Self::Paused => "paused",
@@ -213,6 +214,35 @@ pub struct ClearSelection {
     pub since: Option<i64>,
 }
 
+/// A file next to the database: its name with something more at the end.
+fn beside(path: &Path, ending: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(ending);
+    PathBuf::from(name)
+}
+
+/// Where a damaged database goes ([`Store::open_or_start_again`]).
+fn set_aside(path: &Path) -> PathBuf {
+    beside(path, ".corrupt")
+}
+
+/// SQL for "one of `columns` holds the text", and the value of its parameter `?1`. SQLite compares
+/// letters without case only from A to Z: any other text goes through [`holds`].
+fn search(text: &str, columns: [&str; 2]) -> (String, String) {
+    let found = |test: &str| columns.map(|column| test.replace("{}", column)).join(" OR ");
+    if text.is_ascii() {
+        (found("{} LIKE ?1 ESCAPE '\\'"), like_pattern(text))
+    } else {
+        (found("holds({}, ?1)"), text.to_lowercase())
+    }
+}
+
+/// Whether a text of the database holds one in small letters.
+fn holds(ctx: &mut Context<'_>) -> rusqlite::Result<bool> {
+    let (text, wanted) = (ctx.get_raw(0).as_str()?, ctx.get_raw(1).as_str()?);
+    Ok(text.to_lowercase().contains(wanted))
+}
+
 /// Escape `%`, `_` and `\` for a `LIKE ... ESCAPE '\'` pattern.
 fn like_pattern(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
@@ -247,6 +277,26 @@ impl Store {
         Self::init(conn)
     }
 
+    /// [`Self::open`], and when the file is no database any more, a new one. The damaged file stays
+    /// beside it: without this, history and bookmarks would be empty and refuse new ones for good.
+    fn open_or_start_again(path: &Path) -> rusqlite::Result<Self> {
+        let error = match Self::open(path) {
+            Err(e) if matches!(e.sqlite_error_code(), Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)) => e,
+            other => return other,
+        };
+        let aside = set_aside(path);
+        tracing::error!("{} is damaged ({error}); it is now {}", path.display(), aside.display());
+        if let Err(e) = std::fs::rename(path, &aside) {
+            tracing::error!("could not move it: {e}");
+            return Err(error);
+        }
+        // They belong to the file that is gone.
+        for ending in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(beside(path, ending));
+        }
+        Self::open(path)
+    }
+
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
@@ -260,6 +310,14 @@ impl Store {
         conn.pragma_update(None, "temp_store", "FILE")?;
         conn.pragma_update(None, "cache_size", -256)?;
         conn.pragma_update(None, "mmap_size", 0)?;
+        // What is deleted is overwritten: it could be read in the file otherwise.
+        conn.pragma_update(None, "secure_delete", "ON")?;
+        conn.create_scalar_function(
+            "holds",
+            2,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            holds,
+        )?;
         let store = Self { conn };
         store.migrate()?;
         store.sync_local_offset();
@@ -490,6 +548,8 @@ impl Store {
 
     // ---------------------------------------------------------------- history
 
+    /// A page that came with an import belongs to the person once it is visited here: undoing the
+    /// import leaves it.
     pub fn record_visit(&self, url: &str, title: &str, at: i64) -> rusqlite::Result<()> {
         if !is_recordable(url) {
             return Ok(());
@@ -500,6 +560,7 @@ impl Store {
              ON CONFLICT(url) DO UPDATE SET
                  visit_count = visit_count + 1,
                  last_visit = excluded.last_visit,
+                 import_batch_id = NULL,
                  title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE title END",
             params![url, title, at],
         )?;
@@ -530,13 +591,12 @@ impl Store {
 
     /// Most recent first, optionally filtered by text in the title or URL.
     pub fn history(&self, query: &str, limit: usize, offset: usize) -> rusqlite::Result<Vec<HistoryEntry>> {
-        let mut stmt = self.conn.prepare_cached(
+        let (found, text) = search(query.trim(), ["url", "title"]);
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT url, title, visit_count, last_visit FROM history
-             WHERE ?1 = '' OR url LIKE ?2 ESCAPE '\\' OR title LIKE ?2 ESCAPE '\\'
-             ORDER BY last_visit DESC LIMIT ?3 OFFSET ?4",
-        )?;
-        let q = query.trim();
-        let rows = stmt.query_map(params![q, like_pattern(q), limit as i64, offset as i64], |r| {
+             WHERE {found} ORDER BY last_visit DESC LIMIT ?2 OFFSET ?3"
+        ))?;
+        let rows = stmt.query_map(params![text, limit as i64, offset as i64], |r| {
             Ok(HistoryEntry {
                 url: r.get(0)?,
                 title: r.get(1)?,
@@ -581,25 +641,27 @@ impl Store {
             s.push('%');
             s
         };
-        let mut stmt = self.conn.prepare_cached(
+        let (visited, text) = search(&q, ["h.url", "h.title"]);
+        let (bookmarked, _) = search(&q, ["b.url", "b.title"]);
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT url, title, bm FROM (
                  SELECT h.url AS url, h.title AS title, (b.url IS NOT NULL) AS bm,
                         h.visit_count AS visits, h.last_visit AS recent
                    FROM history h LEFT JOIN bookmarks b ON b.url = h.url
-                  WHERE h.url LIKE ?1 ESCAPE '\\' OR h.title LIKE ?1 ESCAPE '\\'
+                  WHERE {visited}
                  UNION ALL
                  SELECT b.url, b.title, 1, 0, b.added_at
                    FROM bookmarks b
-                  WHERE (b.url LIKE ?1 ESCAPE '\\' OR b.title LIKE ?1 ESCAPE '\\')
+                  WHERE ({bookmarked})
                     AND NOT EXISTS (SELECT 1 FROM history h WHERE h.url = b.url))
              ORDER BY (url LIKE ?2 ESCAPE '\\' OR url LIKE ?3 ESCAPE '\\'
                        OR url LIKE ?4 ESCAPE '\\' OR url LIKE ?5 ESCAPE '\\') DESC,
                       bm DESC, visits DESC, recent DESC
-             LIMIT ?6",
-        )?;
+             LIMIT ?6"
+        ))?;
         let rows = stmt.query_map(
             params![
-                like_pattern(&q),
+                text,
                 host_prefix("https://"),
                 host_prefix("https://www."),
                 host_prefix("http://"),
@@ -691,13 +753,11 @@ impl Store {
 
     /// In the user's order (oldest first), optionally filtered.
     pub fn bookmarks(&self, query: &str) -> rusqlite::Result<Vec<Bookmark>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT url, title, added_at, folder_id FROM bookmarks
-             WHERE ?1 = '' OR url LIKE ?2 ESCAPE '\\' OR title LIKE ?2 ESCAPE '\\'
-             ORDER BY position ASC",
-        )?;
-        let q = query.trim();
-        let rows = stmt.query_map(params![q, like_pattern(q)], |r| {
+        let (found, text) = search(query.trim(), ["url", "title"]);
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT url, title, added_at, folder_id FROM bookmarks WHERE {found} ORDER BY position ASC"
+        ))?;
+        let rows = stmt.query_map(params![text], |r| {
             Ok(Bookmark { url: r.get(0)?, title: r.get(1)?, added_at: r.get(2)?, favicon: None, folder_id: r.get(3)? })
         })?;
         let mut out = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1267,90 +1327,6 @@ impl Store {
         }
     }
 
-    /// Batch-import bookmarks inside one transaction, deduplicating by URL.
-    /// Returns `(inserted, skipped)`.
-    pub fn import_bookmarks_batch(&self, items: &[(String, String, i64)]) -> rusqlite::Result<(usize, usize)> {
-        if items.is_empty() {
-            return Ok((0, 0));
-        }
-        let now = unix_now();
-        let mut inserted = 0usize;
-        let mut skipped = 0usize;
-        self.conn.execute_batch("BEGIN")?;
-        let res = (|| -> rusqlite::Result<()> {
-            let mut position: i64 =
-                self.conn.query_row("SELECT COALESCE(MAX(position), 0) FROM bookmarks", [], |r| r.get(0))?;
-            let mut stmt = self.conn.prepare_cached(
-                "INSERT OR IGNORE INTO bookmarks (url, title, added_at, position) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for (url, title, added_at) in items {
-                let (url, added_at) = (&*lower_host(url), sane_time(*added_at, now));
-                if !is_recordable(url) {
-                    skipped += 1;
-                    continue;
-                }
-                position += 1;
-                let n = stmt.execute(params![url, title, added_at, position])?;
-                if n > 0 {
-                    inserted += 1;
-                } else {
-                    skipped += 1;
-                }
-            }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => {
-                self.conn.execute_batch("COMMIT")?;
-                Ok((inserted, skipped))
-            }
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
-        }
-    }
-
-    /// Batch-import history entries inside one transaction, preserving max visit counts and latest timestamps.
-    pub fn import_history_batch(&self, items: &[(String, String, i64, i64)]) -> rusqlite::Result<usize> {
-        if items.is_empty() {
-            return Ok(0);
-        }
-        let now = unix_now();
-        let mut imported = 0usize;
-        self.conn.execute_batch("BEGIN")?;
-        let res = (|| -> rusqlite::Result<()> {
-            let mut stmt = self.conn.prepare_cached(
-                "INSERT INTO history (url, title, visit_count, last_visit) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(url) DO UPDATE SET
-                     visit_count = MAX(visit_count, excluded.visit_count),
-                     last_visit = MAX(last_visit, excluded.last_visit),
-                     title = CASE WHEN title = '' AND excluded.title <> '' THEN excluded.title ELSE title END",
-            )?;
-            for (url, title, visits, last_visit) in items {
-                let (url, last_visit) = (&history_address(url), sane_time(*last_visit, now));
-                if !is_recordable(url) {
-                    continue;
-                }
-                let visits = (*visits).max(1);
-                stmt.execute(params![url, title, visits, last_visit])?;
-                imported += 1;
-            }
-            self.prune_history()?;
-            Ok(())
-        })();
-        match res {
-            Ok(()) => {
-                self.conn.execute_batch("COMMIT")?;
-                Ok(imported)
-            }
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
-        }
-    }
-
     pub fn favicon_by_key(&self, key: &str) -> rusqlite::Result<Option<(String, Vec<u8>)>> {
         self.conn
             .query_row("SELECT mime, data FROM favicons WHERE key = ?1", params![key], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -1437,9 +1413,13 @@ impl Store {
         Ok(())
     }
 
-    /// Downloads that were running when the browser last closed can never
-    /// finish; show them as interrupted.
+    /// Downloads that were running when the browser was killed can never
+    /// finish: show them as interrupted, and take away what they left on disk.
     pub fn fail_unfinished_downloads(&self, at: i64) -> rusqlite::Result<()> {
+        let mut unfinished = self.conn.prepare("SELECT path FROM downloads WHERE state = 'inProgress'")?;
+        for path in unfinished.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+            let _ = std::fs::remove_file(crate::downloader::part_path_for(Path::new(&path)));
+        }
         self.conn.execute(
             "UPDATE downloads SET state = 'failed', finished_at = ?1 WHERE state = 'inProgress'",
             params![at],
@@ -1467,15 +1447,15 @@ impl Store {
             "INSERT INTO stats_daily (
                  day, ads_blocked, trackers_blocked, cosmetic_hidden, params_stripped, https_upgrades,
                  page_visits, searches, tabs_opened, tabs_slept, memory_saved_kb, peak_tabs,
-                 energy_saver_secs, preload_hits, downloads_completed, downloads_bytes,
+                 energy_saver_secs, downloads_completed, downloads_bytes,
                  downloads_accelerated, download_speed_sum_bps, download_speed_samples,
                  download_peak_speed_bps, tod_0, tod_1, tod_2, tod_3
              ) VALUES (
                  ?1, ?2, ?3, ?4, ?5, ?6,
                  ?7, ?8, ?9, ?10, ?11, ?12,
-                 ?13, ?14, ?15, ?16,
-                 ?17, ?18, ?19,
-                 ?20, ?21, ?22, ?23, ?24
+                 ?13, ?14, ?15,
+                 ?16, ?17, ?18,
+                 ?19, ?20, ?21, ?22, ?23
              )
              ON CONFLICT(day) DO UPDATE SET
                  ads_blocked = ads_blocked + excluded.ads_blocked,
@@ -1490,7 +1470,6 @@ impl Store {
                  memory_saved_kb = memory_saved_kb + excluded.memory_saved_kb,
                  peak_tabs = MAX(peak_tabs, excluded.peak_tabs),
                  energy_saver_secs = energy_saver_secs + excluded.energy_saver_secs,
-                 preload_hits = preload_hits + excluded.preload_hits,
                  downloads_completed = downloads_completed + excluded.downloads_completed,
                  downloads_bytes = downloads_bytes + excluded.downloads_bytes,
                  downloads_accelerated = downloads_accelerated + excluded.downloads_accelerated,
@@ -1515,7 +1494,6 @@ impl Store {
                 to_i64(delta.memory_saved_kb),
                 to_i64(delta.peak_tabs),
                 to_i64(delta.energy_saver_secs),
-                to_i64(delta.preload_hits),
                 to_i64(delta.downloads_completed),
                 to_i64(delta.downloads_bytes),
                 to_i64(delta.downloads_accelerated),
@@ -1573,6 +1551,16 @@ impl Store {
         rows.collect()
     }
 
+    /// Ads and trackers blocked, and the bytes that sleeping tabs gave back, since the first day.
+    pub fn totals(&self) -> rusqlite::Result<(u64, u64)> {
+        let sum = |row: &rusqlite::Row<'_>, column| row.get::<_, i64>(column).map(|v| v.max(0) as u64);
+        self.conn.query_row(
+            "SELECT COALESCE(SUM(ads_blocked + trackers_blocked), 0), COALESCE(SUM(memory_saved_kb), 0) FROM stats_daily",
+            [],
+            |row| Ok((sum(row, 0)?, sum(row, 1)?.saturating_mul(1024))),
+        )
+    }
+
     /// Aggregate locally stored browsing, privacy, and performance stats for `range`.
     pub fn query_stats(&self, range: crate::stats::StatsRange) -> rusqlite::Result<crate::stats::StatsSnapshot> {
         use crate::stats::{DailyPoint, DomainStat, NamedCount, StatsRange, StatsSnapshot};
@@ -1599,7 +1587,6 @@ impl Store {
         let mut memory_saved_kb = 0u64;
         let mut peak_tabs = 0u64;
         let mut energy_saver_secs = 0u64;
-        let mut preload_hits = 0u64;
         let mut downloads_completed = 0u64;
         let mut downloads_bytes = 0u64;
         let mut downloads_accelerated = 0u64;
@@ -1613,7 +1600,7 @@ impl Store {
             let mut stmt = self.conn.prepare_cached(
                 "SELECT day, ads_blocked, trackers_blocked, cosmetic_hidden, params_stripped, https_upgrades,
                         page_visits, searches, tabs_opened, tabs_slept, memory_saved_kb, peak_tabs,
-                        energy_saver_secs, preload_hits, downloads_completed, downloads_bytes,
+                        energy_saver_secs, downloads_completed, downloads_bytes,
                         downloads_accelerated, download_speed_sum_bps, download_speed_samples,
                         download_peak_speed_bps, tod_0, tod_1, tod_2, tod_3
                    FROM stats_daily
@@ -1635,17 +1622,16 @@ impl Store {
                 let row_mem_kb = to_u64(r.get(10)?);
                 let row_peak_tabs = to_u64(r.get(11)?);
                 let row_energy = to_u64(r.get(12)?);
-                let row_preload = to_u64(r.get(13)?);
-                let row_dl_done = to_u64(r.get(14)?);
-                let row_dl_bytes = to_u64(r.get(15)?);
-                let row_dl_accel = to_u64(r.get(16)?);
-                let row_dl_speed_sum = to_u64(r.get(17)?);
-                let row_dl_speed_samples = to_u64(r.get(18)?);
-                let row_dl_peak = to_u64(r.get(19)?);
-                let row_tod0 = to_u64(r.get(20)?);
-                let row_tod1 = to_u64(r.get(21)?);
-                let row_tod2 = to_u64(r.get(22)?);
-                let row_tod3 = to_u64(r.get(23)?);
+                let row_dl_done = to_u64(r.get(13)?);
+                let row_dl_bytes = to_u64(r.get(14)?);
+                let row_dl_accel = to_u64(r.get(15)?);
+                let row_dl_speed_sum = to_u64(r.get(16)?);
+                let row_dl_speed_samples = to_u64(r.get(17)?);
+                let row_dl_peak = to_u64(r.get(18)?);
+                let row_tod0 = to_u64(r.get(19)?);
+                let row_tod1 = to_u64(r.get(20)?);
+                let row_tod2 = to_u64(r.get(21)?);
+                let row_tod3 = to_u64(r.get(22)?);
 
                 ads_blocked = ads_blocked.saturating_add(row_ads);
                 trackers_blocked = trackers_blocked.saturating_add(row_trackers);
@@ -1659,7 +1645,6 @@ impl Store {
                 memory_saved_kb = memory_saved_kb.saturating_add(row_mem_kb);
                 peak_tabs = peak_tabs.max(row_peak_tabs);
                 energy_saver_secs = energy_saver_secs.saturating_add(row_energy);
-                preload_hits = preload_hits.saturating_add(row_preload);
                 downloads_completed = downloads_completed.saturating_add(row_dl_done);
                 downloads_bytes = downloads_bytes.saturating_add(row_dl_bytes);
                 downloads_accelerated = downloads_accelerated.saturating_add(row_dl_accel);
@@ -1683,7 +1668,7 @@ impl Store {
         let total_blocked = ads_blocked.saturating_add(trackers_blocked);
         let estimated_data_saved_bytes =
             crate::stats::estimate_data_saved_bytes(ads_blocked, trackers_blocked, cosmetic_hidden);
-        let estimated_time_saved_ms = crate::stats::estimate_time_saved_ms(total_blocked, preload_hits);
+        let estimated_time_saved_ms = crate::stats::estimate_time_saved_ms(total_blocked);
         let memory_saved_bytes = memory_saved_kb.saturating_mul(1024);
         let avg_download_speed_bps = download_speed_sum_bps.checked_div(download_speed_samples).unwrap_or(0);
         let days_in_range = range.fixed_days().unwrap_or(daily.len() as u64);
@@ -1737,7 +1722,6 @@ impl Store {
             peak_tabs,
             tabs_opened,
             energy_saver_secs,
-            preload_hits,
             page_visits,
             searches,
             downloads_completed,
@@ -1777,8 +1761,19 @@ impl Store {
                 }
                 None => {
                     self.conn.execute("DELETE FROM history", [])?;
+                    if let Some(path) = self.conn.path() {
+                        let _ = std::fs::remove_file(set_aside(Path::new(path)));
+                    }
                 }
             }
+            // The statistics say which sites were visited, by day.
+            let first_day = what.since.map(|cutoff| {
+                crate::stats::day_key_from_unix(crate::stats::local_now_secs() - (unix_now() - cutoff).max(0))
+            });
+            self.conn.execute(
+                "DELETE FROM stats_domains WHERE kind = 'visited' AND (?1 IS NULL OR day >= ?1)",
+                params![first_day],
+            )?;
         }
         if what.downloads {
             match what.since {
@@ -1812,8 +1807,11 @@ impl Store {
         if what.bookmarks && what.history && what.since.is_none() {
             self.conn.execute("DELETE FROM import_batches", [])?;
         }
-        // Give the space back and keep the WAL from growing.
-        self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;")?;
+        // Writes the file again without the free places, where versions before 1.0-b8 left what they
+        // deleted, and gives the space back. The data is gone already if there is no room for it.
+        if let Err(e) = self.conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;") {
+            tracing::warn!("could not compact the database: {e}");
+        }
         Ok(())
     }
 
@@ -1863,10 +1861,14 @@ pub enum Query {
     Stats {
         range: crate::stats::StatsRange,
     },
+    /// What the New Tab page sums up.
+    Totals,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
+    /// The database could not be read.
+    Failed,
     History {
         text: String,
         offset: usize,
@@ -1898,15 +1900,9 @@ pub enum Answer {
     },
     /// Bookmarks changed (added, renamed or removed).
     BookmarksChanged,
-    /// Batch import finished.
-    Imported {
-        bookmarks_imported: usize,
-        bookmarks_skipped: usize,
-        history_imported: usize,
-    },
     BookmarkFolders(Vec<BookmarkFolder>),
     LatestImportBatch(Option<ImportBatchSummary>),
-    ImportBatchV3 {
+    Imported {
         batch_id: String,
         bookmarks_added: usize,
         folders_added: usize,
@@ -1915,8 +1911,13 @@ pub enum Answer {
         history_skipped: usize,
     },
     ImportUndone(UndoImportResult),
-    Cleared,
+    /// Whether what was chosen is gone.
+    Cleared(bool),
     StatsLoaded(Box<crate::stats::StatsSnapshot>),
+    Totals {
+        blocked: u64,
+        memory_saved_bytes: u64,
+    },
     StatsReset,
 }
 
@@ -1927,6 +1928,7 @@ pub struct StorageEvent {
 }
 
 type FaviconResponder = Box<dyn FnOnce(Option<(String, Vec<u8>)>) + Send>;
+type FileResponder = Box<dyn FnOnce(Option<Vec<u8>>) + Send>;
 
 pub enum Job {
     RecordVisit {
@@ -1972,6 +1974,15 @@ pub enum Job {
         key: String,
         respond: FaviconResponder,
     },
+    /// Read a file of the profile for the internal protocol.
+    ReadFile {
+        path: PathBuf,
+        respond: FileResponder,
+    },
+    /// Delete a file, after everything that was sent before to be written in it.
+    RemoveFile {
+        path: PathBuf,
+    },
     /// Is the stored icon of `origin` fresh? If not (or missing), the worker
     /// forwards the URL to the fetcher.
     CheckFavicon {
@@ -1997,12 +2008,6 @@ pub enum Job {
         tag: Tag,
         what: ClearSelection,
     },
-    /// Batch import from another browser or Netscape HTML.
-    ImportBatch {
-        tag: Tag,
-        bookmarks: Vec<(String, String, i64)>,
-        history: Vec<(String, String, i64, i64)>,
-    },
     CreateBookmarkFolder {
         tag: Tag,
         name: String,
@@ -2024,8 +2029,8 @@ pub enum Job {
         url: String,
         folder_id: Option<i64>,
     },
-    /// Schema v3 batch import preserving nested folders, duplicate policy, and batch undo metadata.
-    ImportBatchV3 {
+    /// What was read from another browser or a file, with its folders. It can be undone as a whole.
+    ImportBatch {
         tag: Tag,
         batch_id: String,
         source_name: String,
@@ -2109,7 +2114,7 @@ pub fn spawn(
     let join = std::thread::Builder::new()
         .name("storage".into())
         .spawn(move || {
-            let store = match Store::open(&path) {
+            let store = match Store::open_or_start_again(&path) {
                 Ok(s) => Some(s),
                 Err(e) => {
                     tracing::error!("could not open {}: {e}; history and bookmarks are disabled", path.display());
@@ -2152,6 +2157,14 @@ fn run(
             }
             continue;
         }
+        if let Job::ReadFile { path, respond } = job {
+            respond(std::fs::read(path).ok());
+            continue;
+        }
+        if let Job::RemoveFile { path } = &job {
+            let _ = std::fs::remove_file(path);
+            continue;
+        }
         if let Job::LoadFavicon { key, respond } = job {
             let found = store.as_ref().and_then(|s| s.favicon_by_key(&key).ok().flatten());
             if let Some((mime, data)) = &found
@@ -2162,9 +2175,26 @@ fn run(
             respond(found);
             continue;
         }
-        let Some(store) = store.as_mut() else { continue };
+        let asked = match &job {
+            Job::Query { tag, .. } => Some(*tag),
+            Job::QueryStats { .. } => Some(0),
+            _ => None,
+        };
+        let Some(store) = store.as_mut() else {
+            if let Job::Clear { tag, .. } = job {
+                sink(StorageEvent { tag, answer: Answer::Cleared(false) });
+            }
+            if let Some(tag) = asked {
+                sink(StorageEvent { tag, answer: Answer::Failed });
+            }
+            continue;
+        };
         if let Err(e) = handle(store, job, cache, sink, fetch) {
             tracing::warn!("storage error: {e}");
+            // Whoever asked waits for an answer.
+            if let Some(tag) = asked {
+                sink(StorageEvent { tag, answer: Answer::Failed });
+            }
         }
     }
     if let Some(store) = store.as_ref() {
@@ -2214,6 +2244,10 @@ fn handle(
                 Query::BookmarkFolders => Answer::BookmarkFolders(store.list_bookmark_folders()),
                 Query::LatestImportBatch => Answer::LatestImportBatch(store.latest_import_batch()),
                 Query::Stats { range } => Answer::StatsLoaded(Box::new(store.query_stats(range)?)),
+                Query::Totals => {
+                    let (blocked, memory_saved_bytes) = store.totals()?;
+                    Answer::Totals { blocked, memory_saved_bytes }
+                }
             };
             sink(StorageEvent { tag, answer });
         }
@@ -2260,7 +2294,10 @@ fn handle(
         }
         Job::RemoveDownload { id } => store.remove_download(id)?,
         Job::Clear { tag, what } => {
-            store.clear(what)?;
+            let cleared = store.clear(what);
+            if let Err(e) = &cleared {
+                tracing::warn!("could not clear the database: {e}");
+            }
             if what.favicons
                 && let Ok(mut c) = cache.lock()
             {
@@ -2269,23 +2306,8 @@ fn handle(
             if what.bookmarks {
                 sink(StorageEvent { tag: 0, answer: Answer::BookmarksChanged });
             }
-            sink(StorageEvent { tag, answer: Answer::Cleared });
-        }
-        Job::ImportBatch { tag, bookmarks, history } => {
-            let (bm_in, bm_skip) = store.import_bookmarks_batch(&bookmarks)?;
-            let hist_in = store.import_history_batch(&history)?;
-            if bm_in > 0 {
-                sink(StorageEvent { tag: 0, answer: Answer::BookmarksChanged });
-            }
-            store.shrink_memory();
-            sink(StorageEvent {
-                tag,
-                answer: Answer::Imported {
-                    bookmarks_imported: bm_in,
-                    bookmarks_skipped: bm_skip,
-                    history_imported: hist_in,
-                },
-            });
+            // Without an answer the page would wait for ever, and nothing could be cleared again.
+            sink(StorageEvent { tag, answer: Answer::Cleared(cleared.is_ok()) });
         }
         Job::CreateBookmarkFolder { tag, name, parent_id, is_toolbar } => {
             let _ = store.create_bookmark_folder(&name, parent_id, is_toolbar);
@@ -2312,7 +2334,7 @@ fn handle(
                 sink(StorageEvent { tag: 0, answer: Answer::BookmarksChanged });
             }
         }
-        Job::ImportBatchV3 {
+        Job::ImportBatch {
             tag,
             batch_id,
             source_name,
@@ -2347,7 +2369,7 @@ fn handle(
             store.shrink_memory();
             sink(StorageEvent {
                 tag,
-                answer: Answer::ImportBatchV3 {
+                answer: Answer::Imported {
                     batch_id,
                     bookmarks_added: bm_added,
                     folders_added,
@@ -2375,7 +2397,11 @@ fn handle(
             store.reset_stats()?;
             sink(StorageEvent { tag: 0, answer: Answer::StatsReset });
         }
-        Job::LoadFavicon { .. } | Job::SaveFile { .. } | Job::Shutdown => {}
+        Job::LoadFavicon { .. }
+        | Job::SaveFile { .. }
+        | Job::ReadFile { .. }
+        | Job::RemoveFile { .. }
+        | Job::Shutdown => {}
     }
     Ok(())
 }
@@ -2386,6 +2412,26 @@ mod tests {
 
     fn store() -> Store {
         Store::open_in_memory().unwrap()
+    }
+
+    #[test]
+    fn a_damaged_file_makes_room_for_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.sqlite3");
+        let damaged = [b'?'; 4096];
+        std::fs::write(&path, damaged).unwrap();
+        std::fs::write(dir.path().join("storage.sqlite3-wal"), b"old").unwrap();
+        assert!(Store::open(&path).is_err());
+
+        let store = Store::open_or_start_again(&path).unwrap();
+        store.add_bookmark("https://a.test/", "A", 1).unwrap();
+        drop(store);
+        assert_eq!(std::fs::read(dir.path().join("storage.sqlite3.corrupt")).unwrap(), damaged, "nothing is thrown away");
+        let again = Store::open_or_start_again(&path).unwrap();
+        assert!(again.is_bookmarked("https://a.test/").unwrap(), "a good file is left alone");
+        // A folder in its place is no damaged file.
+        assert!(Store::open_or_start_again(dir.path()).is_err());
+        assert!(dir.path().is_dir());
     }
 
     #[test]
@@ -2451,12 +2497,16 @@ mod tests {
         let now = unix_now();
         s.record_visit("https://me:secret@a.test/x", "A", now).unwrap();
         let far = i64::MAX / 1_000_000;
-        s.import_history_batch(&[
-            ("HTTPS://B.Test/Path".into(), "B".into(), 1, far),
-            ("https://u:p@c.test/".into(), "C".into(), 1, -5),
-        ])
-        .unwrap();
-        s.import_bookmarks_batch(&[("https://GitHub.com/".into(), "G".into(), far)]).unwrap();
+        let entry = |url: &str, title: &str, last_visit| HistoryEntry {
+            url: url.into(),
+            title: title.into(),
+            visit_count: 1,
+            last_visit,
+            favicon: None,
+        };
+        s.import_history_with_batch(&[entry("HTTPS://B.Test/Path", "B", far), entry("https://u:p@c.test/", "C", -5)], None);
+        let github = ImportBookmark { url: "https://GitHub.com/".into(), title: "G".into(), added_at: far, folder_index: None };
+        s.import_bookmarks_with_folders(&[], &[github], "", DuplicatePolicy::Skip);
         s.add_download("https://me:secret@a.test/f.zip", "/tmp/f.zip", "f.zip", now).unwrap();
         let all = s.history("", 10, 0).unwrap();
         let urls: Vec<&str> = all.iter().map(|e| e.url.as_str()).collect();
@@ -2672,11 +2722,136 @@ mod tests {
         assert_eq!(d.state, DownloadState::Completed);
         assert_eq!(d.path, "/tmp/f (1).zip");
         assert_eq!(d.received, 2048);
-        let id2 = s.add_download("https://a.com/g.zip", "/tmp/g.zip", "g.zip", 30).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (file, part) = (dir.path().join("g.zip"), dir.path().join("g.zip.gwpart"));
+        let mine = dir.path().join("other.zip.gwpart");
+        for path in [&file, &part, &mine] {
+            std::fs::write(path, "x").unwrap();
+        }
+        let id2 = s.add_download("https://a.com/g.zip", file.to_str().unwrap(), "g.zip", 30).unwrap();
         s.fail_unfinished_downloads(40).unwrap();
         assert_eq!(s.downloads(10).unwrap()[0].state, DownloadState::Failed);
+        assert!(!part.exists(), "what a killed browser left");
+        assert!(file.exists() && mine.exists(), "and nothing else");
         s.remove_download(id2).unwrap();
         assert_eq!(s.downloads(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn text_is_found_whatever_its_case() {
+        let s = store();
+        for (at, (url, title)) in [
+            ("https://epoca.example/", "ÉPOCA Negócios"),
+            ("https://ya.example/", "Яндекс"),
+            ("https://strasse.example/", "Straße"),
+            ("https://plain.example/%C3%89", "Nothing else"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.record_visit(url, title, at as i64).unwrap();
+            s.add_bookmark(url, title, at as i64).unwrap();
+        }
+        for (typed, wanted) in [
+            ("época", "https://epoca.example/"),
+            ("Época neg", "https://epoca.example/"),
+            ("яндекс", "https://ya.example/"),
+            ("ЯНД", "https://ya.example/"),
+            ("STRAß", "https://strasse.example/"),
+            ("NEG", "https://epoca.example/"),
+        ] {
+            let one = |found: Vec<String>| assert_eq!(found, [wanted], "{typed}");
+            one(s.history(typed, 10, 0).unwrap().into_iter().map(|e| e.url).collect());
+            one(s.bookmarks(typed).unwrap().into_iter().map(|b| b.url).collect());
+            one(s.suggest(typed, 10).unwrap().into_iter().map(|p| p.url).collect());
+        }
+        assert!(s.history("é_oca", 10, 0).unwrap().is_empty(), "no letter stands for another");
+        assert_eq!(s.history(" ", 10, 0).unwrap().len(), 4);
+        assert_eq!(s.bookmarks("").unwrap().len(), 4);
+    }
+
+    /// What was visited must not be readable in the files either.
+    #[test]
+    fn nothing_of_the_history_stays_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.sqlite3");
+        std::fs::write(set_aside(&path), "https://secret.example/ of a damaged file").unwrap();
+        let mut s = Store::open(&path).unwrap();
+        for i in 0..400 {
+            s.record_visit(&format!("https://secret.example/{i}"), "A secret title", 1_000 + i).unwrap();
+        }
+        s.add_bookmark("https://kept.example/", "Kept", 1).unwrap();
+        s.record_stats_delta(&crate::stats::StatsDelta {
+            day_key: "2026-01-05".into(),
+            page_visits: 400,
+            visited_domains: vec![("secret.example".into(), 400)],
+            blocked_domains: vec![("ads.example".into(), 3)],
+            ..Default::default()
+        })
+        .unwrap();
+        let readable = |word: &str| {
+            std::fs::read_dir(dir.path()).unwrap().flatten().any(|file| {
+                let bytes = std::fs::read(file.path()).unwrap_or_default();
+                bytes.windows(word.len()).any(|part| part == word.as_bytes())
+            })
+        };
+        assert!(readable("secret.example"));
+        let before = std::fs::metadata(&path).unwrap().len();
+        s.clear(ClearSelection { history: true, ..Default::default() }).unwrap();
+        assert!(!readable("secret.example") && !readable("A secret title"));
+        assert!(readable("kept.example") && readable("ads.example"));
+        assert!(std::fs::metadata(&path).unwrap().len() < before, "the space goes back");
+        let stats = s.query_stats(crate::stats::StatsRange::All).unwrap();
+        assert_eq!((stats.page_visits, stats.top_visited_domains.len()), (400, 0), "numbers without names");
+        // One page alone.
+        s.record_visit("https://other.example/a", "Other", 5_000).unwrap();
+        s.delete_history_url("https://other.example/a").unwrap();
+        s.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        assert!(!readable("other.example"));
+    }
+
+    #[test]
+    fn the_sites_of_the_last_days_go_with_the_history_of_that_time() {
+        let mut s = store();
+        let today = crate::stats::current_day_key();
+        for (day, site) in [("2020-01-01", "old.example"), (today.as_str(), "new.example")] {
+            let visited_domains = vec![(site.to_string(), 1)];
+            s.record_stats_delta(&crate::stats::StatsDelta { day_key: day.into(), visited_domains, ..Default::default() }).unwrap();
+        }
+        let since = Some(unix_now() - 60);
+        s.clear(ClearSelection { history: true, since, ..Default::default() }).unwrap();
+        let left = s.query_stats(crate::stats::StatsRange::All).unwrap().top_visited_domains;
+        assert_eq!(left.iter().map(|d| d.domain.as_str()).collect::<Vec<_>>(), ["old.example"]);
+    }
+
+    #[test]
+    fn a_page_visited_after_an_import_stays_when_the_import_is_undone() {
+        let s = store();
+        let page =
+            |url: &str| HistoryEntry { url: url.into(), title: String::new(), visit_count: 1, last_visit: 5, favicon: None };
+        s.import_history_with_batch(&[page("https://a.example/"), page("https://b.example/")], Some("one"));
+        s.record_visit("https://a.example/", "A", 50).unwrap();
+        s.undo_import_batch("one");
+        let left: Vec<String> = s.history("", 10, 0).unwrap().into_iter().map(|e| e.url).collect();
+        assert_eq!(left, ["https://a.example/"]);
+    }
+
+    #[test]
+    fn clearing_always_gets_an_answer() {
+        let (tx, rx) = mpsc::channel();
+        let sink = move |event| drop(tx.send(event));
+        let ask = |store| {
+            let (jobs, work) = mpsc::channel();
+            jobs.send(Job::Clear { tag: 7, what: ClearSelection { history: true, ..Default::default() } }).unwrap();
+            drop(jobs);
+            run(store, work, &favicons::shared_cache(), &sink, &|_, _| {});
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+        };
+        assert_eq!(ask(None), StorageEvent { tag: 7, answer: Answer::Cleared(false) }, "no database could be opened");
+        let broken = store();
+        broken.conn.execute_batch("DROP TABLE history").unwrap();
+        assert_eq!(ask(Some(broken)), StorageEvent { tag: 7, answer: Answer::Cleared(false) });
+        assert_eq!(ask(Some(store())), StorageEvent { tag: 7, answer: Answer::Cleared(true) });
     }
 
     #[test]
@@ -2716,8 +2891,50 @@ mod tests {
         assert!(matches!(ev.answer, Answer::History { ref entries, .. } if entries.len() == 1));
         let file = dir.path().join("cfg").join("x.json");
         h.send(Job::SaveFile { path: file.clone(), bytes: b"{}".to_vec() });
+        // Jobs keep their order: what is read is what was written, and what is deleted stays deleted.
+        let note = dir.path().join("note");
+        let (tx, read) = mpsc::channel();
+        for text in ["one", "two"] {
+            h.send(Job::SaveFile { path: note.clone(), bytes: text.into() });
+            let tx = tx.clone();
+            h.send(Job::ReadFile { path: note.clone(), respond: Box::new(move |bytes| tx.send(bytes).unwrap()) });
+        }
+        h.send(Job::RemoveFile { path: note.clone() });
         worker.shutdown();
         assert_eq!(std::fs::read(&file).unwrap(), b"{}", "pending writes are flushed on shutdown");
+        assert_eq!(read.try_iter().map(Option::unwrap).collect::<Vec<_>>(), [b"one", b"two"]);
+        assert!(!note.exists());
+    }
+
+    #[test]
+    fn a_question_that_fails_is_answered_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite3");
+        let (tx, rx) = mpsc::channel();
+        let mut worker = spawn(path.clone(), favicons::shared_cache(), move |e| drop(tx.send(e)), |_, _| {});
+        let history = || Query::History { text: String::new(), limit: 5, offset: 0 };
+        let answer = || rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        worker.handle.send(Job::Query { tag: 1, query: history() });
+        assert!(matches!(answer(), StorageEvent { tag: 1, answer: Answer::History { .. } }));
+
+        Connection::open(&path).unwrap().execute_batch("DROP TABLE history; DROP TABLE stats_daily;").unwrap();
+        worker.handle.send(Job::Query { tag: 2, query: history() });
+        worker.handle.send(Job::QueryStats { range: crate::stats::StatsRange::Today });
+        worker.handle.send(Job::Query { tag: 3, query: Query::Bookmarks { text: String::new() } });
+        assert!(matches!(answer(), StorageEvent { tag: 2, answer: Answer::Failed }));
+        assert!(matches!(answer(), StorageEvent { tag: 0, answer: Answer::Failed }));
+        assert!(matches!(answer(), StorageEvent { tag: 3, answer: Answer::Bookmarks(_) }), "the others go on");
+        worker.shutdown();
+
+        // A folder where the file should be: nothing can be opened.
+        let folder = dir.path().join("folder.sqlite3");
+        std::fs::create_dir(&folder).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut worker = spawn(folder, favicons::shared_cache(), move |e| drop(tx.send(e)), |_, _| {});
+        worker.handle.send(Job::Query { tag: 4, query: history() });
+        let event = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(matches!(event, StorageEvent { tag: 4, answer: Answer::Failed }));
+        worker.shutdown();
     }
 
     #[test]
@@ -2986,7 +3203,6 @@ mod tests {
             memory_saved_kb: 64 * 1024,
             peak_tabs: 8,
             energy_saver_secs: 90,
-            preload_hits: 2,
             downloads_completed: 1,
             downloads_bytes: 1_000_000,
             downloads_accelerated: 1,
@@ -3071,7 +3287,7 @@ mod tests {
         );
         assert_eq!(
             today_snap.estimated_time_saved_ms,
-            crate::stats::estimate_time_saved_ms(20, 2)
+            crate::stats::estimate_time_saved_ms(20)
         );
         assert_eq!(today_snap.memory_saved_bytes, 64 * 1024 * 1024);
         assert_eq!(today_snap.peak_tabs, 8);
@@ -3127,11 +3343,14 @@ mod tests {
         assert_eq!(all.page_visits, 76);
         assert_eq!(all.daily.len(), 4);
         assert_eq!(all.daily[0].day, day_60_ago);
+        assert_eq!(s.totals().unwrap(), (all.total_blocked, all.memory_saved_bytes));
+        assert!(all.memory_saved_bytes > 0);
 
         // Reset clears every stats table cleanly.
         s.reset_stats().unwrap();
         let after_reset = s.query_stats(StatsRange::All).unwrap();
         assert_eq!(after_reset.total_blocked, 0);
+        assert_eq!(s.totals().unwrap(), (0, 0));
         assert_eq!(after_reset.page_visits, 0);
         assert!(after_reset.daily.is_empty());
         assert!(after_reset.top_blocked_domains.is_empty());
