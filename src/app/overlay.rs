@@ -682,7 +682,7 @@ impl Browser {
                     "listsMissing": self.lists_are_missing(),
                     "refusedWindow": self.refused_windows.get(&active.id).and_then(|url| navigation::host_of(url)),
                     "protections": {
-                        "resistFingerprinting": p.resist_fingerprinting,
+                        "resistFingerprinting": p.resist_fingerprinting && host != crate::privacy::SIGN_IN_OF_GOOGLE,
                         "blockWebgl": p.block_webgl,
                         "httpsOnly": p.https_only,
                         "webrtcIpProtection": p.webrtc_ip_protection,

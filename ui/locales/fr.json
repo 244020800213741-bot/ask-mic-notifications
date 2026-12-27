@@ -491,7 +491,7 @@
       },
       "fingerprintingGroup": "Appareil et autorisations",
       "resistFingerprinting": "Masquer les détails de l’appareil",
-      "resistFingerprintingHint": "Modifie légèrement ce que les sites peuvent lire sur votre affichage, votre son et votre matériel, pour qu’il soit plus difficile de vous reconnaître.",
+      "resistFingerprintingHint": "Modifie légèrement ce que les sites peuvent lire sur votre affichage, votre son et votre matériel, pour qu’il soit plus difficile de vous reconnaître. La page de connexion de Google n’est pas concernée, car elle refuse les navigateurs qui le font.",
       "blockWebgl": "Bloquer les graphismes 3D (WebGL)",
       "blockWebglHint": "Les cartes, jeux et visionneuses 3D peuvent cesser de fonctionner.",
       "blockWebgpu": "Bloquer les graphismes avancés (WebGPU)",

@@ -209,6 +209,28 @@ fn calls_work_and_sites_do_not_learn_the_local_address() {
     run(&scenario(&script(trusted), ""));
 }
 
+/// The view was made for another site, so the script itself looks where it is.
+#[test]
+fn the_sign_in_page_of_google_sees_the_device_as_it_is() {
+    use gunwale::privacy::{PrivacySettings, SIGN_IN_OF_GOOGLE, build_protection_script};
+    let script = build_protection_script(&PrivacySettings::strict(), Some("www.youtube.com"), 1);
+    for (site, cores) in [("www.youtube.com", 4), (SIGN_IN_OF_GOOGLE, 16)] {
+        run(&format!(
+            r#"
+            Navigator = function () {{}};
+            Navigator.prototype = {{
+                get hardwareConcurrency() {{ return 16; }},
+                get plugins() {{ return ["PDF Viewer"]; }},
+            }};
+            navigator = new Navigator();
+            origin = "https://{site}";
+            {script}
+            same([navigator.hardwareConcurrency, navigator.plugins.length], [{cores}, 1], "{site}");
+        "#
+        ));
+    }
+}
+
 const TWO: &str = r#"
     var A = "https://a.example/", B = "https://b.example/page";
     show(1, A); same(ADDRESS.value, "a.example", "the first tab");

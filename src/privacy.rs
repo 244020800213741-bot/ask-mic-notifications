@@ -553,6 +553,12 @@ pub fn referrer_for_navigation(from_url: &str, to_url: &str, strict: bool) -> Op
     Some(format!("{}/", origin.ascii_serialization()))
 }
 
+/// The page where people sign in to Google and YouTube. It refuses the sign-in ("This browser or app
+/// may not be secure") when details of the device look made up, and there the person says who they are
+/// anyway. So the details stay as they are, and the script of each page looks where it is: a view keeps
+/// its script when it goes from one site to another.
+pub const SIGN_IN_OF_GOOGLE: &str = "accounts.google.com";
+
 /// Build the minimal JavaScript protection payload for `settings` and `host`.
 ///
 /// Only blocks that are enabled (and not exempted on `host`) are emitted. When
@@ -593,9 +599,11 @@ pub fn build_protection_script(settings: &PrivacySettings, host: Option<&str>, s
     if resist_fp {
         let seed_lo = (session_seed & 0xffff_ffff) as u32;
         let seed_hi = (session_seed >> 32) as u32;
+        // An empty frame has the origin of its page, but no address of its own.
         body.push_str(&format!(
-            "var seedA={seed_lo}>>>0,seedB={seed_hi}>>>0;\
-var org=(typeof location!==\"undefined\"&&location.origin)||\"\";\
+            "var org=(typeof origin===\"string\"&&origin)||(typeof location!==\"undefined\"&&location.origin)||\"\";\
+if(org!==\"https://{SIGN_IN_OF_GOOGLE}\"){{\
+var seedA={seed_lo}>>>0,seedB={seed_hi}>>>0;\
 var h1=(seedA^0x9e3779b9)>>>0,h2=(seedB^0x85ebca6b)>>>0;\
 for(var i=0;i<org.length;i++){{var ch=org.charCodeAt(i);h1=Math.imul(h1^ch,0x5bd1e995)>>>0;h2=Math.imul(h2^ch,0x27d4eb2d)>>>0;}}\
 h1=(h1^(h1>>>13))>>>0;h2=(h2^(h2>>>15))>>>0;\
@@ -608,6 +616,7 @@ function noiseBit(n){{return prng(n)<0.5?-1:1;}}"
         if !block_webgl {
             body.push_str(JS_FP_WEBGL_MASK);
         }
+        body.push('}');
     }
 
     if block_webgl {
@@ -656,7 +665,9 @@ const JS_FP_CANVAS: &str = r#"try{if(typeof CanvasRenderingContext2D!=="undefine
 
 const JS_FP_AUDIO: &str = r#"try{if(typeof AudioBuffer!=="undefined"&&AudioBuffer.prototype&&typeof AudioBuffer.prototype.getChannelData==="function"){var origGCD=AudioBuffer.prototype.getChannelData;var seenBuf=typeof WeakMap!=="undefined"?new WeakMap():null;AudioBuffer.prototype.getChannelData=function(ch){var data=origGCD.apply(this,arguments);try{var mask=seenBuf?(seenBuf.get(this)||0):0;var bit=1<<(ch&30);if(!(mask&bit)&&data&&data.length){if(seenBuf)seenBuf.set(this,mask|bit);var step=Math.max(1,Math.floor(data.length/64));for(var i=0;i<data.length;i+=step){data[i]+=(prng(i+((ch|0)*31))-0.5)*1e-6;}}}catch(_){}return data;};}}catch(_){}try{if(typeof AnalyserNode!=="undefined"&&AnalyserNode.prototype){if(typeof AnalyserNode.prototype.getFloatFrequencyData==="function"){var origGFF=AnalyserNode.prototype.getFloatFrequencyData;AnalyserNode.prototype.getFloatFrequencyData=function(arr){var r=origGFF.apply(this,arguments);try{if(arr&&arr.length){var step=Math.max(1,Math.floor(arr.length/32));for(var i=0;i<arr.length;i+=step){if(isFinite(arr[i]))arr[i]+=(prng(i+101)-0.5)*1e-6;}}}catch(_){}return r;};}if(typeof AnalyserNode.prototype.getByteFrequencyData==="function"){var origGBF=AnalyserNode.prototype.getByteFrequencyData;AnalyserNode.prototype.getByteFrequencyData=function(arr){var r=origGBF.apply(this,arguments);try{if(arr&&arr.length){var step=Math.max(1,Math.floor(arr.length/32));for(var i=0;i<arr.length;i+=step){var v=arr[i];if(v>0&&v<255)arr[i]=v+noiseBit(i+211);}}}catch(_){}return r;};}}}catch(_){}"#;
 
-const JS_FP_HARDWARE: &str = r#"try{var emptyList=function(){var o={length:0,item:function(){return null;},namedItem:function(){return null;},refresh:function(){}};if(typeof Symbol!=="undefined"&&Symbol.iterator){o[Symbol.iterator]=function(){return{next:function(){return{done:true,value:undefined};}};};}return Object.freeze(o);};defNav("hardwareConcurrency",4);defNav("deviceMemory",8);defNav("plugins",emptyList());defNav("mimeTypes",emptyList());if(typeof Screen!=="undefined"&&Screen.prototype){defVal(Screen.prototype,"colorDepth",24);defVal(Screen.prototype,"pixelDepth",24);}else if(typeof screen!=="undefined"){defVal(screen,"colorDepth",24);defVal(screen,"pixelDepth",24);}if(typeof Performance!=="undefined"&&Performance.prototype&&typeof Performance.prototype.now==="function"){var origNow=Performance.prototype.now;Performance.prototype.now=function(){return Math.round(origNow.call(this)*10)/10;};}else if(typeof performance!=="undefined"&&typeof performance.now==="function"){var origPerfNow=performance.now.bind(performance);performance.now=function(){return Math.round(origPerfNow()*10)/10;};}}catch(_){}"#;
+/// `navigator.plugins` stays as it is. Every browser that shows PDF files gives the same five names, so
+/// it tells nobody apart, and sites take an empty list for a program without a person.
+const JS_FP_HARDWARE: &str = r#"try{defNav("hardwareConcurrency",4);defNav("deviceMemory",8);if(typeof Screen!=="undefined"&&Screen.prototype){defVal(Screen.prototype,"colorDepth",24);defVal(Screen.prototype,"pixelDepth",24);}else if(typeof screen!=="undefined"){defVal(screen,"colorDepth",24);defVal(screen,"pixelDepth",24);}if(typeof Performance!=="undefined"&&Performance.prototype&&typeof Performance.prototype.now==="function"){var origNow=Performance.prototype.now;Performance.prototype.now=function(){return Math.round(origNow.call(this)*10)/10;};}else if(typeof performance!=="undefined"&&typeof performance.now==="function"){var origPerfNow=performance.now.bind(performance);performance.now=function(){return Math.round(origPerfNow()*10)/10;};}}catch(_){}"#;
 
 const JS_FP_WEBGL_MASK: &str = r#"try{var maskGL=function(Ctor){if(!Ctor||!Ctor.prototype||typeof Ctor.prototype.getParameter!=="function")return;var origGP=Ctor.prototype.getParameter;Ctor.prototype.getParameter=function(p){if(p===0x9245)return "Generic";if(p===0x9246)return "Generic Renderer";return origGP.apply(this,arguments);};};if(typeof WebGLRenderingContext!=="undefined")maskGL(WebGLRenderingContext);if(typeof WebGL2RenderingContext!=="undefined")maskGL(WebGL2RenderingContext);}catch(_){}"#;
 
@@ -826,6 +837,7 @@ mod tests {
         assert!(fp_script.contains("toDataURL"));
         assert!(fp_script.contains("getChannelData"));
         assert!(fp_script.contains("hardwareConcurrency"));
+        assert!(!fp_script.contains("plugins"), "an empty list looks like a program without a person");
         assert!(fp_script.contains("0x9245"));
         assert!(!fp_script.contains("/webgl/i"));
         assert!(!fp_script.contains("OffscreenCanvas"));
