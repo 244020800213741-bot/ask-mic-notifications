@@ -79,8 +79,8 @@ src/
 build.rs, build/   compile-time minifier (minify.rs), UI compression, public-suffix table (suffix_hash.rs), Windows icon
 .cargo/config.toml LIBSQLITE3_FLAGS: SQLite without the features the app never uses
 assets/icons/      pure vector UI ship mark (`ship-mark.svg`), immutable Quick Link SVGs (`quicklinks/`), and OS app icons (`.ico`, `.png`)
-packaging/         `check_tag.sh` (a tag must be the version of Cargo.toml), Windows NSIS (runs as the person, `/REMOVE_DATA=1|0`, tested by `test_installer.py`) + portable zip + MSIX for the Microsoft Store (`make_msix.ps1`, `STORE.md`), Linux .desktop/.deb/AppImage, macOS .app/.dmg
-.github/workflows/ ci.yml (Windows and Linux: check/clippy/test/locale parity) + macos.yml (the same steps on macOS, never cancelled by a push) + release.yml (tag builds) + store.yml (MSIX for the Microsoft Store) + audit.yml (known vulnerabilities)
+packaging/         `check_tag.sh` (a tag must be the version of Cargo.toml), Windows NSIS (runs as the person, `/REMOVE_DATA=1|0`, tested by `test_installer.py`) + portable zip + MSIX for the Microsoft Store (`make_msix.ps1`, `STORE.md`), Linux .desktop/.deb/AppImage, macOS .app/.dmg + `smoke_test.sh` (opens the packaged app: window, screenshot, clean quit)
+.github/workflows/ ci.yml (Windows and Linux: check/clippy/test/locale parity) + macos.yml (the same steps on macOS, never cancelled by a push, and a GUI smoke test that opens `Gunwale.app`: it decides the build, so no tag without it) + release.yml (tag builds) + store.yml (MSIX for the Microsoft Store) + audit.yml (known vulnerabilities)
 ui/
   locales/         en.json + pt-BR.json + fr.json + ru.json (100% key parity)
   shared/          tokens.css (18 themes + custom, high contrast + group colors + CSS mask `.ship-mark` + custom sliders/switches), motion.css (compositor-only GPU motion), common.js, newtab.js (what a New Tab shows, shared with the preview), link_preview.js

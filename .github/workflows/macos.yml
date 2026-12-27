@@ -56,3 +56,28 @@ jobs:
         timeout-minutes: 5
         shell: bash
         run: MB_ENGINE_TESTS=1 cargo test --test engine
+
+      # Opens the packaged app itself: bundle, profile and window, the way a
+      # person on a Mac would. The engine checks above open a test window;
+      # this one proves Gunwale.app starts, shows a window and quits clean.
+      # It decides the build: no tag without this green (see CLAUDE.md).
+      - name: GUI smoke test (packaged Gunwale.app)
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          cargo build --bin gunwale
+          bash packaging/macos/build_app.sh \
+            --binary target/debug/gunwale \
+            --arch "$(uname -m)" \
+            --out-dir smoke-dist
+          bash packaging/macos/smoke_test.sh \
+            smoke-dist/Gunwale.app smoke-out
+
+      - name: Upload GUI smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-smoke-${{ github.sha }}
+          path: smoke-out/
+          if-no-files-found: warn
+          retention-days: 14
