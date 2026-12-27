@@ -623,6 +623,14 @@ body::after {
   color: var(--danger);
 }
 
+.dl-ask {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 16px;
+}
+
 .dl-bar {
   height: 3px;
   margin-top: 8px;

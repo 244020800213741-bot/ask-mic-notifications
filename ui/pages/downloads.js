@@ -21,6 +21,11 @@
     return item.state === "inProgress" || item.state === "paused";
   }
 
+  // The file is whole, but SmartScreen doesn't know it: the person decides.
+  function isUnsure(item) {
+    return item.state === "unsure";
+  }
+
   function matches(item) {
     if (!text) return true;
     var q = text.toLowerCase();
@@ -32,13 +37,17 @@
   function facts(item) {
     switch (item.state) {
       case "inProgress":
-        return [L.downloadProgress(item), L.formatSpeed(item.speedBps), L.formatEta(item.etaSecs)];
+        return L.downloadMoves(item)
+          ? [L.downloadProgress(item), L.formatSpeed(item.speedBps), L.formatEta(item.etaSecs)]
+          : [L.downloadProgress(item), "", ""];
       case "paused":
         return [L.downloadProgress(item), MB.t("downloads.statePaused"), ""];
       case "completed":
         return [L.formatBytes(item.total || item.received), "", ""];
       case "failed":
         return [MB.t("downloads.stateFailed"), "", ""];
+      case "unsure":
+        return [L.formatBytes(item.received), "", ""];
       default:
         return [MB.t("downloads.stateCancelled"), "", ""];
     }
@@ -76,6 +85,11 @@
     if (item.state === "paused") add("play", "downloads.resume", "resumeDownload");
     if (isActive(item)) {
       add("close", "downloads.cancel", "cancelDownload");
+      return box;
+    }
+    if (isUnsure(item)) {
+      box.appendChild(L.button("btn", MB.t("downloads.keep"), sender("keepDownload", id)));
+      box.appendChild(L.button("btn ghost", MB.t("downloads.discard"), sender("cancelDownload", id)));
       return box;
     }
     if (item.state === "completed") {
@@ -143,6 +157,7 @@
     texts.appendChild(detail);
     var reason = item.state === "failed" && typeof item.error === "string" ? item.error.trim() : "";
     if (reason) texts.appendChild(el("span", "row-error", reason));
+    if (isUnsure(item)) texts.appendChild(el("span", "row-ask", MB.t("downloads.unsure")));
     node.appendChild(texts);
     node.appendChild(actions(item, id));
     patch(entry);
@@ -150,7 +165,7 @@
   }
 
   function updateClear() {
-    clearList.hidden = !items.some(function (d) { return !isActive(d); });
+    clearList.hidden = !items.some(function (d) { return !isActive(d) && !isUnsure(d); });
   }
 
   function render() {

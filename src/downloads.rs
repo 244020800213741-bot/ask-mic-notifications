@@ -7,7 +7,7 @@
 //! the top bar popover and the Downloads page render. Finished downloads are
 //! also stored in SQLite (`storage.rs`) for the Downloads page history.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
+use crate::downloader::SpeedTracker;
 use crate::storage::DownloadState;
 
 /// Session downloads kept in memory for the popover.
@@ -261,6 +262,37 @@ pub fn prepare_folder(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether a file runs something when it is opened. SmartScreen knows these by their reputation.
+pub fn is_program(name: &str) -> bool {
+    const KINDS: [&str; 34] = [
+        "appinstaller", "application", "appx", "appxbundle", "bat", "cmd", "com", "cpl", "dll", "exe", "hta", "img",
+        "iso", "jar", "js", "jse", "lnk", "msc", "msi", "msix", "msixbundle", "msp", "pif", "ps1", "reg", "scf", "scr",
+        "url", "vbe", "vbs", "vhd", "vhdx", "wsf", "wsh",
+    ];
+    let kind = split_ext(name).1.trim_start_matches('.').to_ascii_lowercase();
+    KINDS.contains(&kind.as_str())
+}
+
+/// Whether a name can't be that of a web page. A page can have any ending, or none, but nobody wants
+/// one under the name of a program, a picture or a document.
+pub fn is_no_page(name: &str) -> bool {
+    is_program(name) || crate::stats::categorize_filename(name) != crate::stats::DownloadCategory::Other
+}
+
+/// Whether the web engine writes a file that it offers. It has the answer of the site already, and
+/// often the only one that there is. Ours asks again, which is worth it for a big file: that one can
+/// come in parts at once. What SmartScreen has to look at (`checked`) has to stay with the engine.
+pub fn engine_writes(url: &str, name: &str, total: Option<u64>, accelerated: bool, checked: bool) -> bool {
+    let from_site = url.starts_with("http://") || url.starts_with("https://");
+    let big = total.is_some_and(|total| total >= crate::downloader::MIN_MULTIPART_BYTES);
+    !(from_site && accelerated && big) || (checked && is_program(name))
+}
+
+/// Whether the engine has so much of a file already that another start would only take longer.
+pub fn is_ahead(has: u64, total: Option<u64>) -> bool {
+    total.is_none_or(|total| has.saturating_mul(4) >= total)
+}
+
 /// How the names of running downloads are compared: `A.pdf` and `a.pdf` are one file on Windows and macOS.
 fn name_key(path: &Path) -> PathBuf {
     if cfg!(any(windows, target_os = "macos")) { path.to_string_lossy().to_lowercase().into() } else { path.to_path_buf() }
@@ -302,8 +334,10 @@ pub struct DownloadItem {
     pub segments: u8,
     pub accelerated: bool,
     pub open_when_done: bool,
-    /// Only downloads run by our own engine can be paused; the web engine offers no pause.
+    /// The web engine of Linux and macOS offers no pause.
     pub can_pause: bool,
+    /// The file is whole, but SmartScreen doesn't know it or gave no answer: the person decides.
+    pub asks: bool,
     pub error: Option<String>,
 }
 
@@ -312,6 +346,8 @@ pub struct DownloadItem {
 pub struct Downloads {
     items: Vec<DownloadItem>,
     reserved: HashSet<PathBuf>,
+    /// How fast the downloads of the web engine go: it doesn't say.
+    speeds: HashMap<u64, SpeedTracker>,
 }
 
 /// The windows share the engine's downloads: no two have the same id.
@@ -356,6 +392,7 @@ impl Downloads {
                 accelerated,
                 open_when_done: false,
                 can_pause: false,
+                asks: false,
                 error: None,
             },
         );
@@ -381,15 +418,25 @@ impl Downloads {
 
     /// Returns `false` once the download is no longer wanted, so that whoever is transferring it stops.
     pub fn progress(&mut self, id: u64, received: u64, total: Option<u64>) -> bool {
-        let Some(d) = self.items.iter_mut().find(|d| d.id == id && d.state == DownloadState::InProgress) else {
+        let running = |d: &DownloadItem| matches!(d.state, DownloadState::InProgress | DownloadState::Paused);
+        let Some(d) = self.items.iter_mut().find(|d| d.id == id && running(d)) else {
             return false;
         };
         d.received = received;
         d.total = total.filter(|t| *t > 0);
+        let speed = self.speeds.entry(id).or_insert_with(SpeedTracker::new);
+        (d.speed_bps, d.eta_secs) = speed.sample(received, d.total, d.state == DownloadState::Paused);
         true
     }
 
-    /// Mark a download as run by our own engine, which can pause and resume it.
+    /// The person has to say whether to keep the file of `id`.
+    pub fn ask(&mut self, id: u64) {
+        if let Some(d) = self.items.iter_mut().find(|d| d.id == id && d.state == DownloadState::InProgress) {
+            (d.asks, d.can_pause, d.speed_bps, d.eta_secs) = (true, false, 0, None);
+        }
+    }
+
+    /// Mark a download as one that can be paused and resumed.
     pub fn allow_pause(&mut self, id: u64) {
         if let Some(d) = self.items.iter_mut().find(|d| d.id == id) {
             d.can_pause = true;
@@ -475,7 +522,9 @@ impl Downloads {
         let running = |d: &DownloadItem| matches!(d.state, DownloadState::InProgress | DownloadState::Paused);
         let item = self.items.iter_mut().find(|d| d.id == id && running(d))?;
         self.reserved.remove(&name_key(&item.path));
+        self.speeds.remove(&id);
         item.state = DownloadState::Cancelled;
+        item.asks = false;
         item.speed_bps = 0;
         item.eta_secs = None;
         item.open_when_done = false;
@@ -487,6 +536,8 @@ impl Downloads {
     pub fn finish(&mut self, id: u64, success: bool, final_path: Option<PathBuf>) -> Option<&DownloadItem> {
         let item = self.items.iter_mut().find(|d| d.id == id)?;
         self.reserved.remove(&name_key(&item.path));
+        self.speeds.remove(&id);
+        item.asks = false;
         item.speed_bps = 0;
         item.eta_secs = None;
         let path = final_path.as_ref().unwrap_or(&item.path);
@@ -728,6 +779,59 @@ mod tests {
         assert_eq!(finish(5000, 200, Some(5000)), (DownloadState::Completed, true), "the last report was early");
         assert_eq!(finish(200, 200, None), (DownloadState::Completed, true), "the server gave no size");
         assert_eq!(finish(0, 0, None), (DownloadState::Completed, true));
+    }
+
+    #[test]
+    fn who_writes_a_file() {
+        let small = Some(304 * 1024);
+        let big = Some(80 * 1024 * 1024);
+        let writes = |url, name, total, checked| engine_writes(url, name, total, true, checked);
+        assert!(writes("https://a.test/a.exe", "a.exe", small, false), "one request is enough for it");
+        assert!(writes("https://a.test/a.zip", "a.zip", None, false), "without a size it can't come in parts");
+        assert!(writes("blob:https://a.test/1", "a.zip", big, false), "only the page has it");
+        assert!(!writes("https://a.test/a.exe", "a.exe", big, false));
+        assert!(writes("https://a.test/a.exe", "a.exe", big, true), "SmartScreen looks at it");
+        assert!(!writes("https://a.test/a.mp4", "a.mp4", big, true));
+        assert!(engine_writes("https://a.test/a.mp4", "a.mp4", big, false, false), "parts are turned off");
+        assert!(!is_ahead(0, big) && !is_ahead(19 << 20, big) && is_ahead(20 << 20, big));
+    }
+
+    #[test]
+    fn kinds_of_files() {
+        for name in ["WaveTaskbar (1).exe", "setup.MSI", "a.tar.ps1", "x.lnk"] {
+            assert!(is_program(name) && is_no_page(name), "{name}");
+        }
+        for name in ["report.pdf", "photo.JPG", "a.tar.gz", "notes.txt"] {
+            assert!(!is_program(name) && is_no_page(name), "{name}");
+        }
+        for name in ["index.html", "download.php", "article", "exe", "page.aspx"] {
+            assert!(!is_program(name) && !is_no_page(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_engine_says_no_speed_and_a_paused_download_goes_on() {
+        let mut d = Downloads::new();
+        let (id, _) = d.start("https://x.com/a.exe", Path::new("/dl"), "a.exe", |_| false);
+        d.allow_pause(id);
+        assert!(d.progress(id, 0, Some(9_000_000)));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(d.progress(id, 3_000_000, Some(9_000_000)));
+        let item = d.get(id).unwrap();
+        assert!(item.speed_bps > 0 && item.eta_secs.is_some());
+        assert!(d.set_paused(id, true));
+        assert!(d.progress(id, 3_000_100, Some(9_000_000)), "a pause is no reason to stop");
+        assert_eq!((d.get(id).unwrap().speed_bps, d.get(id).unwrap().state), (0, DownloadState::Paused));
+        assert!(d.set_paused(id, false));
+
+        d.ask(id);
+        let item = d.get(id).unwrap();
+        assert!(item.asks && !item.can_pause && item.state == DownloadState::InProgress);
+        d.finish(id, true, None);
+        assert!(!d.get(id).unwrap().asks, "SmartScreen answered meanwhile");
+        d.ask(id);
+        assert!(!d.get(id).unwrap().asks);
+        assert!(!d.progress(id, 1, None));
     }
 
     #[test]

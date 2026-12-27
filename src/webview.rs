@@ -170,6 +170,9 @@ pub struct TabPrivacyOptions {
 /// The tab of a page. It can lose its page while that is still on the screen (`Views::hand_over`).
 pub type Owner = Rc<Cell<TabId>>;
 
+/// The owner of a page that outlives its tab.
+const NO_TAB: TabId = TabId::MAX;
+
 struct TabView {
     /// The tab that the page belongs to, for everything that it tells.
     owner: Owner,
@@ -238,6 +241,9 @@ pub struct Views {
     // Field order matters for drop order: web views first, then the engine
     // state, context, host and finally the window.
     tabs: HashMap<TabId, TabView>,
+    /// Pages whose tab is gone, while the engine still writes a file that came from them: it says
+    /// nothing more about it once the view ends.
+    parked: Vec<WebView>,
     split: Option<SplitView>,
     overlay: Option<Overlay>,
     chrome: WebView,
@@ -553,6 +559,7 @@ impl Views {
 
         let views = Self {
             tabs: HashMap::new(),
+            parked: Vec::new(),
             split: None,
             overlay: None,
             chrome,
@@ -917,16 +924,40 @@ impl Views {
     }
 
     fn remove_tab_view(&mut self, id: TabId, end: fn(WebView)) -> bool {
-        let view = self.tabs.remove(&id).map(|t| t.view);
+        let view = self.tabs.remove(&id);
         let removed = view.is_some();
-        if let Some(view) = view {
-            end(view);
+        if let Some(TabView { owner, view, .. }) = view {
+            if platform::has_downloads(&view) {
+                owner.set(NO_TAB);
+                platform::set_background(&view, true, false);
+                if let Err(e) = view.set_visible(false).and_then(|()| view.load_url("about:blank")) {
+                    tracing::warn!("a page could not be put away for its download: {e}");
+                }
+                self.parked.push(view);
+            } else {
+                end(view);
+            }
             self.tidy_at = Some(Instant::now() + TIDY_AFTER_CLOSE);
         }
         if removed && self.tabs.capacity() > self.tabs.len().saturating_mul(4) + 16 {
             self.tabs.shrink_to_fit();
         }
         removed
+    }
+
+    /// Let the parked pages go whose files are whole.
+    pub fn release_parked(&mut self) {
+        let before = self.parked.len();
+        self.parked.retain(platform::has_downloads);
+        if self.parked.len() != before {
+            self.tidy_at = Some(Instant::now() + TIDY_AFTER_CLOSE);
+        }
+    }
+
+    /// The window closes: what the engine still writes for its pages ends.
+    pub fn end_downloads(&mut self) {
+        self.tabs.values().map(|t| &t.view).chain(&self.parked).for_each(platform::end_downloads);
+        self.parked.clear();
     }
 
     /// The page of a tab goes to another id, with all that it still tells: the tab gets another view.

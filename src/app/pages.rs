@@ -9,8 +9,8 @@ use serde_json::json;
 
 use super::windows::News;
 use super::{
-    Browser, ClearJob, DownloadNotice, KeyringRequest, MigrationPayload, PendingDownloadRequest, QueryTarget,
-    UserEvent, is_new_tab, maybe_shrink_map,
+    Browser, ClearJob, DownloadNotice, KeyringRequest, MigrationPayload, PendingDownload, QueryTarget,
+    UserEvent, is_new_tab, is_web, maybe_shrink_map,
 };
 use crate::config::{Config, StartupBehavior};
 use crate::customization;
@@ -41,7 +41,7 @@ pub(super) fn download_json(item: &DownloadItem, language: &str) -> serde_json::
         "id": format!("s{}", item.id),
         "fileName": item.file_name,
         "url": item.url,
-        "state": item.state,
+        "state": if item.asks { json!("unsure") } else { json!(item.state) },
         "received": item.received,
         "total": item.total,
         "speedBps": item.speed_bps,
@@ -103,6 +103,11 @@ fn extract_warning_target(tab_url: &str) -> String {
 
 /// Letters kept of the notes on the New Tab page.
 const NOTES_LIMIT: usize = 16_384;
+
+/// How long our own downloader may take to get the file that the web engine holds already.
+const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+/// How often to look whether the engine is faster.
+const OFFER_CHECK: Duration = Duration::from_millis(200);
 
 impl Browser {
     // ------------------------------------------------------------------
@@ -563,76 +568,55 @@ impl Browser {
         self.send_to_page(tab, cap, &json!({ "type": "downloads", "items": items }));
     }
 
-    pub(super) fn start_save_as_download(&mut self, req: PendingDownloadRequest) {
+    /// Ask where to save a file, and go on with the answer.
+    pub(super) fn start_save_as_download(&mut self, req: PendingDownload) {
         let dir = downloads::download_dir(&self.config.downloads.folder);
+        let suggested = downloads::sanitize_file_name(&req.suggested_name);
         #[cfg(target_os = "windows")]
         {
             let hwnd = self.views.hwnd_raw();
-            let suggested = downloads::sanitize_file_name(&req.suggested_name);
             let default_dir = dir.is_dir().then_some(dir);
             let proxy = self.proxy.clone();
             let window = self.views.window_id();
-            let _ = std::thread::Builder::new().name("gw-ctx-save-dialog".into()).spawn(move || {
+            let offer = req.offer;
+            let dialog = std::thread::Builder::new().name("gw-save-dialog".into()).spawn(move || {
                 let chosen_path = platform::pick_save_file_off_thread(hwnd, default_dir, suggested);
                 let _ = proxy.send_event(UserEvent::Download {
                     window,
                     notice: DownloadNotice::SaveChosen { request: req, chosen_path },
                 });
             });
+            if let Err(e) = dialog {
+                tracing::error!("could not ask where to save a file: {e}");
+                offer.into_iter().for_each(platform::drop_offer);
+            }
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let suggested = downloads::sanitize_file_name(&req.suggested_name);
             if let Some(dest) = self.views.pick_save_file(dir.is_dir().then_some(dir.as_path()), &suggested) {
-                self.start_accelerated_download(req, dest);
+                self.start_download(req, dest);
             }
         }
     }
 
-    pub(super) fn on_download_requested(&mut self, req: PendingDownloadRequest) {
-        let dir = downloads::download_dir(&self.config.downloads.folder);
+    pub(super) fn on_download_requested(&mut self, req: PendingDownload) {
         if self.config.downloads.ask_before_download {
-            let hwnd = self.views.hwnd_raw();
-            let suggested = downloads::sanitize_file_name(&req.suggested_name);
-            let default_dir = dir.is_dir().then_some(dir);
-            let proxy = self.proxy.clone();
-            let window = self.views.window_id();
-            let _ = std::thread::Builder::new().name("gw-save-dialog".into()).spawn(move || {
-                let chosen_path = platform::pick_save_file_off_thread(hwnd, default_dir, suggested);
-                let _ = proxy.send_event(UserEvent::Download {
-                    window,
-                    notice: DownloadNotice::SaveChosen { request: req, chosen_path },
-                });
-            });
-            return;
+            return self.start_save_as_download(req);
         }
+        let dir = downloads::download_dir(&self.config.downloads.folder);
         if let Err(e) = downloads::prepare_folder(&dir) {
             tracing::warn!("no files can be saved in the downloads folder: {e}");
+            req.offer.into_iter().for_each(platform::drop_offer);
             self.on_download(DownloadNotice::NoFolder { request: req });
             return;
         }
         let dest = self.downloads.borrow().reserve_unique_path(&dir, &req.suggested_name, &req.url, downloads::is_taken);
-        self.start_accelerated_download(req, dest);
+        self.start_download(req, dest);
     }
 
-    pub(super) fn on_blob_download_ask_path(&mut self, token: u64, suggested_name: String) {
-        let dir = downloads::download_dir(&self.config.downloads.folder);
-        let hwnd = self.views.hwnd_raw();
-        let suggested = downloads::sanitize_file_name(&suggested_name);
-        let default_dir = dir.is_dir().then_some(dir);
-        let proxy = self.proxy.clone();
-        let window = self.views.window_id();
-        let _ = std::thread::Builder::new().name("gw-blob-save".into()).spawn(move || {
-            let chosen_path = platform::pick_save_file_off_thread(hwnd, default_dir, suggested);
-            let _ = proxy.send_event(UserEvent::Download {
-                window,
-                notice: DownloadNotice::BlobSaveChosen { token, chosen_path },
-            });
-        });
-    }
-
-    fn remember_download_request(&mut self, id: u64, req: PendingDownloadRequest) {
-        self.download_requests.insert(id, req);
+    fn remember_download_request(&mut self, id: u64, req: PendingDownload) {
+        // To ask for it again, without what the engine had.
+        self.download_requests.insert(id, PendingDownload { offer: None, ..req });
         if self.download_requests.len() > downloads::MAX_SESSION_ITEMS {
             let keep: std::collections::HashSet<u64> =
                 self.downloads.borrow().items().iter().map(|d| d.id).collect();
@@ -657,10 +641,20 @@ impl Browser {
         }
     }
 
-    fn start_accelerated_download(&mut self, req: PendingDownloadRequest, dest_path: PathBuf) {
-        let accelerated = self.config.downloads.accelerated;
-        let connections = self.config.downloads.accel_connections;
-        let id = self.downloads.borrow_mut().start_at(&req.url, dest_path.clone(), req.total_bytes, accelerated);
+    /// Save a file, by the web engine or by our own downloader ([`downloads::engine_writes`]).
+    fn start_download(&mut self, req: PendingDownload, dest: PathBuf) {
+        let prefs = &self.config.downloads;
+        // The engine reads on while the person looks for a folder.
+        let engine = req.offer.is_some_and(|offer| {
+            downloads::engine_writes(&req.url, &req.suggested_name, req.total_bytes, prefs.accelerated, req.checked)
+                || downloads::is_ahead(platform::offered_bytes(offer), req.total_bytes)
+        });
+        let id = {
+            let mut model = self.downloads.borrow_mut();
+            let id = model.start_at(&req.url, dest.clone(), req.total_bytes, prefs.accelerated && !engine);
+            model.allow_pause(id);
+            id
+        };
         self.remember_download_request(id, req.clone());
         if self.storage_policy.allows_download_history_write()
             && let Some(item) = self.downloads.borrow().get(id)
@@ -672,6 +666,21 @@ impl Browser {
                 file_name: item.file_name.clone(),
             });
         }
+        match req.offer {
+            Some(offer) if engine => self.let_engine_write(id, offer),
+            _ => self.fetch(id, req, dest),
+        }
+        self.notify_download_started();
+        self.downloads_dirty = true;
+        self.chrome_dirty = true;
+    }
+
+    /// Our own downloader asks for the file. What the engine offered stays open until there is an answer.
+    fn fetch(&mut self, id: u64, req: PendingDownload, dest_path: PathBuf) {
+        let offered = req.offer.and(req.total_bytes);
+        if let Some(offer) = req.offer {
+            self.offered.insert(id, (offer, Instant::now() + ANSWER_LIMIT));
+        }
         let dl_req = DownloadRequest {
             id,
             url: req.url,
@@ -681,14 +690,18 @@ impl Browser {
             user_agent: req.user_agent,
             referer: req.referer,
             cookies: req.cookies,
-            accelerated,
-            connections,
+            accelerated: self.config.downloads.accelerated,
+            connections: self.config.downloads.accel_connections,
             min_multipart_bytes: downloader::MIN_MULTIPART_BYTES,
+            offered,
+            not_a_page: req.not_a_page,
         };
         let proxy = self.proxy.clone();
         let window = self.views.window_id();
         let ctrl = downloader::spawn(dl_req, move |ev| {
             let notice = match ev {
+                DownloaderEvent::Accepted { id } => DownloadNotice::AccelAccepted { id },
+                DownloaderEvent::Refused { id } => DownloadNotice::AccelRefused { id },
                 DownloaderEvent::Progress { id, received, total, speed_bps, eta_secs, segments } => {
                     DownloadNotice::AccelProgress { id, received, total, speed_bps, eta_secs, segments }
                 }
@@ -699,10 +712,51 @@ impl Browser {
             let _ = proxy.send_event(UserEvent::Download { window, notice });
         });
         self.active_downloads.insert(id, ctrl);
-        self.downloads.borrow_mut().allow_pause(id);
-        self.notify_download_started();
-        self.downloads_dirty = true;
-        self.chrome_dirty = true;
+    }
+
+    /// The web engine writes the file that it offered.
+    fn let_engine_write(&mut self, id: u64, offer: u64) {
+        let Some((dest, paused)) =
+            self.downloads.borrow().get(id).map(|d| (d.path.clone(), d.state == DownloadState::Paused))
+        else {
+            return platform::drop_offer(offer);
+        };
+        if !platform::take_offer(offer, id, &dest, downloads::is_taken(&dest)) {
+            let error = Some(format!("{}the engine has it no more", downloader::NOT_GIVEN));
+            self.end_download(id, false, false, None, None, error);
+        } else if paused {
+            platform::pause_download(id, true);
+        }
+    }
+
+    /// Our own downloader got no such file, or no answer in time: the engine still has it.
+    fn give_back(&mut self, id: u64) {
+        let Some((offer, _)) = self.offered.remove(&id) else { return };
+        if self.active_downloads.get(&id).is_some_and(|ctrl| !ctrl.withdraw()) {
+            // It began in this very moment.
+            return platform::drop_offer(offer);
+        }
+        self.active_downloads.remove(&id);
+        tracing::debug!("download {id}: the site gives the file only to the engine");
+        self.let_engine_write(id, offer);
+    }
+
+    /// Follow what the web engine writes, and wait no longer than needed for our own downloader.
+    /// Returns when to come back.
+    pub(super) fn tick_downloads(&mut self, now: Instant) -> Option<Instant> {
+        let model = self.downloads.borrow();
+        let total = |id: u64| model.get(id).and_then(|d| d.total);
+        let given_back = |(&id, &(offer, until)): (&u64, &(u64, Instant))| {
+            (now >= until || downloads::is_ahead(platform::offered_bytes(offer), total(id))).then_some(id)
+        };
+        let back: Vec<u64> = self.offered.iter().filter_map(given_back).collect();
+        drop(model);
+        for id in back {
+            self.give_back(id);
+        }
+        let look = platform::check_downloads(now);
+        self.views.release_parked();
+        (!self.offered.is_empty()).then_some(now + OFFER_CHECK).into_iter().chain(look).min()
     }
 
     pub(super) fn on_download(&mut self, notice: DownloadNotice) {
@@ -721,7 +775,17 @@ impl Browser {
                 }
                 self.notify_download_started();
             }
-            DownloadNotice::Progress(_) => {}
+            DownloadNotice::Progress(id) => {
+                let speed = self.downloads.borrow().get(id).filter(|d| d.state == DownloadState::InProgress).map(|d| d.speed_bps);
+                if let Some(speed) = speed {
+                    let peak = self.download_peak_speed.entry(id).or_insert(0);
+                    *peak = (*peak).max(speed);
+                }
+            }
+            DownloadNotice::Unsure(_) => {
+                // It needs an answer, whatever the panel does with files that are done.
+                self.show_downloads();
+            }
             DownloadNotice::Picture { url, saved } => {
                 let id = {
                     let mut model = self.downloads.borrow_mut();
@@ -761,155 +825,178 @@ impl Browser {
                 self.on_download(DownloadNotice::Finished(id));
                 return;
             }
-            DownloadNotice::Finished(id) => {
-                let (completed_stat, open_path) = {
-                    let mut model = self.downloads.borrow_mut();
-                    if self.storage_policy.allows_download_history_write()
-                        && let Some(item) = model.get(id)
-                        && let Some(db) = item.db_id
-                    {
-                        self.storage.send(finish_job(db, item));
-                    }
-                    let stat = model.get(id).filter(|it| it.state == DownloadState::Completed).map(|it| {
-                        (it.file_name.clone(), it.total.unwrap_or(it.received), it.speed_bps, it.accelerated)
-                    });
-                    let open_when_done = model.take_open_when_done(id);
-                    let path = (stat.is_some() && open_when_done)
-                        .then(|| model.get(id).map(|it| it.path.clone()))
-                        .flatten();
-                    (stat, path)
-                };
-                if let Some((file_name, bytes, speed_bps, accelerated)) = completed_stat {
-                    let peak = self.download_peak_speed.remove(&id).unwrap_or(speed_bps).max(speed_bps);
-                    self.stats.record_download_completed(&file_name, bytes, speed_bps, peak, accelerated);
-                } else {
-                    self.download_peak_speed.remove(&id);
-                }
-                maybe_shrink_map(&mut self.download_peak_speed);
-                if let Some(path) = open_path
-                    && path.is_file()
-                {
-                    platform::open_path(&path);
-                }
-                if self.config.downloads.show_panel_on_complete && self.overlay.panel.is_none() {
-                    self.views.eval_chrome(
-                        "window.mb && window.mb.onDownloadComplete && window.mb.onDownloadComplete();",
-                    );
-                }
-            }
+            DownloadNotice::Finished(id) => self.settle_download(id, true),
             DownloadNotice::SaveChosen { request, chosen_path } => {
-                if let Some(dest) = chosen_path {
-                    self.start_accelerated_download(request, dest);
+                match chosen_path {
+                    Some(dest) => self.start_download(request, dest),
+                    None => request.offer.into_iter().for_each(platform::drop_offer),
                 }
                 return;
             }
-            DownloadNotice::BlobSaveChosen { token, chosen_path } => {
-                platform::complete_blob_download(token, chosen_path);
+            // A notice of one that was cancelled, or that the engine has by now.
+            DownloadNotice::AccelAccepted { id }
+            | DownloadNotice::AccelRefused { id }
+            | DownloadNotice::AccelProgress { id, .. }
+            | DownloadNotice::AccelFinished { id, .. }
+                if !self.active_downloads.contains_key(&id) =>
+            {
                 return;
             }
+            DownloadNotice::AccelAccepted { id } => {
+                if let Some((offer, _)) = self.offered.remove(&id) {
+                    platform::drop_offer(offer);
+                }
+                return;
+            }
+            DownloadNotice::AccelRefused { id } => self.give_back(id),
             DownloadNotice::AccelProgress { id, received, total, speed_bps, eta_secs, segments } => {
                 let peak = self.download_peak_speed.entry(id).or_insert(0);
                 *peak = (*peak).max(speed_bps);
                 self.downloads.borrow_mut().progress_detailed(id, received, total, speed_bps, eta_secs, segments);
             }
             DownloadNotice::AccelFinished { id, success, cancelled, final_path, total, error } => {
-                self.active_downloads.remove(&id);
-                maybe_shrink_map(&mut self.active_downloads);
-                let (completed_stat, open_path) = {
-                    let mut model = self.downloads.borrow_mut();
-                    if cancelled {
-                        model.cancel(id);
-                    } else {
-                        if let Some(t) = total {
-                            let cur = if success { t } else { model.get(id).map_or(0, |d| d.received) };
-                            model.progress(id, cur, Some(t));
-                        }
-                        model.finish(id, success, final_path);
-                        model.set_error(id, error.filter(|_| !success));
-                    }
-                    if self.storage_policy.allows_download_history_write()
-                        && let Some(item) = model.get(id)
-                        && let Some(db) = item.db_id
-                    {
-                        self.storage.send(finish_job(db, item));
-                    }
-                    let stat = if success && !cancelled {
-                        model.get(id).map(|it| {
-                            (it.file_name.clone(), it.total.unwrap_or(it.received), it.speed_bps, it.accelerated)
-                        })
-                    } else {
-                        None
-                    };
-                    let open_when_done = model.take_open_when_done(id);
-                    let path = (stat.is_some() && open_when_done)
-                        .then(|| model.get(id).map(|it| it.path.clone()))
-                        .flatten();
-                    (stat, path)
-                };
-                if let Some((file_name, bytes, speed_bps, accelerated)) = completed_stat {
-                    let peak = self.download_peak_speed.remove(&id).unwrap_or(speed_bps).max(speed_bps);
-                    self.stats.record_download_completed(&file_name, bytes, speed_bps, peak, accelerated);
-                } else {
-                    self.download_peak_speed.remove(&id);
-                }
-                maybe_shrink_map(&mut self.download_peak_speed);
-                if let Some(path) = open_path
-                    && path.is_file()
-                {
-                    platform::open_path(&path);
-                }
-                if success && self.config.downloads.show_panel_on_complete && self.overlay.panel.is_none() {
-                    self.views.eval_chrome(
-                        "window.mb && window.mb.onDownloadComplete && window.mb.onDownloadComplete();",
-                    );
-                }
+                self.end_download(id, success, cancelled, final_path, total, error);
             }
         }
         self.downloads_dirty = true;
         self.chrome_dirty = true;
     }
 
-    pub(super) fn pause_download(&mut self, id: &str) {
-        let Some(DownloadRef::Session(n)) = parse_download_id(id) else { return };
-        if let Some(ctrl) = self.active_downloads.get(&n) {
-            ctrl.pause();
-            if self.downloads.borrow_mut().set_paused(n, true) {
-                self.downloads_dirty = true;
-                self.chrome_dirty = true;
+    /// Our own downloader is done with a file.
+    fn end_download(
+        &mut self,
+        id: u64,
+        success: bool,
+        cancelled: bool,
+        final_path: Option<PathBuf>,
+        total: Option<u64>,
+        error: Option<String>,
+    ) {
+        self.active_downloads.remove(&id);
+        maybe_shrink_map(&mut self.active_downloads);
+        {
+            let mut model = self.downloads.borrow_mut();
+            if cancelled {
+                model.cancel(id);
+            } else {
+                if let Some(t) = total {
+                    let cur = if success { t } else { model.get(id).map_or(0, |d| d.received) };
+                    model.progress(id, cur, Some(t));
+                }
+                model.finish(id, success, final_path);
+                model.set_error(id, error.filter(|_| !success));
             }
+        }
+        self.settle_download(id, success);
+    }
+
+    /// A download is over: store it, count it, and open what the person asked for.
+    fn settle_download(&mut self, id: u64, show_panel: bool) {
+        self.store_end(id);
+        let peak = self.download_peak_speed.remove(&id).unwrap_or_default();
+        maybe_shrink_map(&mut self.download_peak_speed);
+        let open = self.downloads.borrow_mut().take_open_when_done(id);
+        let done = self.downloads.borrow().get(id).filter(|d| d.state == DownloadState::Completed).cloned();
+        if let Some(item) = done {
+            self.stats.record_download_completed(
+                &item.file_name,
+                item.total.unwrap_or(item.received),
+                item.speed_bps,
+                peak,
+                item.accelerated,
+            );
+            if open && item.path.is_file() {
+                platform::open_path(&item.path);
+            }
+        }
+        if show_panel && self.config.downloads.show_panel_on_complete {
+            self.show_downloads();
+        }
+    }
+
+    /// Open the panel, unless another one is open.
+    fn show_downloads(&self) {
+        if self.overlay.panel.is_none() {
+            self.views.eval_chrome("window.mb && window.mb.onDownloadComplete && window.mb.onDownloadComplete();");
+        }
+    }
+
+    pub(super) fn pause_download(&mut self, id: &str) {
+        if let Some(DownloadRef::Session(n)) = parse_download_id(id) {
+            self.set_download_paused(n, true);
         }
     }
 
     pub(super) fn resume_download(&mut self, id: &str) {
-        let Some(DownloadRef::Session(n)) = parse_download_id(id) else { return };
-        if let Some(ctrl) = self.active_downloads.get(&n) {
-            ctrl.resume();
-            if self.downloads.borrow_mut().set_paused(n, false) {
-                self.downloads_dirty = true;
-                self.chrome_dirty = true;
+        if let Some(DownloadRef::Session(n)) = parse_download_id(id) {
+            self.set_download_paused(n, false);
+        }
+    }
+
+    fn set_download_paused(&mut self, id: u64, paused: bool) {
+        let done = match self.active_downloads.get(&id) {
+            Some(ctrl) if paused => {
+                ctrl.pause();
+                true
             }
+            Some(ctrl) => {
+                ctrl.resume();
+                true
+            }
+            None => platform::pause_download(id, paused),
+        };
+        if done && self.downloads.borrow_mut().set_paused(id, paused) {
+            self.downloads_dirty = true;
+            self.chrome_dirty = true;
+        }
+    }
+
+    /// Keep a file that SmartScreen said nothing about.
+    pub(super) fn keep_download(&mut self, id: &str) {
+        if let Some(DownloadRef::Session(n)) = parse_download_id(id) {
+            platform::keep_download(n);
         }
     }
 
     pub(super) fn cancel_download(&mut self, id: &str) {
         let Some(DownloadRef::Session(n)) = parse_download_id(id) else { return };
+        if let Some((offer, _)) = self.offered.remove(&n) {
+            platform::drop_offer(offer);
+        }
         if let Some(ctrl) = self.active_downloads.remove(&n) {
             ctrl.cancel();
             maybe_shrink_map(&mut self.active_downloads);
         } else {
             self.views.engine().cancel_download(n);
         }
-        {
-            let mut model = self.downloads.borrow_mut();
-            if let Some(item) = model.cancel(n)
-                && self.storage_policy.allows_download_history_write()
-                && let Some(db) = item.db_id
-            {
-                self.storage.send(finish_job(db, item));
-            }
+        self.download_peak_speed.remove(&n);
+        if self.downloads.borrow_mut().cancel(n).is_some() {
+            self.store_end(n);
         }
         self.downloads_dirty = true;
         self.chrome_dirty = true;
+    }
+
+    /// The window closes. The engine may have a whole file whose end it didn't tell: that one stays.
+    pub(super) fn end_engine_downloads(&mut self) {
+        let running = |d: &&DownloadItem| matches!(d.state, DownloadState::InProgress | DownloadState::Paused);
+        let ids: Vec<u64> = self.downloads.borrow().items().iter().filter(running).map(|d| d.id).collect();
+        self.views.end_downloads();
+        for id in ids {
+            if self.downloads.borrow().get(id).is_some_and(|d| d.state == DownloadState::Completed) {
+                self.store_end(id);
+            }
+        }
+    }
+
+    /// The stored list learns how a download ended.
+    fn store_end(&self, id: u64) {
+        if self.storage_policy.allows_download_history_write()
+            && let Some(item) = self.downloads.borrow().get(id)
+            && let Some(db) = item.db_id
+        {
+            self.storage.send(finish_job(db, item));
+        }
     }
 
     pub(super) fn toggle_open_when_done(&mut self, id: &str) {
@@ -930,13 +1017,12 @@ impl Browser {
                 else {
                     return;
                 };
-                self.download_requests.get(&n).cloned().unwrap_or_else(|| PendingDownloadRequest {
+                self.download_requests.get(&n).cloned().unwrap_or_else(|| PendingDownload {
                     url: item.url.clone(),
                     suggested_name: item.file_name.clone(),
-                    referer: None,
-                    user_agent: None,
-                    cookies: None,
                     total_bytes: item.total,
+                    not_a_page: downloads::is_no_page(&item.file_name),
+                    ..Default::default()
                 })
             }
             Some(DownloadRef::Stored(n)) => {
@@ -947,21 +1033,19 @@ impl Browser {
                 else {
                     return;
                 };
-                PendingDownloadRequest {
+                PendingDownload {
                     url: record.url.clone(),
                     suggested_name: record.file_name.clone(),
-                    referer: None,
-                    user_agent: None,
-                    cookies: None,
                     total_bytes: record.total.and_then(|t| u64::try_from(t).ok()),
+                    not_a_page: downloads::is_no_page(&record.file_name),
+                    ..Default::default()
                 }
             }
             None => return,
         };
-        if !(req.url.starts_with("http://") || req.url.starts_with("https://")) {
-            return;
+        if is_web(&req.url) {
+            self.on_download_requested(req);
         }
-        self.on_download_requested(req);
     }
 
     pub(super) fn open_downloads_folder(&mut self) {
@@ -972,24 +1056,10 @@ impl Browser {
     }
 
     pub(super) fn pause_all_downloads(&mut self) {
-        let ids: Vec<u64> = self
-            .downloads
-            .borrow()
-            .items()
-            .iter()
-            .filter(|d| d.state == DownloadState::InProgress && self.active_downloads.contains_key(&d.id))
-            .map(|d| d.id)
-            .collect();
-        let mut changed = false;
+        let running = |d: &&DownloadItem| d.state == DownloadState::InProgress && d.can_pause;
+        let ids: Vec<u64> = self.downloads.borrow().items().iter().filter(running).map(|d| d.id).collect();
         for id in ids {
-            if let Some(ctrl) = self.active_downloads.get(&id) {
-                ctrl.pause();
-                changed |= self.downloads.borrow_mut().set_paused(id, true);
-            }
-        }
-        if changed {
-            self.downloads_dirty = true;
-            self.chrome_dirty = true;
+            self.set_download_paused(id, true);
         }
     }
 

@@ -927,8 +927,6 @@ pub fn pick_save_file_off_thread(
     None
 }
 
-pub fn complete_blob_download(_token: u64, _chosen_path: Option<PathBuf>) {}
-
 /// Open the system save dialog parented to `window`.
 pub fn pick_save_file(window: &Window, default_dir: Option<&Path>, suggested_name: &str) -> Option<PathBuf> {
     let parent: &gtk::Window = window.gtk_window().upcast_ref();

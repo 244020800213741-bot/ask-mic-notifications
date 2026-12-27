@@ -64,7 +64,7 @@ use crate::navigation::{self, HistoryMove, OmniboxTarget, SearchEngine};
 use crate::page_scripts::{self, Hiding, SleepProbe};
 use crate::pictures;
 use crate::platform::{
-    self, MenuChoice, DownloadHooks, EngineSwitches, LinkClick, PrivacyRequestPolicy, TabHooks, TabSignal, TitlebarMetrics,
+    self, MenuChoice, DownloadHooks, EngineSwitches, LinkClick, PendingDownload, PrivacyRequestPolicy, TabHooks, TabSignal, TitlebarMetrics,
     WebContextMenuInfo, WindowEventSignal, WindowThemeColors,
 };
 use crate::preload;
@@ -208,17 +208,6 @@ impl Leaving {
     }
 }
 
-/// Metadata for an HTTP(S) download intercepted natively and queued for the Rust downloader.
-#[derive(Debug, Clone, Default)]
-pub struct PendingDownloadRequest {
-    pub url: String,
-    pub suggested_name: String,
-    pub referer: Option<String>,
-    pub user_agent: Option<String>,
-    pub cookies: Option<String>,
-    pub total_bytes: Option<u64>,
-}
-
 /// Download progress and lifecycle events delivered into the event loop.
 #[derive(Debug, Clone)]
 pub enum DownloadNotice {
@@ -229,18 +218,24 @@ pub enum DownloadNotice {
     },
     Started(u64),
     Progress(u64),
+    /// The person has to say whether to keep the file.
+    Unsure(u64),
     Finished(u64),
     /// The downloads folder takes no files.
     NoFolder {
-        request: PendingDownloadRequest,
+        request: PendingDownload,
     },
     SaveChosen {
-        request: PendingDownloadRequest,
+        request: PendingDownload,
         chosen_path: Option<PathBuf>,
     },
-    BlobSaveChosen {
-        token: u64,
-        chosen_path: Option<PathBuf>,
+    /// Our own downloader has the file that the web engine holds.
+    AccelAccepted {
+        id: u64,
+    },
+    /// It got another answer, or none: the web engine writes the file.
+    AccelRefused {
+        id: u64,
     },
     AccelProgress {
         id: u64,
@@ -548,8 +543,11 @@ pub struct Browser {
     ask_before_download: Rc<std::cell::Cell<bool>>,
     /// Active pause/resume/cancel handles for Rust-managed accelerated downloads.
     active_downloads: HashMap<u64, DownloadControl>,
+    /// The ones of `active_downloads` whose file the web engine still holds, with its offer, and
+    /// until when our own downloader may answer.
+    offered: HashMap<u64, (u64, Instant)>,
     /// Bounded in-memory retry metadata for session downloads (never persisted in Private Mode).
-    download_requests: HashMap<u64, PendingDownloadRequest>,
+    download_requests: HashMap<u64, PendingDownload>,
     /// Tabs that recently triggered an HTTP(S) download handoff (suppresses spurious abort errors).
     recent_download_tabs: HashMap<TabId, (String, Instant)>,
     pending_aborts: HashMap<TabId, (String, Instant)>,
@@ -914,7 +912,8 @@ impl Browser {
                 (Rc::clone(&downloads), proxy.clone(), Rc::clone(&win_cell));
             let (m_progress, p_progress, w_progress) = (Rc::clone(&downloads), proxy.clone(), Rc::clone(&win_cell));
             let (m_finish, p_finish, w_finish) = (Rc::clone(&downloads), proxy.clone(), Rc::clone(&win_cell));
-            let m_url = Rc::clone(&downloads);
+            let (m_failed, m_url) = (Rc::clone(&downloads), Rc::clone(&downloads));
+            let (m_unsure, p_unsure, w_unsure) = (Rc::clone(&downloads), proxy.clone(), Rc::clone(&win_cell));
             let ask_flag = Rc::clone(&ask_before_download);
             let f_folder = Rc::clone(&download_folder);
             DownloadHooks {
@@ -923,7 +922,7 @@ impl Browser {
                     if let Err(e) = downloads::prepare_folder(&dir) {
                         tracing::warn!("no files can be saved in the downloads folder: {e}");
                         if let Some(window) = w_start.get() {
-                            let request = PendingDownloadRequest {
+                            let request = PendingDownload {
                                 url: url.to_string(),
                                 suggested_name: suggested.to_string(),
                                 ..Default::default()
@@ -960,6 +959,13 @@ impl Browser {
                     if let Some(window) = w_finish.get() {
                         let _ =
                             p_finish.send_event(UserEvent::Download { window, notice: DownloadNotice::Finished(id) });
+                    }
+                }),
+                failed: Rc::new(move |id, error| m_failed.borrow_mut().set_error(id, Some(error))),
+                unsure: Rc::new(move |id| {
+                    m_unsure.borrow_mut().ask(id);
+                    if let Some(window) = w_unsure.get() {
+                        let _ = p_unsure.send_event(UserEvent::Download { window, notice: DownloadNotice::Unsure(id) });
                     }
                 }),
                 by_url: Rc::new(move |url| m_url.borrow().running_for_url(url)),
@@ -1051,6 +1057,7 @@ impl Browser {
             download_folder,
             ask_before_download,
             active_downloads: HashMap::new(),
+            offered: HashMap::new(),
             download_requests: HashMap::new(),
             recent_download_tabs: HashMap::new(),
             pending_aborts: HashMap::new(),
@@ -3068,6 +3075,10 @@ impl Browser {
 
     fn on_tab_signal(&mut self, id: TabId, signal: TabSignal) {
         if self.tabs.get(id).is_none() {
+            if let TabSignal::DownloadRequested(request) = signal {
+                // The tab closed at once, but its file is wanted.
+                self.on_download_requested(request);
+            }
             return;
         }
         match signal {
@@ -3139,18 +3150,16 @@ impl Browser {
             TabSignal::NavigationFailed { url, code, load } => {
                 self.on_navigation_failed(id, url, code, load);
             }
-            TabSignal::DownloadRequested { url, suggested_name, referer, user_agent, cookies, total_bytes } => {
+            TabSignal::DownloadRequested(request) => {
                 self.pending_aborts.remove(&id);
                 maybe_shrink_map(&mut self.pending_aborts);
+                let url = request.url.clone();
+                self.on_download_requested(request);
+                if !is_web(&url) {
+                    // The page made the file itself, and stays as it is.
+                    return;
+                }
                 self.recent_download_tabs.insert(id, (url.clone(), Instant::now()));
-                self.on_download_requested(PendingDownloadRequest {
-                    url: url.clone(),
-                    suggested_name,
-                    referer,
-                    user_agent,
-                    cookies,
-                    total_bytes,
-                });
                 if self.tabs.len() > 1 {
                     let close_blank_dl_tab = self.tabs.get(id).is_some_and(|t| {
                         !t.pinned
@@ -3166,11 +3175,6 @@ impl Browser {
                     }
                 }
                 self.leave_download(id);
-            }
-            TabSignal::BlobDownloadAskPath { token, suggested_name } => {
-                self.pending_aborts.remove(&id);
-                maybe_shrink_map(&mut self.pending_aborts);
-                self.on_blob_download_ask_path(token, suggested_name);
             }
         }
     }
@@ -4376,6 +4380,7 @@ impl Browser {
             IpcMessage::PauseDownload { id } => self.pause_download(&id),
             IpcMessage::ResumeDownload { id } => self.resume_download(&id),
             IpcMessage::CancelDownload { id } => self.cancel_download(&id),
+            IpcMessage::KeepDownload { id } => self.keep_download(&id),
             IpcMessage::ToggleOpenWhenDone { id } => self.toggle_open_when_done(&id),
             IpcMessage::RetryDownload { id } => self.retry_download(&id),
             IpcMessage::OpenDownloadsFolder => self.open_downloads_folder(),
@@ -5006,13 +5011,12 @@ impl Browser {
                         suggested = format!("{suggested}.html");
                     }
                     let referer = self.tabs.active().filter(|t| is_web(&t.url)).map(|t| t.url.clone());
-                    self.start_save_as_download(PendingDownloadRequest {
+                    self.start_save_as_download(PendingDownload {
                         url: target_url,
-                        suggested_name: suggested,
                         referer,
-                        user_agent: None,
-                        cookies: None,
-                        total_bytes: None,
+                        not_a_page: action != "savePageAs" && downloads::is_no_page(&suggested),
+                        suggested_name: suggested,
+                        ..Default::default()
                     });
                 }
             }
@@ -5641,6 +5645,10 @@ impl Browser {
             }
         }
 
+        if let Some(at) = self.tick_downloads(now) {
+            push_deadline(at);
+        }
+
         if let Some(at) = self.tick_machine(now) {
             push_deadline(at);
         }
@@ -5688,6 +5696,8 @@ impl Browser {
             ctrl.cancel();
         }
         self.active_downloads.clear();
+        self.offered.clear();
+        self.end_engine_downloads();
         self.cards.clear();
         let now = Instant::now();
         self.record_energy_elapsed(now);

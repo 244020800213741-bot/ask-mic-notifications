@@ -793,6 +793,10 @@ pub enum IpcMessage {
     CancelDownload {
         id: String,
     },
+    /// The person wants a file that SmartScreen said nothing about.
+    KeepDownload {
+        id: String,
+    },
     ToggleOpenWhenDone {
         id: String,
     },
@@ -1106,6 +1110,7 @@ impl IpcMessage {
             | Self::PauseDownload { .. }
             | Self::ResumeDownload { .. }
             | Self::CancelDownload { .. }
+            | Self::KeepDownload { .. }
             | Self::ToggleOpenWhenDone { .. }
             | Self::RetryDownload { .. }
             | Self::OpenDownloadsFolder
@@ -1278,6 +1283,7 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::PauseDownload { .. }
                 | M::ResumeDownload { .. }
                 | M::CancelDownload { .. }
+                | M::KeepDownload { .. }
                 | M::ToggleOpenWhenDone { .. }
                 | M::RetryDownload { .. }
                 | M::OpenDownloadsFolder
@@ -1378,6 +1384,7 @@ pub fn is_allowed(cap: Capability, msg: &IpcMessage) -> bool {
                 | M::PauseDownload { .. }
                 | M::ResumeDownload { .. }
                 | M::CancelDownload { .. }
+                | M::KeepDownload { .. }
                 | M::ToggleOpenWhenDone { .. }
                 | M::RetryDownload { .. }
                 | M::OpenDownloadsFolder
@@ -1994,6 +2001,7 @@ mod tests {
             r#"{"cmd":"pauseDownload","id":"s1"}"#,
             r#"{"cmd":"resumeDownload","id":"s1"}"#,
             r#"{"cmd":"cancelDownload","id":"s1"}"#,
+            r#"{"cmd":"keepDownload","id":"s1"}"#,
             r#"{"cmd":"toggleOpenWhenDone","id":"s1"}"#,
             r#"{"cmd":"retryDownload","id":"s1"}"#,
             r#"{"cmd":"openDownloadsFolder"}"#,

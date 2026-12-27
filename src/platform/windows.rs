@@ -26,14 +26,14 @@ use tao::platform::windows::WindowExtWindows;
 use tao::window::{Window, WindowBuilder};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
+    AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
     CapturePreviewCompletedHandler,
     ClearBrowsingDataCompletedHandler, ContentLoadingEventHandler, ContextMenuRequestedEventHandler,
     DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler, GetCookiesCompletedHandler,
     GetNonDefaultPermissionSettingsCompletedHandler, GetProcessExtendedInfosCompletedHandler, HistoryChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
     PermissionRequestedEventHandler, SetPermissionStateCompletedHandler, SourceChangedEventHandler,
-    StateChangedEventHandler, TrySuspendCompletedHandler,
+    TrySuspendCompletedHandler,
     WebResourceRequestedEventHandler, WebResourceResponseReceivedEventHandler, WindowCloseRequestedEventHandler,
     ZoomFactorChangedEventHandler, take_pwstr,
 };
@@ -101,7 +101,7 @@ use wry::{MemoryUsageLevel, ScrollBarStyle, WebView, WebViewBuilder, WebViewBuil
 
 use super::{
     AddressWatch, ClearKinds, Cut, DownloadHooks, EngineOptions, EngineSwitches, Enough, FilesDone, LinkClick, MemoryDone, NativeFilterFn,
-    OWN_WORLD, PageText, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal, TitlebarMetrics, WebContextMenuInfo, WindowEventSignal, WindowThemeColors,
+    OWN_WORLD, PageText, PendingDownload, PictureDone, PrivacyRequestPolicy, TabHooks, TabSignal, TitlebarMetrics, WebContextMenuInfo, WindowEventSignal, WindowThemeColors,
 };
 use crate::adblock::ResourceType;
 use crate::config::Paths;
@@ -113,9 +113,7 @@ use crate::timemachine::files::PageFiles;
 
 /// Popups use wry's handler (WebView2 opens real popups with `window.opener`).
 pub const NATIVE_POPUPS: bool = false;
-/// Downloads use our native `ICoreWebView2_4::add_DownloadStarting` handler so
-/// HTTP(S) transfers route to the multi-part Rust downloader and Save As dialogs
-/// never deadlock WebView2 COM callbacks.
+/// `DownloadStarting` tells about each download, see `windows_downloads`.
 pub const NATIVE_DOWNLOADS: bool = true;
 /// Permission requests are answered natively (see [`Engine::attach_tab`]).
 pub const NATIVE_PERMISSIONS: bool = true;
@@ -2006,12 +2004,7 @@ fn resource_type(context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> ResourceType {
 impl Engine {
     /// Stop a download of the engine at once.
     pub fn cancel_download(&self, id: u64) {
-        // Outside of the borrow: the engine reports the end right here.
-        let running = RUNNING_BLOB_DOWNLOADS.with_borrow_mut(|running| running.remove(&id));
-        if let Some(download) = running {
-            // SAFETY: a live COM object, on the thread that made it.
-            let _ = unsafe { download.Cancel() };
-        }
+        super::windows_downloads::cancel(id);
     }
 }
 
@@ -2102,6 +2095,7 @@ impl Engine {
         // External websites expect a white default canvas when omitting `body { background-color }`.
         set_default_background(view, (255, 255, 255, 255));
         track_focus(view);
+        super::windows_downloads::begin_near(view, &(self.downloads.folder)());
         if let Err(e) = attach(view, hooks, self.downloads.clone()) {
             tracing::warn!("could not install tab hooks: {e}");
         }
@@ -2326,127 +2320,6 @@ fn install_accelerator_hook(
             })),
             &mut token,
         )
-    }
-}
-
-struct PendingBlobDownload {
-    args: ICoreWebView2DownloadStartingEventArgs,
-    op: ICoreWebView2DownloadOperation,
-    deferral: ICoreWebView2Deferral,
-    uri: String,
-    hooks: DownloadHooks,
-}
-
-thread_local! {
-    /// Deferred non-HTTP(S) (`blob:` / `data:`) downloads awaiting an off-thread Save As path.
-    static PENDING_BLOB_DOWNLOADS: RefCell<HashMap<u64, PendingBlobDownload>> = RefCell::default();
-    /// The ones that the engine is writing, by id.
-    static RUNNING_BLOB_DOWNLOADS: RefCell<HashMap<u64, ICoreWebView2DownloadOperation>> = RefCell::default();
-    static NEXT_BLOB_DL_TOKEN: Cell<u64> = const { Cell::new(1) };
-}
-
-/// Complete a deferred `blob:` / `data:` download on the UI thread after the
-/// off-thread Save As dialog returns.
-pub fn complete_blob_download(token: u64, chosen_path: Option<PathBuf>) {
-    let Some(pending) = PENDING_BLOB_DOWNLOADS.with(|m| m.borrow_mut().remove(&token)) else {
-        return;
-    };
-    // SAFETY: called on the UI thread that owns the COM deferral & download operation.
-    unsafe {
-        match chosen_path {
-            Some(dest) => {
-                if let Some(parent) = dest.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let id = (pending.hooks.start_at)(&pending.uri, dest.clone());
-                let wide = HSTRING::from(dest.as_os_str());
-                let _ = pending.args.SetResultFilePath(&wide);
-                attach_native_download_progress(&pending.op, id, dest, pending.hooks);
-            }
-            None => {
-                let _ = pending.args.SetCancel(true);
-            }
-        }
-        let _ = pending.deferral.Complete();
-    }
-}
-
-unsafe fn attach_native_download_progress(
-    op: &ICoreWebView2DownloadOperation,
-    id: u64,
-    dest: PathBuf,
-    hooks: DownloadHooks,
-) {
-    let finished = Rc::new(Cell::new(false));
-    let mut tok = 0i64;
-    RUNNING_BLOB_DOWNLOADS.with_borrow_mut(|running| running.insert(id, op.clone()));
-
-    {
-        let progress_cb = Rc::clone(&hooks.progress);
-        let finished_p = Rc::clone(&finished);
-        let last_report = Rc::new(Cell::new(Instant::now() - Duration::from_secs(1)));
-        // SAFETY: `op` is a live COM download operation on the UI thread.
-        let _ = unsafe {
-            op.add_BytesReceivedChanged(
-                &BytesReceivedChangedEventHandler::create(Box::new(move |sender, _| {
-                    if finished_p.get() {
-                        return Ok(());
-                    }
-                    let Some(op) = sender else { return Ok(()) };
-                    if last_report.get().elapsed() < Duration::from_millis(150) {
-                        return Ok(());
-                    }
-                    last_report.set(Instant::now());
-                    let mut got = 0i64;
-                    let mut tot = 0i64;
-                    let _ = op.BytesReceived(&mut got);
-                    let _ = op.TotalBytesToReceive(&mut tot);
-                    if !progress_cb(id, got.max(0) as u64, (tot > 0).then_some(tot as u64)) {
-                        let _ = op.Cancel();
-                    }
-                    Ok(())
-                })),
-                &mut tok,
-            )
-        };
-    }
-
-    {
-        let finish_cb = Rc::clone(&hooks.finish);
-        let finished_s = Rc::clone(&finished);
-        // SAFETY: `op` is a live COM download operation on the UI thread.
-        let _ = unsafe {
-            op.add_StateChanged(
-                &StateChangedEventHandler::create(Box::new(move |sender, _| {
-                    let Some(op) = sender else { return Ok(()) };
-                    let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
-                    if op.State(&mut st).is_err() {
-                        return Ok(());
-                    }
-                    if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED && !finished_s.replace(true) {
-                        let mut raw = PWSTR::null();
-                        let final_path = if op.ResultFilePath(&mut raw).is_ok() {
-                            let s = take_pwstr(raw);
-                            if s.is_empty() { dest.clone() } else { PathBuf::from(s) }
-                        } else {
-                            dest.clone()
-                        };
-                        // The engine marks the file too, with the address of the site in it.
-                        if let Err(e) = crate::downloader::mark_from_internet(&final_path) {
-                            tracing::warn!("a download could not be marked as coming from the Internet: {e}");
-                        }
-                        finish_cb(id, true, Some(final_path));
-                    } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED && !finished_s.replace(true) {
-                        finish_cb(id, false, None);
-                    }
-                    if finished_s.get() {
-                        RUNNING_BLOB_DOWNLOADS.with_borrow_mut(|running| running.remove(&id));
-                    }
-                    Ok(())
-                })),
-                &mut tok,
-            )
-        };
     }
 }
 
@@ -2954,22 +2827,29 @@ fn attach(
             )?;
         }
 
-        // Native downloads: intercept HTTP(S) downloads for the accelerated Rust
-        // multi-part downloader (with async CookieManager lookup and zero COM
-        // blocking for Save As), and handle `blob:`/`data:` natively via deferral.
+        // Downloads: the engine's answer is held until it is known who writes the file. None of them
+        // shows the engine's own window.
         if let Ok(w4) = webview.cast::<ICoreWebView2_4>() {
             let signal = Rc::clone(&hooks.signal);
             let doc_url_dl = Rc::clone(&current_doc_url);
             let recent_downloads_dl = Rc::clone(&recent_downloads);
-            let dl_hooks = downloads;
+            let checked = hooks.security_warnings;
             let wv_dl = webview.clone();
             if let Err(e) = w4.add_DownloadStarting(
                 &DownloadStartingEventHandler::create(Box::new(move |_sender, args| {
                     let Some(args) = args else { return Ok(()) };
                     let Ok(op) = args.DownloadOperation() else { return Ok(()) };
+                    let _ = args.SetHandled(true);
+                    if super::windows_downloads::goes_on(&args, &op, &wv_dl) {
+                        return Ok(());
+                    }
+                    if let Ok(w9) = wv_dl.cast::<ICoreWebView2_9>() {
+                        let _ = w9.CloseDefaultDownloadDialog();
+                    }
 
                     let mut raw_uri = PWSTR::null();
                     let uri = if op.Uri(&mut raw_uri).is_ok() { take_pwstr(raw_uri) } else { String::new() };
+                    let from_site = uri.starts_with("http://") || uri.starts_with("https://");
 
                     let mut lost = false;
                     let mut suggested_name = {
@@ -2987,7 +2867,7 @@ fn attach(
                             String::new()
                         }
                     };
-                    if suggested_name.is_empty() && !lost && (uri.starts_with("http://") || uri.starts_with("https://")) {
+                    if suggested_name.is_empty() && !lost && from_site {
                         let from_url = crate::downloads::file_name_from_url(&uri);
                         if !from_url.is_empty() && from_url != "download" {
                             suggested_name = from_url;
@@ -3018,135 +2898,77 @@ fn attach(
                     let mut total_raw = 0i64;
                     let total_bytes = (op.TotalBytesToReceive(&mut total_raw).is_ok() && total_raw > 0)
                         .then_some(total_raw as u64);
+                    let mut raw_type = PWSTR::null();
+                    let content_type = op.MimeType(&mut raw_type).map(|()| take_pwstr(raw_type)).unwrap_or_default();
 
-                    if uri.starts_with("http://") || uri.starts_with("https://") {
-                        let deferral = args.GetDeferral().ok();
-                        // Always suppress WebView2's built-in Edge download dialog.
-                        let _ = args.SetHandled(true);
-                        if let Ok(w9) = wv_dl.cast::<ICoreWebView2_9>() {
-                            let _ = w9.CloseDefaultDownloadDialog();
-                        }
-                        let referer = {
-                            let r = doc_url_dl.borrow().clone();
-                            (!r.is_empty()).then_some(r)
+                    let offer = super::windows_downloads::hold(&args, &op, &wv_dl, &downloads, checked)
+                        .inspect_err(|e| tracing::warn!("a download could not wait: {e}"))
+                        .ok();
+                    if offer.is_none() {
+                        // Ours asks for the file again.
+                        args.SetCancel(true)?;
+                    }
+                    let mut request = PendingDownload {
+                        suggested_name,
+                        total_bytes,
+                        not_a_page: !crate::downloader::is_page_type(&content_type),
+                        checked,
+                        offer,
+                        ..Default::default()
+                    };
+                    if !from_site {
+                        // Only the engine has them. A `data:` address is the whole file.
+                        request.url = match uri.split_once(',') {
+                            Some((head, _)) if uri.starts_with("data:") => head.chars().take(100).collect(),
+                            _ => uri,
                         };
-                        let user_agent = wv_dl
-                            .Settings()
-                            .ok()
-                            .and_then(|s| s.cast::<ICoreWebView2Settings2>().ok())
-                            .and_then(|s2| {
-                                let mut raw = PWSTR::null();
-                                s2.UserAgent(&mut raw).ok().map(|()| take_pwstr(raw))
-                            })
-                            .filter(|s| !s.is_empty());
-
-                        // Record before cancelling so the ensuing NavigationCompleted abort is suppressed.
-                        {
-                            let now = Instant::now();
-                            let mut recent = recent_downloads_dl.borrow_mut();
-                            recent.retain(|(_, at)| now.saturating_duration_since(*at) <= Duration::from_secs(5));
-                            recent.push((uri.clone(), now));
-                            if recent.len() > 16 {
-                                let extra = recent.len() - 16;
-                                recent.drain(0..extra);
-                            }
-                        }
-
-                        // Cancel WebView2's own download so our Rust downloader handles it.
-                        let _ = args.SetCancel(true);
-
-                        let payload = Rc::new(Cell::new(Some((
-                            uri.clone(),
-                            suggested_name,
-                            referer,
-                            user_agent,
-                            total_bytes,
-                        ))));
-                        if let Ok(w2) = wv_dl.cast::<ICoreWebView2_2>()
-                            && let Ok(cm) = w2.CookieManager()
-                            && let Some(deferral_cb) = deferral.clone()
-                        {
-                            let signal_cb = Rc::clone(&signal);
-                            let payload_cb = Rc::clone(&payload);
-                            let uri_h = HSTRING::from(&uri);
-                            let handler = GetCookiesCompletedHandler::create(Box::new(move |_hr, list| {
-                                let cookies = list.and_then(|l| extract_cookie_header(&l));
-                                let _ = deferral_cb.Complete();
-                                if let Some((url, suggested_name, referer, user_agent, total_bytes)) = payload_cb.take()
-                                {
-                                    signal_cb(TabSignal::DownloadRequested {
-                                        url,
-                                        suggested_name,
-                                        referer,
-                                        user_agent,
-                                        cookies,
-                                        total_bytes,
-                                    });
-                                }
-                                Ok(())
-                            }));
-                            if cm.GetCookies(&uri_h, &handler).is_ok() {
-                                return Ok(());
-                            }
-                        }
-                        if let Some(d) = deferral {
-                            let _ = d.Complete();
-                        }
-
-                        if let Some((url, suggested_name, referer, user_agent, total_bytes)) = payload.take() {
-                            signal(TabSignal::DownloadRequested {
-                                url,
-                                suggested_name,
-                                referer,
-                                user_agent,
-                                cookies: None,
-                                total_bytes,
-                            });
-                        }
+                        signal(TabSignal::DownloadRequested(request));
                         return Ok(());
                     }
+                    request.referer = Some(doc_url_dl.borrow().clone()).filter(|page| !page.is_empty());
+                    request.user_agent = wv_dl
+                        .Settings()
+                        .ok()
+                        .and_then(|s| s.cast::<ICoreWebView2Settings2>().ok())
+                        .and_then(|s2| {
+                            let mut raw = PWSTR::null();
+                            s2.UserAgent(&mut raw).ok().map(|()| take_pwstr(raw))
+                        })
+                        .filter(|s| !s.is_empty());
 
-                    // Always suppress WebView2's built-in Edge download dialog for blob/data too.
-                    let _ = args.SetHandled(true);
-                    if let Ok(w9) = wv_dl.cast::<ICoreWebView2_9>() {
-                        let _ = w9.CloseDefaultDownloadDialog();
-                    }
-
-                    // Non-HTTP(S) downloads (`blob:`, `data:`): let WebView2 write the file
-                    // directly, deferring off-thread Save As when `ask_before_download` is on.
-                    if (dl_hooks.ask_before_download)()
-                        && let Ok(deferral) = args.GetDeferral()
+                    // The page that was asked for became a file: its load ends with an error, which
+                    // is none.
                     {
-                        let blob_token = NEXT_BLOB_DL_TOKEN.with(|n| {
-                            let cur = n.get();
-                            n.set(cur.wrapping_add(1).max(1));
-                            cur
-                        });
-                        PENDING_BLOB_DOWNLOADS.with(|m| {
-                            m.borrow_mut().insert(
-                                blob_token,
-                                PendingBlobDownload {
-                                    args: args.clone(),
-                                    op: op.clone(),
-                                    deferral,
-                                    uri,
-                                    hooks: dl_hooks.clone(),
-                                },
-                            );
-                        });
-                        signal(TabSignal::BlobDownloadAskPath { token: blob_token, suggested_name });
-                        return Ok(());
+                        let now = Instant::now();
+                        let mut recent = recent_downloads_dl.borrow_mut();
+                        recent.retain(|(_, at)| now.saturating_duration_since(*at) <= Duration::from_secs(5));
+                        recent.push((uri.clone(), now));
+                        if recent.len() > 16 {
+                            let extra = recent.len() - 16;
+                            recent.drain(0..extra);
+                        }
                     }
 
-                    match (dl_hooks.start)(&uri, &suggested_name) {
-                        Some((id, dest)) => {
-                            let wide = HSTRING::from(dest.as_os_str());
-                            let _ = args.SetResultFilePath(&wide);
-                            attach_native_download_progress(&op, id, dest, dl_hooks.clone());
+                    let address = HSTRING::from(&uri);
+                    request.url = uri;
+                    let request = Rc::new(Cell::new(Some(request)));
+                    if let Ok(w2) = wv_dl.cast::<ICoreWebView2_2>()
+                        && let Ok(cookies) = w2.CookieManager()
+                    {
+                        let (signal, request) = (Rc::clone(&signal), Rc::clone(&request));
+                        let handler = GetCookiesCompletedHandler::create(Box::new(move |_, list| {
+                            if let Some(mut request) = request.take() {
+                                request.cookies = list.and_then(|list| extract_cookie_header(&list));
+                                signal(TabSignal::DownloadRequested(request));
+                            }
+                            Ok(())
+                        }));
+                        if cookies.GetCookies(&address, &handler).is_ok() {
+                            return Ok(());
                         }
-                        None => {
-                            let _ = args.SetCancel(true);
-                        }
+                    }
+                    if let Some(request) = request.take() {
+                        signal(TabSignal::DownloadRequested(request));
                     }
                     Ok(())
                 })),

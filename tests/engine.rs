@@ -127,12 +127,19 @@ fn failure_hooks(told: Told, report: impl Fn(String) + 'static) -> TabHooks {
     }
 }
 
-fn engine_without_downloads(chrome: &WebView, profile: &Path) -> Engine {
+thread_local! {
+    /// The downloads that ended, and where their files are.
+    static ENDED: RefCell<Vec<(u64, Option<PathBuf>)>> = RefCell::default();
+}
+
+fn engine_of(chrome: &WebView, profile: &Path) -> Engine {
     let downloads = DownloadHooks {
         start: Rc::new(|_, _| None),
         start_at: Rc::new(|_, _| 0),
-        progress: Rc::new(|_, _, _| false),
-        finish: Rc::new(|_, _, _| {}),
+        progress: Rc::new(|_, _, _| true),
+        finish: Rc::new(|id, whole, path| ENDED.with_borrow_mut(|all| all.push((id, path.filter(|_| whole))))),
+        failed: Rc::new(|_, _| {}),
+        unsure: Rc::new(|_| {}),
         by_url: Rc::new(|_| None),
         ask_before_download: Rc::new(|| false),
         folder: Rc::new(PathBuf::new),
@@ -219,7 +226,7 @@ fn main() {
     let view = host.build(&window, builder).expect("a web view");
     platform::apply_window_theme(&window, WindowThemeColors::default());
     // As in the browser: the engine first, the views of the tabs later.
-    let engine = engine_without_downloads(&view, profile.path());
+    let engine = engine_of(&view, profile.path());
     let mut tab: Option<WebView> = None;
     let mut app: Option<(platform::AddressWatch, WebView)> = None;
     let told = Told::default();
@@ -269,10 +276,13 @@ fn main() {
                         let order = told.borrow().join(", ");
                         check("and known as an error page before it ends", &order, "error page, finished, failed");
                     }
-                    let page = page_of_a_tab(&engine, &host, &window, &mut context, options);
+                    let hooks = failure_hooks(Told::default(), |_| {});
+                    let page = page_of_a_tab(&engine, &host, &window, &mut context, options, hooks);
                     tab_card(&page, &mut check);
                     drawer(&window, &page, &mut check);
                     drop(page);
+                    #[cfg(windows)]
+                    programs(|hooks| page_of_a_tab(&engine, &host, &window, &mut context, options, hooks), &mut check);
                     if std::env::var_os("MB_KEEP_CLIPBOARD").is_none() {
                         clipboard(&window, &view, &mut check);
                     }
@@ -578,7 +588,14 @@ fn clearing(engine: &Engine, view: &WebView, check: &mut dyn FnMut(&str, &str, &
 /// The card of a tab says what its process takes and shows its page. The number was missing on all
 /// three systems until 1.0-b8, and nothing said so.
 /// A page as a tab has it, with everything that the engine gets for one.
-fn page_of_a_tab(engine: &Engine, host: &WebViewHost, window: &Window, context: &mut WebContext, options: EngineOptions) -> WebView {
+fn page_of_a_tab(
+    engine: &Engine,
+    host: &WebViewHost,
+    window: &Window,
+    context: &mut WebContext,
+    options: EngineOptions,
+    hooks: TabHooks,
+) -> WebView {
     let (tell, told) = std::sync::mpsc::channel();
     let builder = WebViewBuilder::new_with_web_context(context)
         .with_bounds(wry::Rect {
@@ -592,7 +609,7 @@ fn page_of_a_tab(engine: &Engine, host: &WebViewHost, window: &Window, context: 
             }
         });
     let page = host.build(window, platform::configure_builder(builder, options)).expect("the page of a tab");
-    engine.attach_tab(&page, failure_hooks(Told::default(), |_| {}));
+    engine.attach_tab(&page, hooks);
     wait_for(Duration::from_secs(10), || told.try_recv().is_ok());
     page
 }
@@ -699,6 +716,68 @@ fn protected_video(view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i3
         let has = if said.borrow().contains("com.widevine.alpha: keys") { "keys".to_string() } else { said.borrow().clone() };
         check("protected films get keys from Widevine", &has, "keys");
     }
+}
+
+/// The engine keeps what a site gives only once, and a program ends although the engine never says so
+/// (SmartScreen off): 1.0-b7.1 asked the site again, and showed "0 B" for two minutes.
+#[cfg(windows)]
+fn programs(page_with: impl FnOnce(TabHooks) -> WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
+    use gunwale::platform::PendingDownload;
+    use std::io::{Read, Write};
+
+    let program: Vec<u8> = b"MZ".iter().copied().chain((0..300_000u32).map(|n| (n % 251) as u8)).collect();
+    let (listener, whole) = (std::net::TcpListener::bind("127.0.0.1:0").expect("a free port"), program.clone());
+    let address = format!("http://{}", listener.local_addr().expect("its address"));
+    std::thread::spawn(move || {
+        let mut given = std::collections::HashSet::new();
+        for mut stream in listener.incoming().flatten() {
+            let mut asked = [0; 4096];
+            let read = stream.read(&mut asked).unwrap_or_default();
+            let name = String::from_utf8_lossy(&asked[..read]).split(' ').nth(1).unwrap_or_default().to_string();
+            let (status, size) = if given.insert(name) { ("200 OK", whole.len()) } else { ("410 Gone", 0) };
+            let kind = "application/octet-stream\r\nContent-Disposition: attachment; filename=\"setup (1).exe\"";
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(&whole[..size]);
+        }
+    });
+
+    let offers: Rc<RefCell<Vec<PendingDownload>>> = Rc::default();
+    let into = Rc::clone(&offers);
+    let mut hooks = failure_hooks(Told::default(), |_| {});
+    hooks.signal = Rc::new(move |signal| {
+        if let TabSignal::DownloadRequested(request) = signal {
+            into.borrow_mut().push(request);
+        }
+    });
+    let view = page_with(hooks);
+    let ask = |name: &str| {
+        view.load_url(&format!("{address}/{name}")).expect("the engine loads it");
+        wait_for(Duration::from_secs(10), || !offers.borrow().is_empty());
+        offers.borrow_mut().pop().unwrap_or_default()
+    };
+    let folder = tempfile::tempdir().expect("a folder for files");
+    let dest = folder.path().join("setup (1).exe");
+
+    let request = ask("kept");
+    check("a file that a site gives is offered with its name", &request.suggested_name, "setup (1).exe");
+    let taken = request.offer.is_some_and(|offer| platform::take_offer(offer, 7, &dest, false));
+    check("the engine writes it", &taken.to_string(), "true");
+    check("and the page stays for that long", &platform::has_downloads(&view).to_string(), "true");
+    wait_for(Duration::from_secs(15), || {
+        platform::check_downloads(Instant::now());
+        ENDED.with_borrow(|all| !all.is_empty())
+    });
+    let ended = ENDED.take();
+    check("a program ends", &format!("{ended:?}"), &format!("{:?}", [(7, Some(&dest))]));
+    let same = std::fs::read(&dest).is_ok_and(|file| file == program);
+    check("whole, with one request to the site", &same.to_string(), "true");
+    check("and the page may go", &platform::has_downloads(&view).to_string(), "false");
+
+    let request = ask("refused");
+    request.offer.into_iter().for_each(platform::drop_offer);
+    wait_for(Duration::from_millis(700), || false);
+    let files = std::fs::read_dir(folder.path()).map_or(0, |files| files.count());
+    check("what nobody wants is not written", &files.to_string(), "1");
 }
 
 /// The sidebar opens over a page: the part under it is neither seen nor gets the pointer, and the page

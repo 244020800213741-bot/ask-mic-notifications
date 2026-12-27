@@ -3,6 +3,9 @@
 //! Features:
 //! * No probe: the first request (`GET` with `Range: bytes=0-`) is already the download, and its
 //!   answer tells the size and whether the server sends parts.
+//! * On Windows the web engine got the file first, and holds that answer until ours is known to be
+//!   the same file ([`DownloadRequest::offered`]). Many sites give a file only once, or only to the
+//!   request that the page sent: the engine writes those itself.
 //! * When enabled and the server supports byte ranges for files at or above
 //!   `min_multipart_bytes` (default 2 MiB), splits the transfer into parallel
 //!   segments (up to 16 workers, resolved via [`DownloadAccelConnections`])
@@ -71,6 +74,11 @@ pub struct DownloadRequest {
     pub accelerated: bool,
     pub connections: DownloadAccelConnections,
     pub min_multipart_bytes: u64,
+    /// The web engine holds the file open, and it has this many bytes. Only an answer with the same
+    /// file in parts is taken; any other one ends with [`DownloaderEvent::Refused`].
+    pub offered: Option<u64>,
+    /// The file is no web page. A site that answers with one asks for something else first.
+    pub not_a_page: bool,
 }
 
 impl DownloadRequest {
@@ -93,6 +101,8 @@ impl DownloadRequest {
             accelerated,
             connections,
             min_multipart_bytes: MIN_MULTIPART_BYTES,
+            offered: None,
+            not_a_page: false,
         }
     }
 }
@@ -100,6 +110,14 @@ impl DownloadRequest {
 /// Progress and completion notifications emitted by the downloader.
 #[derive(Debug, Clone)]
 pub enum DownloaderEvent {
+    /// Our answer is the file that the engine holds: it can let go of it.
+    Accepted {
+        id: u64,
+    },
+    /// Our answer is another one, or none came. Nothing was written, and nothing else follows.
+    Refused {
+        id: u64,
+    },
     Progress {
         id: u64,
         received: u64,
@@ -131,6 +149,9 @@ pub struct DownloadControl {
     gate: Arc<(Mutex<()>, Condvar)>,
     /// The unfinished file, while there is one.
     part: Arc<Mutex<Option<PathBuf>>>,
+    /// Who writes a file that the web engine holds ([`DownloadRequest::offered`]): `true` once that is
+    /// settled, so that never both do.
+    settled: Arc<AtomicBool>,
 }
 
 impl Default for DownloadControl {
@@ -147,7 +168,22 @@ impl DownloadControl {
             cancelled: Arc::new(AtomicBool::new(false)),
             gate: Arc::new((Mutex::new(()), Condvar::new())),
             part: Arc::default(),
+            settled: Arc::default(),
         }
+    }
+
+    /// The web engine writes the file after all. `false`: too late, this downloader has begun.
+    pub fn withdraw(&self) -> bool {
+        let withdrawn = self.settle();
+        if withdrawn {
+            self.cancel();
+        }
+        withdrawn
+    }
+
+    /// The first who asks decides.
+    fn settle(&self) -> bool {
+        !self.settled.swap(true, Ordering::SeqCst)
     }
 
     pub fn pause(&self) {
@@ -252,11 +288,18 @@ where
     let ctrl_thread = control.clone();
     let id = request.id;
     let on_event = Arc::new(on_event);
+    let tell = Arc::clone(&on_event);
+    let offered = request.offered.is_some();
     let spawned = std::thread::Builder::new()
         .name(format!("gw-dl-{id}"))
         .spawn(move || run_download(request, ctrl_thread, on_event));
     if let Err(e) = spawned {
         tracing::error!("could not spawn download thread for {id}: {e}");
+        tell(if offered {
+            DownloaderEvent::Refused { id }
+        } else {
+            DownloaderEvent::Finished { id, success: false, cancelled: false, final_path: None, total: None, error: None }
+        });
     }
     control
 }
@@ -278,10 +321,20 @@ struct Opened {
     supports_range: bool,
     /// `None` when the server did not accept that request: a plain one follows.
     answer: Option<Answer>,
+    /// The server said nothing until the time was up.
+    silent: bool,
 }
 
 /// Start of the error of a download whose folder can't be used; the folder follows.
 pub const NO_FOLDER: &str = "no folder: ";
+/// Start of the error of a file that SmartScreen refused.
+pub const BLOCKED: &str = "blocked: ";
+/// Start of the error when the site has no file for us, without a number that says why.
+pub const NOT_GIVEN: &str = "not given: ";
+/// Start of the error when no answer came at all.
+const NO_ANSWER: &str = "no answer: ";
+/// The error of a file that turned out to be a web page.
+const PAGE_INSTEAD: &str = "a page instead of the file";
 
 /// What the download list says about a failure, in the person's language. `error` is our own text
 /// for the log, which has the details.
@@ -294,7 +347,15 @@ pub fn reason_text(language: &str, error: &str) -> String {
     }
     let what = error.split(':').next().unwrap_or_default();
     let disk = what.contains("part file") || what.starts_with("disk write") || what.starts_with("could not");
-    i18n::t(language, if disk { "downloads.reasonDisk" } else { "downloads.reasonConnection" })
+    let key = match error {
+        _ if disk => "downloads.reasonDisk",
+        PAGE_INSTEAD => "downloads.reasonPage",
+        _ if error.starts_with(BLOCKED) => "downloads.reasonBlocked",
+        _ if error.starts_with(NOT_GIVEN) => "downloads.reasonNotGiven",
+        _ if error.starts_with(NO_ANSWER) => "downloads.reasonNoAnswer",
+        _ => "downloads.reasonConnection",
+    };
+    i18n::t(language, key)
 }
 
 fn same_origin(a: &str, b: &str) -> bool {
@@ -440,19 +501,36 @@ fn continues_at(res: &Answer, offset: u64, total: Option<u64>) -> bool {
         })
 }
 
+/// Whether an answer is a web page to look at. A server can also call a file so by mistake, but then
+/// it says that the answer is to be saved.
+fn is_page(res: &Answer) -> bool {
+    let header = |name| res.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().trim_start();
+    let starts = |text: &str, with: &str| text.get(..with.len()).is_some_and(|start| start.eq_ignore_ascii_case(with));
+    is_page_type(header("content-type")) && !starts(header("content-disposition"), "attachment")
+}
+
+/// Whether a content type is that of a web page.
+pub fn is_page_type(content_type: &str) -> bool {
+    let kind = content_type.split(';').next().unwrap_or_default().trim();
+    ["text/html", "application/xhtml+xml"].iter().any(|page| kind.eq_ignore_ascii_case(page))
+}
+
 /// Ask for the file at once, from its first byte on. The answer tells its size and whether the server
 /// sends parts, so nothing is asked about it before: each question would be one more round trip, and
 /// often one more connection, before the first byte.
 fn open_download(agent: &ureq::Agent, req: &DownloadRequest) -> Opened {
-    let refused = Opened { final_url: req.url.clone(), total: None, supports_range: false, answer: None };
-    let Ok((final_url, res)) = call_following_redirects(agent, &req.url, req, Some("bytes=0-")) else {
-        return refused;
+    let refused = Opened { final_url: req.url.clone(), total: None, supports_range: false, answer: None, silent: false };
+    let (final_url, res) = match call_following_redirects(agent, &req.url, req, Some("bytes=0-")) {
+        Ok(answered) => answered,
+        Err(e) => return Opened { silent: e.starts_with("timeout"), ..refused },
     };
     match res.status().as_u16() {
         206 if continues_at(&res, 0, None) => {
-            Opened { final_url, total: content_range_total(&res), supports_range: true, answer: Some(res) }
+            Opened { final_url, total: content_range_total(&res), supports_range: true, answer: Some(res), silent: false }
         }
-        200 => Opened { final_url, total: parse_content_length(&res), supports_range: false, answer: Some(res) },
+        200 => {
+            Opened { final_url, total: parse_content_length(&res), supports_range: false, answer: Some(res), silent: false }
+        }
         // An empty file has no first byte, and some servers want no `Range` at all.
         _ => refused,
     }
@@ -496,20 +574,55 @@ const MARK_OF_THE_WEB: &str = "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=about:inter
 /// Put the [`MARK_OF_THE_WEB`] on a file, in its `Zone.Identifier` stream.
 #[cfg(windows)]
 pub fn mark_from_internet(path: &Path) -> io::Result<()> {
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    let mut stream = path.as_os_str().to_owned();
-    stream.push(":Zone.Identifier");
     let mut tries_left = 10;
     loop {
-        match fs::write(&stream, MARK_OF_THE_WEB) {
-            // An antivirus reads new files, and keeps them to itself for a moment.
-            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && tries_left > 0 => {
+        match mark_once(path) {
+            Err(e) if is_in_use(&e) && tries_left > 0 => {
                 tries_left -= 1;
                 std::thread::sleep(Duration::from_millis(50));
             }
             result => return result,
         }
     }
+}
+
+#[cfg(windows)]
+fn mark_once(path: &Path) -> io::Result<()> {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    fs::write(&stream, MARK_OF_THE_WEB)
+}
+
+/// An antivirus reads new files, and keeps them to itself for a moment.
+#[cfg(windows)]
+pub fn is_in_use(e: &io::Error) -> bool {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION))
+}
+
+/// Give a whole file its name and its mark, and say which name it got. One try, for a thread that
+/// can't wait: when the file [is in use](is_in_use), ask again a little later.
+#[cfg(windows)]
+pub fn save_once(part: &Path, dest: &Path, replaces: bool) -> io::Result<PathBuf> {
+    match mark_once(part) {
+        Err(e) if is_in_use(&e) => return Err(e),
+        Err(e) => tracing::warn!("a download could not be marked as coming from the Internet: {e}"),
+        Ok(()) => {}
+    }
+    let dest = free_name(dest, replaces);
+    fs::rename(part, &dest)?;
+    Ok(dest)
+}
+
+/// The name for a whole file. Another program may have written one of this name meanwhile.
+fn free_name(dest: &Path, replaces: bool) -> PathBuf {
+    if replaces || !is_taken(dest) {
+        return dest.to_path_buf();
+    }
+    let (dir, name) = (dest.parent().unwrap_or(Path::new("")), dest.file_name().unwrap_or_default());
+    unique_path(dir, &name.to_string_lossy(), is_taken, &HashSet::new())
 }
 
 /// The part file again, for one more worker. Never through a link.
@@ -551,18 +664,20 @@ fn finalize_part_file(part: &Path, dest: &Path) -> io::Result<()> {
     }
 }
 
-struct SpeedTracker {
+/// How fast something arrives, without the jumps, and how long the rest takes.
+#[derive(Debug)]
+pub(crate) struct SpeedTracker {
     last_at: Instant,
     last_bytes: u64,
     smoothed_bps: f64,
 }
 
 impl SpeedTracker {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { last_at: Instant::now(), last_bytes: 0, smoothed_bps: 0.0 }
     }
 
-    fn sample(&mut self, bytes: u64, total: Option<u64>, paused: bool) -> (u64, Option<u64>) {
+    pub(crate) fn sample(&mut self, bytes: u64, total: Option<u64>, paused: bool) -> (u64, Option<u64>) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_at).as_secs_f64();
         if paused {
@@ -686,13 +801,19 @@ fn run_download(
 ) {
     let mut total = None;
     let mut dest = request.dest_path.clone();
-    let saved = transfer(&request, &control, &on_event, &mut total).and_then(|()| {
-        let part = control.part().take().ok_or("cancelled")?;
-        if !request.replaces && is_taken(&dest) {
-            // Another program wrote a file of this name meanwhile.
-            let (dir, name) = (dest.parent().unwrap_or(Path::new("")), dest.file_name().unwrap_or_default());
-            dest = unique_path(dir, &name.to_string_lossy(), is_taken, &HashSet::new());
+    let agent = build_agent();
+    let opened = open_download(&agent, &request);
+    if let Some(size) = request.offered {
+        let page = request.not_a_page && opened.answer.as_ref().is_some_and(is_page);
+        if !opened.supports_range || opened.total != Some(size) || page || !control.settle() {
+            on_event(DownloaderEvent::Refused { id: request.id });
+            return;
         }
+        on_event(DownloaderEvent::Accepted { id: request.id });
+    }
+    let saved = transfer(&request, &agent, opened, &control, &on_event, &mut total).and_then(|()| {
+        let part = control.part().take().ok_or("cancelled")?;
+        dest = free_name(&dest, request.replaces);
         finalize_part_file(&part, &dest).map_err(|e| {
             let _ = fs::remove_file(&part);
             format!("could not save file: {e}")
@@ -717,16 +838,19 @@ fn run_download(
 /// Get the whole file into its `.gwpart`. After a cancel the answer means nothing.
 fn transfer(
     request: &DownloadRequest,
+    agent: &ureq::Agent,
+    mut opened: Opened,
     control: &DownloadControl,
     on_event: &Arc<dyn Fn(DownloaderEvent) + Send + Sync>,
     total: &mut Option<u64>,
 ) -> Result<(), String> {
+    if request.not_a_page && opened.answer.as_ref().is_some_and(is_page) {
+        return Err(PAGE_INSTEAD.to_string());
+    }
     let part_path = part_path_for(&request.dest_path);
     if let Some(parent) = request.dest_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("could not create download folder: {e}"))?;
     }
-    let agent = build_agent();
-    let mut opened = open_download(&agent, request);
     *total = opened.total;
 
     let want_multipart = request.accelerated
@@ -752,7 +876,7 @@ fn transfer(
         }
     }
     // Either a small file, a server without ranges, no acceleration, or the 403/429 fallback.
-    run_single_stream(&agent, request, &part_path, opened, control, on_event, total)
+    run_single_stream(agent, request, &part_path, opened, control, on_event, total)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1114,10 +1238,11 @@ fn run_single_stream(
     let file = control.create_part(part_path).map_err(|e| format!("create part file: {e}"))?;
     let mut buf = vec![0u8; WORKER_BUF_BYTES];
     let mut received = 0u64;
-    let Opened { final_url: mut current_url, total: _, mut supports_range, answer: mut first } = opened;
+    let Opened { final_url: mut current_url, total: _, mut supports_range, answer: mut first, silent } = opened;
     let mut tracker = SpeedTracker::new();
     let mut last_emit = Instant::now() - PROGRESS_INTERVAL;
-    let mut attempt = 0usize;
+    // A server that says nothing gets one more request, not three: each takes half a minute.
+    let mut attempt = if silent { SINGLE_RETRY_BACKOFF_MS.len() } else { 0 };
     // Paused with the connection open, because the server can't go on from the middle. It may close it.
     let mut pauses = control.pauses.load(Ordering::SeqCst);
 
@@ -1147,11 +1272,14 @@ fn run_single_stream(
                     }
                     continue;
                 }
-                return Err(format!("network error: {e}"));
+                return Err(if received == 0 { format!("{NO_ANSWER}{e}") } else { format!("network error: {e}") });
             }
         };
 
         let status = res.status().as_u16();
+        if received == 0 && request.not_a_page && (200..=299).contains(&status) && is_page(&res) {
+            return Err(PAGE_INSTEAD.to_string());
+        }
         if (500..=599).contains(&status) {
             if attempt < SINGLE_RETRY_BACKOFF_MS.len() && (received == 0 || supports_range) {
                 let delay = Duration::from_millis(SINGLE_RETRY_BACKOFF_MS[attempt]);
@@ -1437,8 +1565,8 @@ mod tests {
                             control.resume();
                         });
                     }
-                    DownloaderEvent::Progress { .. } => {}
                     DownloaderEvent::Finished { success, final_path, error, .. } => break (success, final_path, error),
+                    _ => {}
                 }
             };
             assert!(paused, "it went on after a pause");
@@ -1879,13 +2007,135 @@ mod tests {
             if kind == "parts" {
                 let end = told.iter().find_map(|ev| match ev {
                     DownloaderEvent::Finished { success, cancelled, .. } => Some((success, cancelled)),
-                    DownloaderEvent::Progress { .. } => None,
+                    _ => None,
                 });
                 assert_eq!(end, Some((false, true)));
                 assert!(started.elapsed() < Duration::from_secs(20), "it does not wait for its workers");
             }
             // The same place is free for another try.
             assert!(DownloadControl::new().create_part(&part_path_for(&dest)).is_ok());
+        }
+    }
+
+    /// A server with one answer for everything. An empty one means that it says nothing.
+    fn server_that_says(head: &'static str, body: &'static [u8]) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for mut stream in listener.incoming().flatten() {
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                while lines.next().is_some_and(|line| line.is_ok_and(|line| !line.is_empty())) {}
+                if head.is_empty() {
+                    open.push(stream);
+                    continue;
+                }
+                let _ = write!(stream, "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(body);
+            }
+        });
+        addr
+    }
+
+    /// Ask for a file that the web engine holds, with this many bytes. Everything that is told.
+    fn take_over(addr: SocketAddr, size: u64, dest: &Path) -> Vec<DownloaderEvent> {
+        let url = format!("http://{addr}/file");
+        let mut request = DownloadRequest::new(1, url, dest.to_path_buf(), true, DownloadAccelConnections::Four);
+        (request.offered, request.not_a_page) = (Some(size), true);
+        let (tell, told) = std::sync::mpsc::channel();
+        let _control = spawn(request, move |event| drop(tell.send(event)));
+        told.iter().filter(|event| !matches!(event, DownloaderEvent::Progress { .. })).collect()
+    }
+
+    #[test]
+    fn the_file_that_the_engine_holds_is_taken_only_when_it_is_the_same() {
+        let payload = Arc::new(deterministic_payload(300_000));
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("setup.exe");
+        let size = payload.len() as u64;
+
+        let with_parts = start_test_server(Arc::clone(&payload), true, None);
+        let told = take_over(with_parts.addr, size, &dest);
+        assert!(
+            matches!(told[..], [DownloaderEvent::Accepted { id: 1 }, DownloaderEvent::Finished { success: true, .. }]),
+            "{told:?}"
+        );
+        assert!(fs::read(&dest).unwrap() == *payload);
+        fs::remove_file(&dest).unwrap();
+
+        let in_one_piece = start_test_server(Arc::clone(&payload), false, None);
+        for (addr, size, what) in [
+            (with_parts.addr, size + 1, "another size"),
+            (in_one_piece.addr, size, "no parts"),
+            (server_that_says("403 Forbidden", b"no"), size, "only for the browser"),
+            (server_that_says("410 Gone", b"gone"), size, "only once"),
+            (server_that_says("200 OK\r\nContent-Type: text/html", b"<h1>Just a moment"), size, "a page"),
+        ] {
+            let told = take_over(addr, size, &dest);
+            assert!(matches!(told[..], [DownloaderEvent::Refused { id: 1 }]), "{what}: {told:?}");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "{what}: nothing is written");
+        }
+    }
+
+    #[test]
+    fn only_one_writes_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ask = |addr: SocketAddr| {
+            let url = format!("http://{addr}/file");
+            let dest = dir.path().join("a.iso");
+            let mut request = DownloadRequest::new(1, url, dest, true, DownloadAccelConnections::Four);
+            request.offered = Some(300_000);
+            let (tell, told) = std::sync::mpsc::channel();
+            (spawn(request, move |event| drop(tell.send(event))), told)
+        };
+        let (control, _told) = ask(server_that_says("", b""));
+        assert!(control.withdraw(), "no answer yet: the engine writes it");
+        assert!(control.is_cancelled());
+        assert!(!control.withdraw(), "that is settled");
+
+        let slow = start_test_server(Arc::new(deterministic_payload(300_000)), true, Some(100_000));
+        let (control, told) = ask(slow.addr);
+        assert!(matches!(told.recv_timeout(Duration::from_secs(20)), Ok(DownloaderEvent::Accepted { .. })));
+        assert!(!control.withdraw(), "too late, this one has begun");
+        assert!(!control.is_cancelled());
+        control.cancel();
+    }
+
+    #[test]
+    fn a_page_is_not_saved_as_a_program() {
+        let get = |addr: SocketAddr, not_a_page| {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("setup.exe");
+            let url = format!("http://{addr}/setup.exe");
+            let mut request = DownloadRequest::new(1, url, dest, true, DownloadAccelConnections::Four);
+            request.not_a_page = not_a_page;
+            let (tell, told) = std::sync::mpsc::channel();
+            let _control = spawn(request, move |event| drop(tell.send(event)));
+            let error = told.iter().find_map(|event| match event {
+                DownloaderEvent::Finished { error, .. } => Some(error),
+                _ => None,
+            });
+            (error.unwrap(), fs::read_dir(dir.path()).unwrap().count())
+        };
+        let page = server_that_says("200 OK\r\nContent-Type: text/html; charset=utf-8", b"<h1>Sign in</h1>");
+        assert_eq!(get(page, true), (Some(PAGE_INSTEAD.to_string()), 0));
+        assert_eq!(get(page, false), (None, 1), "a page is what was asked for");
+        let odd = "200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=setup.exe";
+        assert_eq!(get(server_that_says(odd, b"MZ"), true), (None, 1), "a server that names every file so");
+    }
+
+    #[test]
+    fn each_end_has_its_reason() {
+        for (error, key) in [
+            (PAGE_INSTEAD, "downloads.reasonPage"),
+            ("no answer: timeout: global", "downloads.reasonNoAnswer"),
+            ("not given: 33", "downloads.reasonNotGiven"),
+            ("blocked: 5", "downloads.reasonBlocked"),
+            ("disk write failed: 3", "downloads.reasonDisk"),
+            ("could not save file: Access denied", "downloads.reasonDisk"),
+            ("network error: 9", "downloads.reasonConnection"),
+        ] {
+            assert_eq!(reason_text("en", error), i18n::t("en", key), "{error}");
         }
     }
 

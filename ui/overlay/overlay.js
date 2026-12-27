@@ -539,6 +539,11 @@
     return item.state === "inProgress" || item.state === "paused";
   }
 
+  // The file is whole, but SmartScreen doesn't know it: the person decides.
+  function isUnsure(item) {
+    return item.state === "unsure";
+  }
+
   // The search field and the options are strips under the header: one at a
   // time, pushing the list down instead of covering it.
   function toggleStrip(name) {
@@ -713,6 +718,13 @@
       row.time = el("span");
       facts.append(row.speed, row.time);
       name.addEventListener("dblclick", toggleOpenWhenDone);
+    } else if (isUnsure(item)) {
+      row.size.className = "dl-ask";
+      facts = el("div", "dl-facts");
+      facts.append(
+        button("link-btn", MB.t("downloads.keep"), command("keepDownload")),
+        button("link-btn", MB.t("downloads.discard"), command("cancelDownload"))
+      );
     } else if (item.state === "completed") {
       facts.appendChild(button("link-btn", MB.t("overlay.downloadsOpenFile"), openFile));
       row.node.addEventListener("dblclick", function (e) {
@@ -723,6 +735,7 @@
     }
 
     var main = el("div", "dl-main");
+    if (isUnsure(item)) main.appendChild(row.size);
     main.appendChild(facts);
     if (active) {
       row.fill = el("span");
@@ -744,9 +757,11 @@
         close();
       }));
     }
-    actions.appendChild(active
-      ? iconButton("close", "overlay.cancel", command("cancelDownload"))
-      : iconButton("close", "overlay.downloadsRemove", MB.single(command("removeDownload"))));
+    if (active) {
+      actions.appendChild(iconButton("close", "overlay.cancel", command("cancelDownload")));
+    } else if (!isUnsure(item)) {
+      actions.appendChild(iconButton("close", "overlay.downloadsRemove", MB.single(command("removeDownload"))));
+    }
 
     row.node.append(icon("file"), name, actions, main);
     return row;
@@ -759,6 +774,10 @@
     setText(row.name, name);
     row.name.title = active ? name + "\n" + MB.t("overlay.downloadsOpenWhenDoneHint") : name;
 
+    if (isUnsure(item)) {
+      setText(row.size, MB.t("downloads.unsure"));
+      return;
+    }
     if (!active) {
       var reason = item.state === "failed" && typeof item.error === "string" ? item.error.trim() : "";
       var text = item.state === "completed" ? L.formatBytes(item.total || item.received)
@@ -772,12 +791,13 @@
     }
 
     var paused = item.state === "paused";
-    var speed = paused ? "" : L.formatSpeed(item.speedBps);
-    var eta = paused ? "" : L.formatEta(item.etaSecs);
+    var moves = !paused && L.downloadMoves(item);
+    var speed = moves ? L.formatSpeed(item.speedBps) : "";
+    var eta = moves ? L.formatEta(item.etaSecs) : "";
     setText(row.size, L.downloadProgress(item));
     setText(row.speed, speed);
     setText(row.time, paused ? MB.t("downloads.statePaused")
-      : eta || (speed ? "" : MB.t("downloads.stateInProgress")));
+      : eta || (speed || !moves ? "" : MB.t("downloads.stateInProgress")));
 
     var segments = Number(item.segments) || 0;
     row.badge.hidden = segments < 2;

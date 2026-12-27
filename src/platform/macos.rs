@@ -893,8 +893,6 @@ pub fn pick_save_file_off_thread(
     None
 }
 
-pub fn complete_blob_download(_token: u64, _chosen_path: Option<PathBuf>) {}
-
 /// What the web process of the page takes, as the Activity Monitor counts it. WebKit has the number of
 /// that process under a name that is not in its public headers, so it is asked for it first.
 pub fn tab_memory(view: &WebView, _ours: bool, done: MemoryDone) {

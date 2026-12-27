@@ -43,6 +43,9 @@
 //! * [`last_input`] — when the person last clicked, typed or scrolled in one of our windows.
 //! * [`edit`] — native undo, cut, copy, paste and select all in a page.
 //! * [`refocus`] — the window is active again: the keyboard goes back to the view that had it.
+//! * [`take_offer`], [`drop_offer`], [`offered_bytes`], [`check_downloads`], [`keep_download`],
+//!   [`pause_download`], [`has_downloads`] and [`end_downloads`] — the files that the engine writes
+//!   itself (Windows).
 //! * [`copy_text`], [`copy_secret`], [`copy_image`] — the system clipboard. Scripts may only write to it while
 //!   their page has the keyboard, which the top bar never has when a menu closes.
 //! * [`clear_copied_text`] — empties it again, unless something else was copied since.
@@ -98,11 +101,45 @@ pub use linux_engine_end::engine_ended;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
+mod windows_downloads;
+#[cfg(target_os = "windows")]
 mod windows_edge;
 #[cfg(target_os = "windows")]
 pub use windows::*;
 #[cfg(target_os = "windows")]
+pub use windows_downloads::{
+    check_downloads, drop_offer, end_downloads, has_downloads, keep_download, offered_bytes, pause_download, take_offer,
+};
+#[cfg(target_os = "windows")]
 pub use windows_edge::DrawerEdge;
+
+/// Elsewhere the engine asks where a file goes before it writes, and tells the end of each download.
+#[cfg(not(target_os = "windows"))]
+mod no_offers {
+    use std::path::Path;
+    use std::time::Instant;
+
+    pub fn offered_bytes(_token: u64) -> u64 {
+        0
+    }
+    pub fn drop_offer(_token: u64) {}
+    pub fn take_offer(_token: u64, _id: u64, _dest: &Path, _replaces: bool) -> bool {
+        false
+    }
+    pub fn pause_download(_id: u64, _paused: bool) -> bool {
+        false
+    }
+    pub fn keep_download(_id: u64) {}
+    pub fn check_downloads(_now: Instant) -> Option<Instant> {
+        None
+    }
+    pub fn has_downloads(_view: &wry::WebView) -> bool {
+        false
+    }
+    pub fn end_downloads(_view: &wry::WebView) {}
+}
+#[cfg(not(target_os = "windows"))]
+pub use no_offers::*;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -422,20 +459,25 @@ pub enum TabSignal {
     },
     /// The address opened in the tab was a file, now handled by the engine's own downloads.
     BecameDownload,
-    /// An HTTP(S) download was intercepted natively and handed off to the Rust downloader.
-    DownloadRequested {
-        url: String,
-        suggested_name: String,
-        referer: Option<String>,
-        user_agent: Option<String>,
-        cookies: Option<String>,
-        total_bytes: Option<u64>,
-    },
-    /// A non-HTTP(S) download (`blob:`, `data:`) needs an off-thread Save As path.
-    BlobDownloadAskPath {
-        token: u64,
-        suggested_name: String,
-    },
+    /// The engine has a file for the person, and holds it until it is known who writes it (Windows).
+    DownloadRequested(PendingDownload),
+}
+
+/// A file that a page gave, or that is asked for again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingDownload {
+    pub url: String,
+    pub suggested_name: String,
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+    pub cookies: Option<String>,
+    pub total_bytes: Option<u64>,
+    /// It is no web page. A site that answers with one asks for something else first.
+    pub not_a_page: bool,
+    /// SmartScreen is on in the view that it comes from.
+    pub checked: bool,
+    /// The engine holds the answer of the server: [`take_offer`] or [`drop_offer`] ends that.
+    pub offer: Option<u64>,
 }
 
 /// `(url, page_url, type) -> block?` (also counts blocked requests). `None`: the rules are still
@@ -483,6 +525,10 @@ pub struct DownloadHooks {
     pub progress: Rc<dyn Fn(u64, u64, Option<u64>) -> bool>,
     /// `(id, success, final path)`.
     pub finish: Rc<dyn Fn(u64, bool, Option<PathBuf>)>,
+    /// Why a download failed, before `finish` says so: a text for `downloader::reason_text`.
+    pub failed: Rc<dyn Fn(u64, String)>,
+    /// The file is whole, but SmartScreen doesn't know it or gives no answer: the person decides.
+    pub unsure: Rc<dyn Fn(u64)>,
     /// Session id of the running download for a URL (portable handlers only
     /// report the URL when a download completes).
     pub by_url: DownloadLookupFn,

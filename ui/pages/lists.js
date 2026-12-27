@@ -122,8 +122,16 @@
     return Math.max(0, Math.min(1, item.received / item.total));
   }
 
-  // "3.2 MB of 10 MB", or "3.2 MB" when the size is unknown.
+  // Whether bytes are coming: not before the first one, and not after the last.
+  function downloadMoves(item) {
+    return item.received > 0 && item.received !== item.total;
+  }
+
+  // "3.2 MB of 10 MB", or "3.2 MB" when the size is unknown. Otherwise, what the download waits for.
   function downloadProgress(item) {
+    if (item.state === "inProgress" && !downloadMoves(item)) {
+      return MB.t(item.received ? "downloads.stateChecking" : "downloads.stateWaiting");
+    }
     return item.total
       ? MB.t("downloads.progress", { received: formatBytes(item.received), total: formatBytes(item.total) })
       : MB.t("downloads.progressUnknown", { received: formatBytes(item.received) });
@@ -283,6 +291,7 @@
     formatSpeed: formatSpeed,
     formatEta: formatEta,
     downloadFraction: downloadFraction,
+    downloadMoves: downloadMoves,
     downloadProgress: downloadProgress,
     downloadStatus: downloadStatus,
     safeHref: safeHref,
