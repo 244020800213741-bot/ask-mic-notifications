@@ -86,6 +86,8 @@ struct Running {
     seen: (u64, Instant),
     /// Whether the last look found the file whole.
     whole_before: bool,
+    /// Whether a look found the file: the engine begins under a name of its own.
+    there: bool,
     tries: u8,
 }
 
@@ -259,6 +261,7 @@ pub fn take_offer(token: u64, id: u64, dest: &Path, replaces: bool) -> bool {
         paused: false,
         seen: (0, Instant::now()),
         whole_before: false,
+        there: false,
         tries: 0,
     };
     RUNNING.with_borrow_mut(|all| all.insert(id, running));
@@ -382,7 +385,7 @@ fn name(id: u64) {
         return;
     };
     match try_name(id, tries < NAME_TRIES) {
-        Err(e) if !downloader::is_in_use(&e) || tries >= ALL_TRIES => fail(id, &format!("could not save file: {e}")),
+        Err(e) if !downloader::is_in_use(&e) || tries >= ALL_TRIES => fail(id, &downloader::save_error(&e)),
         _ => {}
     }
 }
@@ -531,6 +534,13 @@ fn look(id: u64, now: Instant) {
     if phase == Phase::Runs && !(hooks.progress)(id, said.received, said.total) {
         return cancel(id);
     }
+    let there = of(id, |r| {
+        r.there |= part.exists();
+        r.there
+    });
+    if is_gone(&part, said.received, there == Some(true), quiet) {
+        return fail(id, &format!("{}the file is gone", downloader::TAKEN));
+    }
     let whole = is_whole(&part, &said, quiet);
     if !whole && quiet >= DEAD && nobody_has(&part) {
         return fail(id, &reason(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED));
@@ -571,6 +581,14 @@ fn is_whole(part: &Path, said: &Said, quiet: Duration) -> bool {
     }
 }
 
+/// Whether the file went away although its bytes came: an antivirus takes one that it doesn't trust, and
+/// the engine says nothing. `there`: an earlier look found it. `quiet`: how long no byte came.
+fn is_gone(part: &Path, received: u64, there: bool, quiet: Duration) -> bool {
+    received > 0
+        && quiet >= if there { QUIET } else { DEAD }
+        && std::fs::metadata(part).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn nobody_has(file: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
     std::fs::OpenOptions::new().read(true).share_mode(0).open(file).is_ok()
@@ -604,7 +622,7 @@ pub fn end_downloads(view: &WebView) {
         // Nobody tries again later: wait here for another program, for a second at most. The list has to
         // hear of it: the next start takes away what belongs to a download that never ended.
         if let Err(e) = crate::config::patiently(|| try_name(id, true)).or_else(|_| try_name(id, false)) {
-            fail(id, &format!("could not save file: {e}"));
+            fail(id, &downloader::save_error(&e));
         }
     }
 }
@@ -652,6 +670,28 @@ fn reason(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_an_antivirus_took_ends_the_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("a.exe.gwpart");
+        assert!(is_gone(&part, 5, true, QUIET));
+        assert!(!is_gone(&part, 5, true, Duration::ZERO), "bytes still come: the engine may begin again");
+        assert!(!is_gone(&part, 5, false, QUIET), "the engine may have it under a name of its own");
+        assert!(is_gone(&part, 5, false, DEAD));
+        assert!(!is_gone(&part, 0, true, DEAD), "the server said nothing yet");
+        std::fs::write(&part, "12345").unwrap();
+        assert!(!is_gone(&part, 5, true, DEAD), "it is there");
+        // What a person reads names the antivirus, and not the folder, whatever Windows answers.
+        std::fs::remove_file(&part).unwrap();
+        let missing = std::fs::rename(&part, dir.path().join("a.exe")).unwrap_err();
+        let taken = crate::i18n::t("en", "downloads.reasonTaken");
+        for e in [missing, std::io::Error::from_raw_os_error(225), std::io::Error::from_raw_os_error(32)] {
+            assert_eq!(downloader::reason_text("en", &downloader::save_error(&e)), taken, "{e}");
+        }
+        let full = std::io::Error::from_raw_os_error(112);
+        assert_ne!(downloader::reason_text("en", &downloader::save_error(&full)), taken);
+    }
 
     #[test]
     fn a_file_is_whole_only_when_nobody_writes_it() {

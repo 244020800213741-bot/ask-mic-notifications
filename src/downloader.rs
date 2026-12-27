@@ -327,6 +327,8 @@ struct Opened {
 
 /// Start of the error of a download whose folder can't be used; the folder follows.
 pub const NO_FOLDER: &str = "no folder: ";
+/// Start of the error of a whole file that another program held for too long or took away.
+pub const TAKEN: &str = "taken by another program: ";
 /// Start of the error of a file that SmartScreen refused.
 pub const BLOCKED: &str = "blocked: ";
 /// Start of the error when the site has no file for us, without a number that says why.
@@ -350,6 +352,7 @@ pub fn reason_text(language: &str, error: &str) -> String {
     let key = match error {
         _ if disk => "downloads.reasonDisk",
         PAGE_INSTEAD => "downloads.reasonPage",
+        _ if error.starts_with(TAKEN) => "downloads.reasonTaken",
         _ if error.starts_with(BLOCKED) => "downloads.reasonBlocked",
         _ if error.starts_with(NOT_GIVEN) => "downloads.reasonNotGiven",
         _ if error.starts_with(NO_ANSWER) => "downloads.reasonNoAnswer",
@@ -604,6 +607,21 @@ pub fn is_in_use(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION))
 }
 
+/// Why a whole file didn't get its name. An antivirus answers with numbers of its own, or takes the file
+/// away: then the folder and the free space have nothing to do with it.
+pub fn save_error(e: &io::Error) -> String {
+    #[cfg(windows)]
+    {
+        const FILE_NOT_FOUND: i32 = 2;
+        const VIRUS_INFECTED: i32 = 225;
+        const VIRUS_DELETED: i32 = 226;
+        if is_in_use(e) || matches!(e.raw_os_error(), Some(FILE_NOT_FOUND | VIRUS_INFECTED | VIRUS_DELETED)) {
+            return format!("{TAKEN}{e}");
+        }
+    }
+    format!("could not save file: {e}")
+}
+
 /// Give a whole file its name and its mark, and say which name it got. One try, for a thread that
 /// can't wait: when the file [is in use](is_in_use), ask again a little later.
 #[cfg(windows)]
@@ -827,7 +845,7 @@ fn run_download(
             finalize_part_file(&part, &dest)
         });
         // Without any name it stays where it is.
-        named.map_err(|e| format!("could not save file: {e}"))
+        named.map_err(|e| save_error(&e))
     });
     control.drop_part();
     // Whatever the transfer says: once cancelled, its file is gone and nothing works.
@@ -2174,6 +2192,7 @@ mod tests {
             ("blocked: 5", "downloads.reasonBlocked"),
             ("disk write failed: 3", "downloads.reasonDisk"),
             ("could not save file: Access denied", "downloads.reasonDisk"),
+            ("taken by another program: x", "downloads.reasonTaken"),
             ("network error: 9", "downloads.reasonConnection"),
         ] {
             assert_eq!(reason_text("en", error), i18n::t("en", key), "{error}");

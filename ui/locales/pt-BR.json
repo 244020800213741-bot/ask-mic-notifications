@@ -1241,6 +1241,7 @@
     "reasonNotGiven": "O site não entregou o arquivo.",
     "reasonPage": "O site enviou uma página no lugar do arquivo. Baixe de novo pelo site.",
     "reasonBlocked": "O arquivo foi bloqueado porque pode ser perigoso.",
+    "reasonTaken": "Outro programa segurou ou removeu o arquivo. Pode ter sido o antivírus.",
     "reasonServer": "Erro {status} do servidor.",
     "reasonDisk": "Não foi possível salvar o arquivo. Veja a pasta e o espaço livre.",
     "search": "Pesquisar downloads",

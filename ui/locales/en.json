@@ -1241,6 +1241,7 @@
     "reasonNotGiven": "The site didn't give the file.",
     "reasonPage": "The site sent a page instead of the file. Download it from the site again.",
     "reasonBlocked": "The file was blocked because it may be dangerous.",
+    "reasonTaken": "Another program held or removed the file. It may have been the antivirus.",
     "reasonServer": "Server error {status}.",
     "reasonDisk": "The file couldn't be saved. Check the folder and the free space.",
     "search": "Search downloads",
