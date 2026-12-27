@@ -1920,7 +1920,10 @@ fn memory_of_page(processes: &ICoreWebView2ProcessExtendedInfoCollection, page: 
             if info.Kind(&mut kind).is_err() || kind != COREWEBVIEW2_PROCESS_KIND_RENDERER || info.ProcessId(&mut id).is_err() {
                 continue;
             }
-            let Ok(frames) = process.AssociatedFrameInfos().and_then(|frames| frames.GetIterator()) else { continue };
+            // The iterator doesn't hold the list: without `list` it reads memory that is gone, and the
+            // browser ends (seen with WebView2 158).
+            let Ok(list) = process.AssociatedFrameInfos() else { continue };
+            let Ok(frames) = list.GetIterator() else { continue };
             let (mut main, mut ours, mut others) = (false, false, false);
             let mut more = BOOL(0);
             while frames.HasCurrent(&mut more).is_ok() && more.as_bool() {
@@ -1933,6 +1936,7 @@ fn memory_of_page(processes: &ICoreWebView2ProcessExtendedInfoCollection, page: 
                     break;
                 }
             }
+            drop((frames, list));
             let mb = || private_mb(u32::try_from(id).ok()?);
             if main {
                 found = mb().map(|mb| PageMemory { mb, shared: others });
