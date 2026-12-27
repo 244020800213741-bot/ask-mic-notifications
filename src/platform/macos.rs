@@ -1325,6 +1325,17 @@ pub const TYPED_TEXT_FILE: Option<&str> = None;
 
 pub fn remember_forms(_view: &WebView, _on: bool) {}
 
+/// Whether Gatekeeper asks about a file.
+pub fn is_quarantined(file: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(file) = std::ffi::CString::new(file.as_os_str().as_bytes()) else { return false };
+    // SAFETY: both names are C strings; without a buffer only the size is asked for.
+    let size = unsafe {
+        libc::getxattr(file.as_ptr(), QUARANTINE.as_ptr(), std::ptr::null_mut(), 0, 0, libc::XATTR_NOFOLLOW)
+    };
+    size > 0
+}
+
 /// Mark a file as coming from the Internet, as other browsers do: Gatekeeper and XProtect then look at a
 /// program before it is opened the first time. The address stays out of it. A mark that the file has
 /// already, from the engine, stays as it is.
@@ -1399,6 +1410,7 @@ mod tests {
         let file = dir.path().join("instalação.dmg");
         assert!(quarantine(&file).is_err(), "it is not there");
         std::fs::write(&file, "x").unwrap();
+        assert!(!is_quarantined(&file));
         let mark = || {
             let name = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
             let mut text = [0u8; 200];
@@ -1413,6 +1425,7 @@ mod tests {
         assert!(first.starts_with("0081;") && first.contains(crate::branding::APP_NAME), "{first}");
         quarantine(&file).unwrap();
         assert_eq!(mark(), first);
+        assert!(is_quarantined(&file));
     }
 
     #[test]

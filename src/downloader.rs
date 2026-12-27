@@ -671,6 +671,19 @@ pub fn mark_as_download(file: &Path) {
     }
 }
 
+/// Whether the file has the mark, so that the system asks before it runs a program. On a disk that keeps
+/// no marks there is none, and Linux has none.
+pub fn is_marked(file: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut stream = file.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        File::open(stream).is_ok()
+    }
+    #[cfg(not(windows))]
+    crate::platform::is_quarantined(file)
+}
+
 /// Atomically finalize `<dest>.gwpart` -> `<dest>` (handling Windows overwrite semantics).
 fn finalize_part_file(part: &Path, dest: &Path) -> io::Result<()> {
     // The rename keeps the mark, so the file never has its own name without it.
@@ -1961,6 +1974,8 @@ mod tests {
         assert!(!part_path_for(&dest).exists());
         #[cfg(windows)]
         assert_eq!(mark_of(&dest), MARK_OF_THE_WEB);
+        #[cfg(windows)]
+        assert!(is_marked(&dest) && !is_marked(dir.path()));
     }
 
     #[test]

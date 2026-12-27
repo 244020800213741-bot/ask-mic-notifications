@@ -267,6 +267,11 @@ pub fn quarantine(_file: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn is_quarantined(_file: &std::path::Path) -> bool {
+    false
+}
+
 /// Only Windows loads files of other programs into this one.
 #[cfg(not(target_os = "windows"))]
 pub fn keep_hooks_out() {}

@@ -23,11 +23,19 @@ use crate::storage::DownloadState;
 /// Session downloads kept in memory for the popover.
 pub const MAX_SESSION_ITEMS: usize = 50;
 
-/// Windows reserves these device names in every folder.
-const RESERVED: [&str; 22] = [
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2",
-    "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-];
+/// Windows reserves the names of its devices in every folder, whatever follows the first point and with
+/// spaces before it. The ports are numbered with superscript digits too.
+fn is_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_lowercase();
+    let port = stem.strip_prefix("com").or_else(|| stem.strip_prefix("lpt"));
+    matches!(stem.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
+        || port.is_some_and(|n| matches!(n, "¹" | "²" | "³") || (n.len() == 1 && n.as_bytes()[0].is_ascii_digit()))
+}
+
+/// Letters that nobody sees, and that are no part of a word or of an emoji.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{180e}' | '\u{200b}' | '\u{2060}'..='\u{2064}')
+}
 
 /// Longest name (bytes). File systems take 255, and ` (10000)` and `.gwpart` can still follow.
 const NAME_LIMIT: usize = 200;
@@ -51,15 +59,12 @@ pub fn sanitize_file_name(name: &str) -> String {
     let mut before = None;
     let mut out: String = last
         .chars()
-        .filter(|&c| !is_direction_mark(c) && !(before.replace(c) == Some(LOST) && c == LOST))
+        .filter(|&c| !is_direction_mark(c) && !is_invisible(c))
+        .filter(|&c| !(before.replace(c) == Some(LOST) && c == LOST))
         .map(|c| if c.is_control() || matches!(c, LOST | '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
         .collect();
     // Windows drops the ones at the end, and a file that starts with a point is hidden elsewhere.
     out = out.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
-    let stem = out.split('.').next().unwrap_or("").to_ascii_lowercase();
-    if RESERVED.contains(&stem.as_str()) {
-        out = format!("_{out}");
-    }
     if out.len() > NAME_LIMIT {
         let (base, ext) = match split_ext(&out) {
             (_, ext) if ext.len() > EXTENSION_LIMIT => (out.as_str(), ""),
@@ -67,6 +72,10 @@ pub fn sanitize_file_name(name: &str) -> String {
         };
         // In bytes, which is what file systems count, and never inside a character.
         out = crate::tabs::cut(base, NAME_LIMIT - ext.len()).trim_end_matches(['.', ' ']).to_string() + ext;
+    }
+    // Last, because cutting a name can leave one of these.
+    if is_device(&out) {
+        out = format!("_{out}");
     }
     if out.is_empty() { "download".to_string() } else { out }
 }
@@ -284,6 +293,19 @@ pub fn prepare_folder(dir: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Whether opening a file starts a program that a stranger wrote, on any of the systems. Packages stay
+/// out: what installs them asks first.
+pub fn runs(name: &str) -> bool {
+    const KINDS: [&str; 45] = [
+        "app", "appimage", "application", "appref-ms", "bash", "bat", "cmd", "com", "command", "cpl", "csh",
+        "desktop", "exe", "hta", "inf", "jar", "jnlp", "js", "jse", "lnk", "msc", "msi", "msp", "pif", "ps1", "psm1",
+        "py", "pyw", "reg", "run", "scf", "scr", "sct", "settingcontent-ms", "sh", "terminal", "tool", "url", "vb",
+        "vbe", "vbs", "webloc", "workflow", "wsf", "wsh",
+    ];
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext).to_ascii_lowercase();
+    KINDS.binary_search(&ext.as_str()).is_ok()
 }
 
 /// Whether a file runs something when it is opened, or brings files that do: programs, scripts, documents
@@ -768,7 +790,14 @@ mod tests {
         assert_eq!(sanitize_file_name("../../etc/passwd"), "passwd");
         assert_eq!(sanitize_file_name("C:\\Windows\\evil.exe"), "evil.exe");
         assert_eq!(sanitize_file_name("re:port?.pdf"), "re_port_.pdf");
-        assert_eq!(sanitize_file_name("CON.txt"), "_CON.txt");
+        for device in ["CON.txt", "con .txt", "Aux", "NUL.tar.gz", "conin$.txt", "COM0", "lpt¹.txt", "COM9 .a.b"] {
+            assert_eq!(sanitize_file_name(device), format!("_{device}"));
+        }
+        assert_eq!(sanitize_file_name("C\u{200b}ON\u{2060}.txt"), "_CON.txt");
+        assert_eq!(sanitize_file_name(&format!("CON{}.txt", " ".repeat(250))), "_CON.txt");
+        for file in ["console.txt", "com.txt", "com10.txt", "lpt.txt", "COMé", "my con.txt"] {
+            assert_eq!(sanitize_file_name(file), file);
+        }
         assert_eq!(sanitize_file_name("  .hidden. "), "hidden");
         assert_eq!(sanitize_file_name(""), "download");
         assert_eq!(sanitize_file_name("a\u{0}b"), "a_b");
@@ -894,6 +923,12 @@ mod tests {
 
     #[test]
     fn kinds_of_files() {
+        for name in ["app.JAR", "a.desktop", "x.pdf.exe", "wsf.wsh", "a.app", "b.sh"] {
+            assert!(runs(name), "{name}");
+        }
+        for name in ["exe", "a.zip", "a.deb", "a.dmg", "a.docx", "a.exe.pdf", ""] {
+            assert!(!runs(name), "{name}");
+        }
         for name in ["WaveTaskbar (1).exe", "setup.MSI", "a.tar.ps1", "x.lnk", "a.zip", "a.SettingContent-ms", "b.xlsm"] {
             assert!(is_program(name) && is_no_page(name), "{name}");
         }

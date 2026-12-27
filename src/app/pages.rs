@@ -30,7 +30,9 @@ use crate::storage::{
 use crate::tabs::{Placement, TabId};
 use crate::uninstaller::{self, UninstallError};
 use crate::userscripts::UserScriptRule;
-use crate::vault::{SecretKind, ContactProfile, DocumentEntry, OpenError, PasswordEntry, PaymentMethod, Vault, VaultCounts};
+use crate::vault::{
+    ContactProfile, DocumentEntry, OpenError, PasswordEntry, PaymentMethod, SecretKind, Vault, VaultCounts,
+};
 
 /// History entries per page (the History page loads more on scroll).
 pub(super) const HISTORY_PAGE: usize = 100;
@@ -914,7 +916,12 @@ impl Browser {
                 item.accelerated,
             );
             if open && item.path.is_file() {
-                platform::open_path(&item.path);
+                // Nobody looks when a program would start by itself.
+                if downloads::runs(&item.file_name) {
+                    platform::reveal_path(&item.path);
+                } else {
+                    platform::open_path(&item.path);
+                }
             }
         }
         if show_panel && self.config.downloads.show_panel_on_complete {
@@ -1188,7 +1195,14 @@ impl Browser {
                 platform::open_path(dir);
             }
         } else if completed && path.is_file() {
-            platform::open_path(&path);
+            // Without the mark of a download the system would start it and ask nothing: the file manager
+            // of the person decides then.
+            let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+            if downloads::runs(&name) && !downloader::is_marked(&path) {
+                platform::reveal_path(&path);
+            } else {
+                platform::open_path(&path);
+            }
         }
     }
 
