@@ -2254,7 +2254,7 @@ fn ask_where_to_save(folder: &Path, name: &str) -> Option<PathBuf> {
     linux_chooser::pick(parent.as_ref(), gtk::FileChooserAction::Save, Some(folder), &name)
 }
 
-/// What the user answered to `(site, question)` since the window opened.
+/// What the person answered to `(origin, question)` since the window opened.
 type PermissionAnswers = Rc<RefCell<HashMap<(String, &'static str), bool>>>;
 
 /// The engine shows the messages of a page, one after the other for as long as the page wants.
@@ -2383,6 +2383,25 @@ fn answer_permission(request: &webkit2gtk::PermissionRequest, allow: bool) {
     }
 }
 
+/// The page that asks: its origin, under which the answer is kept, and how the question names it. An answer
+/// for `https://a.example` says nothing about `http://a.example` or another port, which can be somebody else.
+/// A file of the disk is asked about each time, and other pages without a site get nothing.
+///
+/// WebKit doesn't tell which frame asks, and it refuses the frames of other sites by itself unless the
+/// page passes the right on to them (`allow="camera"`): then the page is the one to ask about.
+fn who_asks(address: &str) -> Option<(Option<String>, String)> {
+    let page = url::Url::parse(address).ok()?;
+    match page.scheme() {
+        "http" | "https" => {
+            let origin = page.origin().ascii_serialization();
+            let name = origin.strip_prefix("https://").unwrap_or(&origin).to_string();
+            Some((Some(origin), name))
+        }
+        "file" => Some((None, page.path().chars().take(100).collect())),
+        _ => None,
+    }
+}
+
 fn ask_permission(
     view: &webkit2gtk::WebView,
     request: &webkit2gtk::PermissionRequest,
@@ -2390,8 +2409,11 @@ fn ask_permission(
     text: &Rc<dyn Fn(&str) -> String>,
     answers: &PermissionAnswers,
 ) {
-    let site = view.uri().and_then(|uri| crate::navigation::host_of(&uri)).unwrap_or_default();
-    if let Some(&allow) = answers.borrow().get(&(site.clone(), question)) {
+    let Some((origin, site)) = view.uri().and_then(|uri| who_asks(&uri)) else {
+        return answer_permission(request, false);
+    };
+    let known = origin.map(|origin| (origin, question));
+    if let Some(allow) = known.as_ref().and_then(|known| answers.borrow().get(known).copied()) {
         answer_permission(request, allow);
         return;
     }
@@ -2410,8 +2432,8 @@ fn ask_permission(
     dialog.connect_response(move |dialog, response| {
         let allow = response == gtk::ResponseType::Accept;
         // Closing the question answers it only this time.
-        if allow || response == gtk::ResponseType::Reject {
-            answers.borrow_mut().insert((site.clone(), question), allow);
+        if let Some(known) = known.clone().filter(|_| allow || response == gtk::ResponseType::Reject) {
+            answers.borrow_mut().insert(known, allow);
         }
         answer_permission(&request, allow);
         // SAFETY: the dialog is not used after this, its last event.
@@ -2606,6 +2628,23 @@ fn pressure_in(meminfo: &str) -> Pressure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_permission_is_for_one_origin() {
+        let key = |address: &str| who_asks(address).and_then(|(origin, _)| origin);
+        let name = |address: &str| who_asks(address).map(|(_, name)| name).unwrap_or_default();
+        assert_eq!(key("https://a.example/x?y#z").as_deref(), Some("https://a.example"));
+        assert_eq!(key("https://a.example:443/"), key("https://a.example/other"));
+        for other in ["http://a.example/", "https://a.example:8443/", "https://b.a.example/"] {
+            assert_ne!(key(other), key("https://a.example/"), "{other}");
+        }
+        assert_eq!(name("https://a.example/x"), "a.example");
+        assert_eq!(name("http://localhost:3000/x"), "http://localhost:3000", "the question says what is unusual");
+        assert_eq!(who_asks("file:///home/a/page.html"), Some((None, "/home/a/page.html".into())), "asked each time");
+        for nobody in ["about:blank", "data:text/html,x", "blob:null/1", ""] {
+            assert_eq!(who_asks(nobody), None, "{nobody}");
+        }
+    }
 
     #[test]
     fn american_keys_by_number() {
