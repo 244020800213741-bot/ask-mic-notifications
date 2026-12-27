@@ -38,10 +38,12 @@ jobs:
 
       - name: Resolve release version
         shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          $ver = "${{ github.event.inputs.version }}"
-          if (-not $ver -and "${{ github.ref_type }}" -eq "tag") {
-            $ver = "${{ github.ref_name }}"
+          $ver = $env:INPUT_VERSION
+          if (-not $ver -and $env:GITHUB_REF_TYPE -eq "tag") {
+            $ver = $env:GITHUB_REF_NAME
           }
           if (-not $ver) {
             $match = Select-String -Path Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
@@ -117,7 +119,11 @@ jobs:
   build-linux:
     name: Build Linux (x86_64)
     runs-on: ubuntu-latest
-    steps:
+    env:
+      RUST_TARGET: x86_64-unknown-linux-gnu
+      ARCH: x86_64
+      DEB_ARCH: amd64
+    steps: &linux_steps
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -135,18 +141,20 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-gnu
+          targets: ${{ env.RUST_TARGET }}
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release-linux-x86_64
+          key: release-linux-${{ env.ARCH }}
 
       - name: Resolve release version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          VER="${{ github.event.inputs.version }}"
-          if [[ -z "${VER}" && "${{ github.ref_type }}" == "tag" ]]; then
-            VER="${{ github.ref_name }}"
+          VER="${INPUT_VERSION}"
+          if [[ -z "${VER}" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME}"
           fi
           if [[ -z "${VER}" ]]; then
             VER="$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n 1)"
@@ -156,45 +164,55 @@ jobs:
           echo "Release version: ${VER}"
 
       - name: Build release binary
-        run: cargo build --release --target x86_64-unknown-linux-gnu
+        run: cargo build --release --target "${RUST_TARGET}"
 
       - name: Package tar.gz archive and standalone binary
         run: |
           mkdir -p dist
-          install -m 0755 target/x86_64-unknown-linux-gnu/release/gunwale "dist/gunwale-v${VERSION}-linux-x86_64"
-          STAGE="dist-stage/gunwale-v${VERSION}-linux-x86_64"
+          install -m 0755 "target/${RUST_TARGET}/release/gunwale" "dist/gunwale-v${VERSION}-linux-${ARCH}"
+          STAGE="dist-stage/gunwale-v${VERSION}-linux-${ARCH}"
           mkdir -p "${STAGE}"
-          install -m 0755 target/x86_64-unknown-linux-gnu/release/gunwale "${STAGE}/gunwale"
+          install -m 0755 "target/${RUST_TARGET}/release/gunwale" "${STAGE}/gunwale"
           install -m 0644 LICENSE "${STAGE}/LICENSE"
           install -m 0644 THIRD-PARTY-NOTICES.md "${STAGE}/THIRD-PARTY-NOTICES.md"
           install -m 0644 README.md "${STAGE}/README.md"
           install -m 0644 packaging/linux/gunwale.desktop "${STAGE}/gunwale.desktop"
           install -m 0644 assets/icons/gunwale-256.png "${STAGE}/gunwale.png"
-          tar -C dist-stage -czf "dist/gunwale-v${VERSION}-linux-x86_64.tar.gz" "gunwale-v${VERSION}-linux-x86_64"
+          tar -C dist-stage -czf "dist/gunwale-v${VERSION}-linux-${ARCH}.tar.gz" "gunwale-v${VERSION}-linux-${ARCH}"
           rm -rf dist-stage
 
       - name: Package Debian (.deb)
         run: |
           bash packaging/linux/build_deb.sh \
-            --binary target/x86_64-unknown-linux-gnu/release/gunwale \
+            --binary "target/${RUST_TARGET}/release/gunwale" \
             --version "${VERSION}" \
-            --arch amd64 \
+            --arch "${DEB_ARCH}" \
             --out-dir dist
 
       - name: Package AppImage
         run: |
           bash packaging/linux/build_appimage.sh \
-            --binary target/x86_64-unknown-linux-gnu/release/gunwale \
+            --binary "target/${RUST_TARGET}/release/gunwale" \
             --version "${VERSION}" \
-            --arch x86_64 \
+            --arch "${ARCH}" \
             --out-dir dist
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: artifacts-linux-x86_64
+          name: artifacts-linux-${{ env.ARCH }}
           path: dist/*
           if-no-files-found: error
+
+  build-linux-arm64:
+    name: Build Linux (arm64)
+    # The older one on purpose: what is built on it opens on more systems.
+    runs-on: ubuntu-24.04-arm
+    env:
+      RUST_TARGET: aarch64-unknown-linux-gnu
+      ARCH: aarch64
+      DEB_ARCH: arm64
+    steps: *linux_steps
 
   build-macos:
     # One job for both architectures: hosted macOS runners are scarce, and a job
@@ -216,10 +234,12 @@ jobs:
           key: release-macos
 
       - name: Resolve release version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          VER="${{ github.event.inputs.version }}"
-          if [[ -z "${VER}" && "${{ github.ref_type }}" == "tag" ]]; then
-            VER="${{ github.ref_name }}"
+          VER="${INPUT_VERSION}"
+          if [[ -z "${VER}" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME}"
           fi
           if [[ -z "${VER}" ]]; then
             VER="$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n 1)"
@@ -266,7 +286,7 @@ jobs:
   release:
     name: Publish GitHub Release
     # macOS is not waited for: its machines are often late. `release-macos` adds those files afterwards.
-    needs: [build-windows, build-linux]
+    needs: [build-windows, build-linux, build-linux-arm64]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -24,7 +24,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
 
-    steps:
+    steps: &steps
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -128,3 +128,9 @@ jobs:
               sys.exit("\n".join(errors))
           print(f"{len(en)} keys match in: {', '.join(p.stem for p in files)}")
           PY
+
+  # The same steps on a computer with an ARM processor, which release.yml builds for too.
+  check-linux-arm64:
+    name: Build & Test (Linux arm64)
+    runs-on: ubuntu-24.04-arm
+    steps: *steps
