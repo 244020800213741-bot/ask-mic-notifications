@@ -1945,9 +1945,11 @@ fn unescape_html(text: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let Some(semi) = rest.find(';') else {
-            out.push_str(rest);
-            return out;
+        // The longest is `&#x10ffff;`, with room for some zeros.
+        let Some(semi) = rest.bytes().take(16).position(|b| b == b';') else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
         };
         let entity = &rest[1..semi];
         let decoded = match entity {
@@ -2057,6 +2059,9 @@ pub fn import_netscape_html_tree(html: &str) -> BookmarkTree {
 
     let bytes = html.as_bytes();
     let mut i = 0;
+    // Where one search for the end of a title found nothing, no later one does: a file with many of
+    // them would be read to its end each time.
+    let (mut h3_ends, mut a_ends) = (true, true);
 
     while i < bytes.len() {
         let Some(rel_lt) = html[i..].find('<') else {
@@ -2114,7 +2119,9 @@ pub fn import_netscape_html_tree(html: &str) -> BookmarkTree {
             };
             let attrs = &html[tag_start + 3..tag_end];
             let content_start = tag_end + 1;
-            let Some((content_end, next_pos)) = find_closing_tag(html, content_start, b"h3") else {
+            let end = if h3_ends { find_closing_tag(html, content_start, b"h3") } else { None };
+            h3_ends = end.is_some();
+            let Some((content_end, next_pos)) = end else {
                 i = content_start;
                 continue;
             };
@@ -2137,7 +2144,9 @@ pub fn import_netscape_html_tree(html: &str) -> BookmarkTree {
             };
             let attrs = &html[tag_start + 2..tag_end];
             let content_start = tag_end + 1;
-            let Some((content_end, next_pos)) = find_closing_tag(html, content_start, b"a") else {
+            let end = if a_ends { find_closing_tag(html, content_start, b"a") } else { None };
+            a_ends = end.is_some();
+            let Some((content_end, next_pos)) = end else {
                 i = content_start;
                 continue;
             };
@@ -3216,6 +3225,17 @@ mod tests {
         assert_eq!(read_firefox_history_range(&places, HistoryRange::Days30, now, 100).unwrap().len(), 1);
         assert_eq!(read_firefox_history_range(&places, HistoryRange::Days90, now, 100).unwrap().len(), 2);
         assert_eq!(read_firefox_history_range(&places, HistoryRange::All, now, 100).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_file_without_ends_is_read_once() {
+        assert_eq!(unescape_html("a &amp; b & c; &#x41;&#0066; &nope; &"), "a & b & c; AB &nope; &");
+        let started = std::time::Instant::now();
+        let tags = "<A HREF=\"https://a.test/\">x<H3>y &".repeat(60_000);
+        assert!(import_netscape_html_tree(&tags).bookmarks.is_empty());
+        let title = format!("<A HREF=\"https://a.test/\">{}</A>", "& ".repeat(1_000_000));
+        assert_eq!(import_netscape_html_tree(&title).bookmarks.len(), 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     #[test]

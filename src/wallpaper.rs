@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{self, FilterType};
-use image::{ImageFormat, RgbImage};
+use image::{ImageFormat, ImageReader, Limits, RgbImage};
 
 use crate::config::write_atomic;
 use crate::favicons::decode_data_url;
@@ -73,10 +73,25 @@ impl Wallpaper {
     }
 }
 
+/// Largest picture that is opened. The page makes them small first, but a file with settings can bring any:
+/// a few megabytes can hold one that fills the memory.
+const LARGEST_SIDE: u32 = 8192;
+const LARGEST_IN_MEMORY: u64 = 96 * 1024 * 1024;
+
+fn open(file: &[u8]) -> Option<RgbImage> {
+    let mut reader = ImageReader::new(Cursor::new(file)).with_guessed_format().ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(LARGEST_SIDE);
+    limits.max_image_height = Some(LARGEST_SIDE);
+    limits.max_alloc = Some(LARGEST_IN_MEMORY);
+    reader.limits(limits);
+    Some(reader.decode().ok()?.into_rgb8())
+}
+
 /// The picture that a page sends, ready to be kept (JPEG).
 pub fn from_data_url(url: &str) -> Option<Vec<u8>> {
     let (_, file) = decode_data_url(url).filter(|(kind, file)| kind.starts_with("image/") && file.len() <= LARGEST_FILE)?;
-    let picture = image::load_from_memory(&file).ok()?.into_rgb8();
+    let picture = open(&file)?;
     match kept_size(picture.dimensions()) {
         Some((width, height)) => jpeg(&imageops::resize(&picture, width, height, FilterType::Triangle), QUALITY),
         // As the page made it: a second pass would only take from it.
@@ -97,7 +112,7 @@ fn kept_size((width, height): (u32, u32)) -> Option<(u32, u32)> {
 /// `blur` counts pixels of the picture. A blurred picture has no detail left, so it is also made
 /// smaller: up to an eighth of each side, a sixtieth of the memory while it shows.
 fn soften(file: &[u8], blur: u8) -> Option<Vec<u8>> {
-    let picture = image::load_from_memory(file).ok()?.into_rgb8();
+    let picture = open(file)?;
     let (width, height) = picture.dimensions();
     let parts = u32::from(blur / 2).clamp(1, 8);
     let small = imageops::resize(&picture, (width / parts).max(1), (height / parts).max(1), FilterType::Triangle);
@@ -145,6 +160,8 @@ mod tests {
         assert_eq!(kept_size((3000, 4000)), Some((1369, 1826)), "standing: few pixels rather than sharp");
         assert_eq!(kept_size((1920, 1280)), None);
         assert_eq!(kept_size((1370, 1826)), None, "what the page made is not made again");
+        let huge = jpeg(&RgbImage::new(LARGEST_SIDE + 1, 1), 50).unwrap();
+        assert_eq!(from_data_url(&data_url(&huge)), None);
         let small = picture(300, 200);
         assert_eq!(from_data_url(&data_url(&small)), Some(small), "the same file");
         for refused in ["", "data:image/png;base64,", "data:image/png;base64,AAAA", "data:text/html,<p>", "https://a.test/b.png"] {

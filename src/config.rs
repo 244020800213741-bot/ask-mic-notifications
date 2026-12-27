@@ -1870,10 +1870,15 @@ pub fn migrate(json: &mut Value) {
     }
 }
 
+/// Of a list with an entry that can't be read, this many are looked at one by one.
+const MOST_ENTRIES: usize = 5_000;
+
 /// The settings one by one: a value from a newer version, such as a theme that this one doesn't
 /// have, must not cost all the others.
 fn keep_what_is_known(base: &Config, json: &Value) -> Config {
     let mut known = serde_json::to_value(base).unwrap_or_default();
+    // Each entry of a list is tried in these, which don't grow.
+    let mut trial = known.clone();
     let mut left = vec![(String::new(), json)];
     while let Some((place, value)) = left.pop() {
         let Some(slot) = known.pointer_mut(&place) else { continue };
@@ -1887,18 +1892,20 @@ fn keep_what_is_known(base: &Config, json: &Value) -> Config {
             continue;
         }
         // Of a list, the entries that can be read.
-        let entries = value.as_array().filter(|_| before.is_array());
-        if let Some(slot) = known.pointer_mut(&place) {
-            *slot = if entries.is_some() { Value::Array(Vec::new()) } else { before };
-        }
-        for entry in entries.into_iter().flatten() {
-            let Some(list) = known.pointer_mut(&place).and_then(Value::as_array_mut) else { break };
-            list.push(entry.clone());
-            if Config::deserialize(&known).is_err()
-                && let Some(list) = known.pointer_mut(&place).and_then(Value::as_array_mut)
-            {
-                list.pop();
+        let readable = value.as_array().filter(|_| before.is_array()).map(|entries| {
+            let mut fits = |entry: &&Value| {
+                let Some(slot) = trial.pointer_mut(&place) else { return false };
+                *slot = Value::Array(vec![(*entry).clone()]);
+                Config::deserialize(&trial).is_ok()
+            };
+            let readable = entries.iter().take(MOST_ENTRIES).filter(&mut fits).cloned().collect();
+            if let Some(slot) = trial.pointer_mut(&place) {
+                *slot = before.clone();
             }
+            Value::Array(readable)
+        });
+        if let Some(slot) = known.pointer_mut(&place) {
+            *slot = readable.unwrap_or(before);
         }
     }
     Config::deserialize(&known).unwrap_or_default()
