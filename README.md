@@ -33,6 +33,7 @@ Gunwale is an open-source desktop browser written in Rust (`tao` + `wry`, editio
 
 - [Why Gunwale](#why-gunwale)
 - [Installation](#installation)
+- [Security scans](#security-scans)
 - [Screenshots](#screenshots)
 - [Benchmarks (Windows)](#benchmarks-windows)
 - [Benchmarks (Linux)](#benchmarks-linux)
@@ -128,6 +129,29 @@ An antivirus can also mistake a new, unsigned program for a threat. Make the two
 ### Updates
 
 Gunwale looks for a new version a few seconds after it opens, on the channel you chose in `Settings → About`, and installs it: right away if you have not started to use the window, after a notice of 5 seconds if you have, or at the next start. It never closes a page with text in a form, a sign-in window, a download or a private window. Turn off *Automatically update Gunwale on launch* to decide yourself: then it looks at most once a day and **Update and restart** does the work. Either way it downloads the right file for your system, checks it against `SHA256SUMS.txt`, swaps it and opens your tabs again. If the new version doesn't start, the previous one comes back. Your profile folder is never touched.
+
+## Security scans
+
+Each link below is the [VirusTotal](https://www.virustotal.com) analysis of one file of the `1.0-b8` release; the count is how many engines flagged it when the file was checked. The files with 1 or 2 detections out of 60+ engines (the macOS arm64 `.dmg` and the Windows setup and `.exe`) are most likely the false positives that unsigned programs often get. That has not been confirmed: the files have no commercial code signature yet. See [Check your download](#check-your-download).
+
+| File | Detections | Report |
+|------|-----------:|--------|
+| `gunwale-v1.0.0-beta.8-linux-aarch64` | 0/65 | [VirusTotal](https://www.virustotal.com/gui/file/edeeacd0b72ad27e11321e1d209b4f1b10874a29a02f6f9b57ded23199de1c2b) |
+| `Gunwale-v1.0.0-beta.8-linux-aarch64.AppImage` | 0/65 | [VirusTotal](https://www.virustotal.com/gui/file/d0e13b1bac5a7ace06efdedd78ef8972c33b8c496d1989984b231aaa0cc54e28) |
+| `gunwale-v1.0.0-beta.8-linux-aarch64.tar.gz` | 0/61 | [VirusTotal](https://www.virustotal.com/gui/file/00119b92a7be974446ed961f390bcb0a227af28bc742fdbf68713fde262d519e) |
+| `gunwale-v1.0.0-beta.8-linux-x86_64` | 0/57 | [VirusTotal](https://www.virustotal.com/gui/file/af94a380634307fb2cf0b70aabbdd364a6c5ade21c01f772aa10275981e7d2a5) |
+| `Gunwale-v1.0.0-beta.8-linux-x86_64.AppImage` | 0/65 | [VirusTotal](https://www.virustotal.com/gui/file/f20074a0c757baae91c4a52f9f566d5d3e0d2fbfe26056175a01e298d1b96377) |
+| `gunwale-v1.0.0-beta.8-linux-x86_64.tar.gz` | 0/63 | [VirusTotal](https://www.virustotal.com/gui/file/401225f1b851641ea3d2a80ff8c018ccbbf70f30611e5db417165dd679046df2) |
+| `Gunwale-v1.0.0-beta.8-macos-arm64.dmg` | 1/62 | [VirusTotal](https://www.virustotal.com/gui/file/620e03c4b95e799d0ec444f22964c49c6f361037cce8904cfd3f697bae8a388c) |
+| `Gunwale-v1.0.0-beta.8-macos-arm64.zip` | 0/66 | [VirusTotal](https://www.virustotal.com/gui/file/7dc500655adfb2f0e079596420825e626741caf3f2500a5142c70e48b64c72f2) |
+| `Gunwale-v1.0.0-beta.8-macos-x86_64.dmg` | 0/61 | [VirusTotal](https://www.virustotal.com/gui/file/811a1b6e21503f6dc0a3ba66cc1f17ee8d08d35198c963b2dafd172fac13eec0) |
+| `Gunwale-v1.0.0-beta.8-macos-x86_64.zip` | 0/65 | [VirusTotal](https://www.virustotal.com/gui/file/d4350050a655de5c64fabbc1b8ee1914838c3eb9daa677b4957190eaccd7b140) |
+| `gunwale-v1.0.0-beta.8-windows-x64-portable.zip` | 0/67 | [VirusTotal](https://www.virustotal.com/gui/file/f42704ea3935b01048b56cf07c5126826a8c41fd06182200468e51458b8a6b35) |
+| `gunwale-v1.0.0-beta.8-windows-x64-setup.exe` | 2/70 | [VirusTotal](https://www.virustotal.com/gui/file/352fa31834608540775267e76d8c40cf0f6b4e130a278d7b880c411d56096e14) |
+| `gunwale-v1.0.0-beta.8-windows-x64.exe` | 2/70 | [VirusTotal](https://www.virustotal.com/gui/file/eddeec17b8e1c33fe0d697eaf0eab0299245228319d8270660c81531aa20be7f) |
+| `gunwale_1.0.0-beta.8_amd64.deb` | 0/62 | [VirusTotal](https://www.virustotal.com/gui/file/91b18146f2284ed406098aad374c9ecd63030d663569d9693515af71a19dacd4) |
+| `gunwale_1.0.0-beta.8_arm64.deb` | 0/62 | [VirusTotal](https://www.virustotal.com/gui/file/5adeeb1dbe3de134ec04c0a9a08fdb63c3a060ebc1468ffa8ae0a5659fac09e6) |
+| `SHA256SUMS.txt` | 0/61 | [VirusTotal](https://www.virustotal.com/gui/file/632ed53bf48e6236e41293850f4b38354683a2d0345a4d2ef948af73fc445ffc) |
 
 ## Screenshots
 
