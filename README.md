@@ -9,7 +9,7 @@
   1.0-b8 &bull; Keel (Open Sea) &middot; MIT &middot; <a href="https://github.com/Hansolox80/gunwale/releases">Releases</a> &middot; <a href="VERSIONING.md">Versioning</a> &middot; <a href="design.md">Design</a>
 </p>
 
-Gunwale is an open-source desktop browser written in Rust (`tao` + `wry`, edition 2024). Instead of bundling Chromium, it uses the web engine already installed on your system (WebView2 on Windows, WebKitGTK 4.1 on Linux, WKWebView on macOS) behind a frameless interface made of plain embedded HTML, CSS, and JavaScript. The Windows release binary is about **6.5 MB** (`lto = "fat"`, stripped, no executable packer) with no Electron, Node.js, React, bundler, telemetry, or background update daemon.
+Gunwale is an open-source desktop browser written in Rust (`tao` + `wry`, edition 2024). Instead of bundling Chromium, it uses the web engine already installed on your system (WebView2 on Windows, WebKitGTK 4.1 on Linux, WKWebView on macOS) behind a frameless interface made of plain embedded HTML, CSS, and JavaScript. The Windows release binary is about **7 MB** (`lto = "fat"`, stripped, no executable packer) with no Electron, Node.js, React, bundler, telemetry, or background update daemon.
 
 ![Gunwale New Tab](docs/screenshots/newtab.png)
 
@@ -25,6 +25,7 @@ Gunwale is an open-source desktop browser written in Rust (`tao` + `wry`, editio
 - **Clean New Tab & deep customization:** three complete New Tab pages to start from (Zen, Classic, Dashboard), a blank page or a site of yours, with patterns, a blurred photo, clock and notes, a **live New Tab preview** inside `Settings → New Tab page`, 18 curated pure-CSS themes (one for light and one for dark, following the system) plus **Custom Theme Studio** (live WCAG contrast check & JSON import/export), an accent colour for any theme, 3 densities, a **Vertical Sidebar** (`Ctrl+B`) that can stay as icons and open over the page under the pointer, **Tab Groups** with drag-and-drop, **Split View** (`Ctrl+Alt+S`), **Workspaces** (the tabs and groups of a window under a name, asleep until you click them), **sites as apps** (Windows: a window of its own and a shortcut, nothing runs while it is closed), **Tab Search** (`Ctrl+Shift+A`), **tab cards** with a picture and the memory of the page, **Energy Saver**, opt-in **Page Preloading** (off by default), and live `en` / `pt-BR` / `fr` / `ru` switching (**1,753 keys**, exact parity tested).
 - **Shortcuts, search engines & one file for all of it (`src/keys.rs`, `src/customization.rs`):** 47 commands with keys you can change and a check for conflicts, search engines of your own with a keyword in the address bar (`yt rust`, `gh gunwale`), and export/import of the whole customization as one JSON file without passwords, history or privacy choices.
 - **Links behind the page & their address in a corner:** middle click, `Ctrl`+click and *Open link in new tab* load in the background on the three systems (`Shift` brings the tab to the front), and the address of the link under the pointer shows in a corner, with the host never cut.
+- **Workspaces and sites as apps (`src/workspaces.rs`, `src/webapps.rs`):** save the tabs and groups of a window under a name and open them later, asleep until you click them; and on Windows, *Install site as app…* gives a site a window of its own with shortcuts on the desktop and in the Start menu. Nothing runs while they are closed.
 - **Encrypted local vault & smart login popup (`src/vault.rs`, `src/autofill.rs`):** lazy AES-256-GCM vault (key sealed with DPAPI on Windows, kept in the system keyring on Linux, or in a `0600` file on macOS and where there is no keyring) for passwords, payment methods (never stores CVV), addresses, and documents, paired with a top-right save/update and 1-click autofill popup reusing the shared `overlay` view. Strict origin matching never downgrades HTTPS to HTTP; disabled in Private Browsing; CSV import/export and dedicated `gunwale://passwords`.
 - **In-app uninstaller (`src/uninstaller.rs`):** remove Gunwale right from Settings with an explicit choice between **Keep my data** and **Delete all personal data** (Windows NSIS `/REMOVE_DATA=0|1` or detached cleanup helper for portable/Unix). A copy in your own folder installs, updates and uninstalls on Windows without administrator rights.
 
@@ -52,7 +53,7 @@ Gunwale is an open-source desktop browser written in Rust (`tao` + `wry`, editio
 
 | Goal | Approach |
 |------|----------|
-| **Low memory** | One shared engine profile across normal tabs; hidden non-audio tabs drop to low priority and suspend immediately; inactive tabs are destroyed by Memory Saver, sooner when the computer is short of memory; a window minimized for 30 s gives back what it only keeps to be quick (Windows); an optional limit of awake tabs. |
+| **Low memory** | One shared engine profile across normal tabs; hidden non-audio tabs drop to low priority and suspend immediately; inactive tabs are destroyed by Memory Saver, sooner when the computer is short of memory; 20 s after the last use the browser gives back to Windows the RAM that it doesn't need at that moment; an optional limit of awake tabs. |
 | **Near-zero idle CPU & GPU** | Event-driven Rust loop (`ControlFlow::Wait`), zero idle polling timers, compositor-only transitions (`transform`/`opacity`), zero `backdrop-filter` blur (`0.04%` Rust CPU, `0%` GPU idle). |
 | **Privacy without bloat** | Ad & Tracker Blocker, Resist Fingerprinting, granular API blocks, HTTPS-Only mode, tracking-parameter stripping, and ephemeral Private Browsing — injecting 0 bytes of JS for disabled protections. |
 | **No runtime baggage** | Plain HTML/CSS/JS embedded at compile time; lazy-loaded SQLite, vault, adblock, and updater modules. |
@@ -60,9 +61,7 @@ Gunwale is an open-source desktop browser written in Rust (`tao` + `wry`, editio
 
 ## Installation
 
-> **1.0-b8 is not released yet.** This branch holds the next version. Until it is out, [Releases](https://github.com/Hansolox80/gunwale/releases) has 1.0-b7.1, with the same names under that number.
-
-Pre-built binaries for `v1.0.0-beta.8` (**Gunwale 1.0-b8 — Keel**, Open Sea channel) go to [GitHub Releases](https://github.com/Hansolox80/gunwale/releases):
+Pre-built binaries for `v1.0.0-beta.8` (**Gunwale 1.0-b8 — Keel**, Open Sea channel) are in [GitHub Releases](https://github.com/Hansolox80/gunwale/releases):
 
 | OS | Format | File |
 |----|--------|------|
@@ -71,6 +70,7 @@ Pre-built binaries for `v1.0.0-beta.8` (**Gunwale 1.0-b8 — Keel**, Open Sea ch
 | Linux (x86_64) | Debian / Ubuntu (`.deb`) | `gunwale_1.0.0-beta.8_amd64.deb` |
 | Linux (x86_64) | AppImage | `Gunwale-v1.0.0-beta.8-linux-x86_64.AppImage` |
 | Linux (x86_64) | Tarball (`.tar.gz`) | `gunwale-v1.0.0-beta.8-linux-x86_64.tar.gz` |
+| Linux (ARM64) | `.deb`, AppImage, tarball | `gunwale_1.0.0-beta.8_arm64.deb`, `Gunwale-v1.0.0-beta.8-linux-aarch64.AppImage`, `gunwale-v1.0.0-beta.8-linux-aarch64.tar.gz` |
 | macOS (Apple Silicon) | Disk Image (`.dmg`) / App Bundle (`.zip`) | `Gunwale-v1.0.0-beta.8-macos-arm64.dmg` / `.zip` |
 | macOS (Intel) | Disk Image (`.dmg`) / App Bundle (`.zip`) | `Gunwale-v1.0.0-beta.8-macos-x86_64.dmg` / `.zip` |
 | All | SHA-256 Checksums | `SHA256SUMS.txt` |
@@ -171,51 +171,66 @@ Gunwale looks for a new version a few seconds after it opens, on the channel you
 
 ### `1.0-b8` against `1.0-b7.1`
 
-Same laptop (i7-11800H, Windows 11 build 26300), WebView2 `159.0.4402.78`, release builds measured in turns with a clean profile, medians of 3 rounds (2026-12-26). Memory is the private working set of the whole process tree: what the browser holds in RAM and shares with nobody. The tabs are light pages of a server on the same computer, one site each.
+Laptop with an i7-11800H and 16 GB, Windows 11 build 26300, WebView2 `159.0.4402.78`, release builds measured in turns with a clean profile, medians of 3 rounds and 5 for the start (2026-12-27). The tabs are light pages of a server on the same computer, one site each. Two kinds of memory, for the whole process tree:
 
-| Metric | `1.0-b7.1` | `1.0-b8` | Change |
-|---|---:|---:|---|
-| **Cold start, until the window shows** | `414 ms` | **`108 ms`** | `−74%` |
-| **Cold start, until the New Tab page is drawn** | `1,772 ms` | **`1,333 ms`** | `−25%` |
-| **New Tab, idle for 30 s** | `94.3 MB` | `96.8 MB` | no real change |
-| **New Tab, minimized for 45 s** | `91.4 MB` | **`70.5 MB`** | `−23%` |
-| **10 tabs** | `230.5 MB` | `230.5 MB` | no change |
-| **10 tabs, minimized for 45 s** | `286.7 MB` | **`237.6 MB`** | `−17%` |
-| **10 tabs, 25 s after *Sleep now*** | `143.5 MB` | `144.1 MB` | no change |
-| **30 tabs** | `735.6 MB` | `741.3 MB` | no real change |
-| **30 tabs, minimized for 45 s** | `513.6 MB` | **`476.9 MB`** | `−7%` |
-| **30 tabs, 25 s after *Sleep now*** | `184.0 MB` | `183.9 MB` | no change |
-| **50 tabs** | `1,192.5 MB` | `1,206.3 MB` | `+1%` |
-| **50 tabs, minimized for 45 s** | `745.2 MB` | **`680.6 MB`** | `−9%` |
-| **50 tabs, 25 s after *Sleep now*** | `228.8 MB` | `224.6 MB` | no real change |
-| **10 real websites** | `373.1 MB` | `392.1 MB` | `+5%` |
-| **10 real websites, minimized for 45 s** | `354.9 MB` | **`272.5 MB`** | `−23%` |
-| **10 real websites, 25 s after *Sleep now*** | `245.4 MB` | `254.6 MB` | `+4%` |
-| **A sleeping tab that loads again** | `309 ms` | `311 ms` | no real change |
+- **RAM** is the private working set: what the browser holds in RAM and shares with nobody. The Task Manager of Windows shows this one.
+- **Private bytes** also count what Windows may have moved to the disk.
 
-The gain is in the start and in memory that goes back to Windows once a window has been minimized for 30 s. That memory can come back when the window does: the private bytes, which also count what Windows may write to its page file, don't go down. Real websites take a little more, because the ad blocker now applies the hiding rules for classes and names that `1.0-b7.1` left out; with the blocker off both versions take the same. At rest both use about 0.6% of one processor core, with the graphics card at 0% and none of its own memory. The pictures of the New Tab page are opt-in: a gradient or a pattern costs 2 to 3 MB, a photo about 29 MB.
+| State | RAM, `1.0-b7.1` | RAM, `1.0-b8` | Change | Private bytes, `1.0-b7.1` → `1.0-b8` |
+|---|---:|---:|---:|---:|
+| **New Tab, at rest (30 s after opening)** | `95.5 MB` | **`23.2 MB`** | `−76%` | `155 → 156 MB` |
+| **New Tab, minimized for 45 s** | `92.6 MB` | **`21.3 MB`** | `−77%` | `151 → 153 MB` |
+| **10 tabs** | `234 MB` | **`83 MB`** | `−65%` | `549 → 567 MB` |
+| **10 tabs, minimized for 45 s** | `265 MB` | **`120 MB`** | `−55%` | `537 → 555 MB` |
+| **10 tabs, 25 s after *Sleep now*** | `138 MB` | **`16 MB`** | `−89%` | `216 → 225 MB` |
+| **30 tabs** | `740 MB` | **`423 MB`** | `−43%` | `1,318 → 1,346 MB` |
+| **30 tabs, minimized for 45 s** | `527 MB` | **`208 MB`** | `−61%` | `1,304 → 1,329 MB` |
+| **30 tabs, 25 s after *Sleep now*** | `183 MB` | **`30 MB`** | `−84%` | `253 → 262 MB` |
+| **50 tabs** | `1,197 MB` | **`727 MB`** | `−39%` | `2,103 → 2,145 MB` |
+| **50 tabs, minimized for 45 s** | `739 MB` | **`277 MB`** | `−63%` | `2,088 → 2,125 MB` |
+| **50 tabs, 25 s after *Sleep now*** | `230 MB` | **`22 MB`** | `−91%` | `301 → 299 MB` |
+| **10 real websites** | `384 MB` | **`136 MB`** | `−65%` | `903 → 931 MB` |
+| **10 real websites, minimized for 45 s** | `348 MB` | **`71 MB`** | `−80%` | `887 → 902 MB` |
+| **10 real websites, 25 s after *Sleep now*** | `256 MB` | **`28 MB`** | `−89%` | `328 → 339 MB` |
+
+**These are numbers of a browser at rest.** 20 s after the last use, Gunwale gives back to Windows what it, the shared processes of the engine and the top bar hold in RAM and don't need at that moment. The websites' own processes are left alone, and nothing is given back while a page loads or plays. What is needed again comes back with use, so the private bytes stay the same or grow by up to 5%: `1.0-b8` does more than `1.0-b7.1`, and doesn't ask Windows for less.
+
+How long it lasts, with both versions open at the same time (medians of 2 rounds):
+
+| State | RAM, `1.0-b7.1` | RAM, `1.0-b8` |
+|---|---:|---:|
+| New Tab, after 30 s | `96 MB` | `22 MB` |
+| New Tab, after 5 minutes at rest | `86 MB` | `32 MB` |
+| Four real websites, 60 s after the last one | `263 MB` | `142 MB` |
+| Four real websites, after 5 minutes at rest (both rounds: Windows takes memory back by itself too) | `283`, `119 MB` | `158`, `122 MB` |
+| **While you go through the four again and scroll** | `557 MB` | **`390 MB`** |
+| 60 s after that | `224 MB` | `93 MB` |
+
+**Putting tabs to sleep** frees memory of both kinds: with 50 light tabs open, *Sleep now* takes the private bytes of `1.0-b8` from `2,145` to `299 MB` (`−86%`).
+
+**Start:** the window shows after `83 ms` (`82` in `1.0-b7.1`) and the New Tab page is drawn after `959 ms` (`1,051`). The rounds overlap, so that is no clear difference. A sleeping tab loads again in `366 ms` (`358`). The processor stays below 1% of one core with a New Tab at rest, and the graphics card at 0%. The pictures of the New Tab page are opt-in: a gradient or a pattern costs 2 to 3 MB, a photo about 29 MB.
 
 **Disk at rest** (2026-12-27, samples of 30 s, the Time Machine on): the whole process tree reads and writes less than 0.01 MB/s each with the New Tab page, and 0.02 at most with five real websites open (two runs); minimized, less than 0.004. Loading those five sites took 1.0 to 1.2 MB/s read and 1.3 to 1.5 written. A site can still save files of its own: the first visit to YouTube in a profile stores 47 MB for offline use, in Edge too.
 
 ### Four real websites, in four browsers
 
-Same laptop, with 16 GB of memory and about 2 GB of it free (2026-12-27). Four tabs: a search on YouTube, BBC News, a long article on Wikipedia and a project on GitHub, opened 8 s apart and read 60 s after the last one. Clean profiles that had been opened once, a window of 1280 × 820, each browser in turns, medians of 3 rounds. Each has the settings it comes with, but for one: *Sleep sooner when memory runs low* was off in Gunwale, so that all four tabs stayed awake.
+Same laptop (2026-12-27). Four tabs: a search on YouTube, BBC News, a long article on Wikipedia and a project on GitHub, opened 8 s apart and read 60 s after the last one. Clean profiles that had been opened once, a window of 1280 × 820, medians of 3 rounds. Each has the settings it comes with, but for one: *Sleep sooner when memory runs low* was off in Gunwale, so that all four tabs stayed awake. The two versions of Gunwale were measured in turns; Chrome and Edge earlier on the same day, with the same script.
 
 | What is counted | `1.0-b8` | `1.0-b7.1` | Chrome 159 | Edge 159 |
 |---|---:|---:|---:|---:|
-| **RAM that only this browser holds** (private working set) | **`302 MB`** | `288 MB` | `955 MB` | `1,661 MB` |
-| The same, and what Windows may have moved to the disk (private bytes) | `706 MB` | `692 MB` | `1,254 MB` | `2,017 MB` |
-| The RAM of each process added up, so that shared parts count many times | `807 MB` | `790 MB` | `2,317 MB` | `3,300 MB` |
+| **RAM that only this browser holds** (private working set) | **`156 MB`** | `288 MB` | `955 MB` | `1,661 MB` |
+| The same, and what Windows may have moved to the disk (private bytes) | `723 MB` | `688 MB` | `1,254 MB` | `2,017 MB` |
+| The RAM of each process added up, so that shared parts count many times | `297 MB` | `793 MB` | `2,317 MB` | `3,300 MB` |
 | Processes | `12` | `12` | `30` | `33` |
-| RAM with only a New Tab | `103 MB` | `101 MB` | `169 MB` | `401 MB` |
+| RAM with only a New Tab, just opened | `104 MB` | `102 MB` | `169 MB` | `401 MB` |
 
-All three sums are true, and the Task Manager of Windows shows the first one. That is how one program can say 300 MB and another 700 or 800 for the same four tabs: compare only numbers of the same kind. The `97 MB` of the first table are a New Tab and nothing else: websites need more, in every browser.
+All three sums are true, and the Task Manager of Windows shows the first one. That is how one program can say 150 MB and another 700 for the same four tabs: compare only numbers of the same kind. By private bytes, Gunwale takes 42% less than Chrome and 64% less than Edge.
 
-Gunwale comes with its ad blocker on, and the other two come without one. The difference isn't from there: with the blocker off it held `297 MB`, and `302 MB` again with it on (3 more rounds in turns).
+Gunwale comes with its ad blocker on, and the other two come without one. The difference isn't from there: in an earlier build of `1.0-b8`, the blocker on or off changed the RAM by 5 MB.
 
-**A longer session** (one run, all settings as they come): about 60 more pages in those four tabs took 22 minutes, and the browser held between `411` and `705 MB`. The highest number came while a YouTube video went on playing in another tab: in a check of its own that was `488 MB`, and `303 MB` 45 s after the video was paused. Left alone it went down to `340 MB` in 5 minutes, because three tabs went to sleep by themselves, and stayed at `318 MB` from minute 14 on. With every tab closed it kept `225 MB` and not the `97` of the start: more than half of that is the graphics process of the engine.
+**A longer session** (one run of that earlier build, from before it gave memory back at rest): about 60 more pages in those four tabs took 22 minutes, and the browser held between `411` and `705 MB`. The highest number came while a YouTube video went on playing in another tab. While you browse and watch, expect numbers of that kind and not those at rest.
 
-**Several tabs of one site:** four tabs of YouTube held `395 MB`, and four of GitHub `276 MB`. With *Share memory between tabs of the same site* on it was `599` and `316 MB`, because a tab in the same process as the one you see can't rest. The private bytes go the other way, from `1,113` to `874 MB` and from `676` to `525`. So that option stays off until you turn it on.
+**Several tabs of one site** (also that earlier build): four tabs of YouTube held `395 MB`, and four of GitHub `276 MB`. With *Share memory between tabs of the same site* on it was `599` and `316 MB`, because a tab in the same process as the one you see can't rest. The private bytes go the other way, from `1,113` to `874 MB` and from `676` to `525`. So that option stays off until you turn it on.
 
 **To use less,** open `Settings → Performance & memory`: a shorter time in *Sleep after*, or a limit in *Most tabs awake at once*. A tab that plays a video or music always stays awake.
 
@@ -418,7 +433,7 @@ All global shortcuts work even while a website has focus, and can be changed in 
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> | Open Tab Search (open & recently closed tabs) |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> | Toggle Split View |
 | <kbd>Ctrl</kbd>+<kbd>,</kbd> | Open Settings |
-| <kbd>F11</kbd> | Toggle fullscreen |
+| <kbd>F11</kbd> | Full screen on and off (<kbd>Esc</kbd> ends it too) |
 | <kbd>Esc</kbd> | Close open popover, menu, or find bar |
 
 ## Where your data lives
@@ -513,14 +528,14 @@ cargo test
 
 - **Beta status (`1.0-b8`):** Gunwale is actively polished on the **Open Sea** channel; installers have no commercial signature yet, so Windows SmartScreen or macOS Gatekeeper may show a warning (see [First run](#first-run)).
 - **macOS & Linux verification:** macOS (`WKContentRuleListStore`) and Linux (`UserContentFilterStore`, `HardwareAccelerationPolicy::OnDemand`) builds pass cross-target `cargo clippy --all-targets -- -D warnings`, but interactive benchmarks and cold-start timings still need verification on physical macOS and Linux hardware (Linux was only measured on a virtual machine without a graphics card).
-- **WebView2 baseline floor:** on modern Windows, WebView2's multi-process baseline (`~95 MB` private at 0 tabs in the latest run) dominates total idle RAM even while the Rust browser process stays at about `7 MB` idle (`8 MB` with 10 active tabs).
+- **WebView2 baseline floor:** on modern Windows, WebView2's multi-process baseline (about `95 MB` of RAM with a New Tab while it is used, and about `155 MB` of private bytes at any time) dominates the total even while the Rust browser process stays at about `7 MB` idle (`8 MB` with 10 active tabs).
 - **Plain `window.open(url)`:** opens in a new tab and drops `window.opener`; sized sign-in popups keep `window.opener`.
 
 ## Versioning & roadmap
 
 Gunwale uses **Harbor** (Stable / *Latest*), **Open Sea** (Beta & RC / *Pre-release*), and future **Storm** (Nightly) channels with nautical codenames backed by SemVer 2.0.0. See [`VERSIONING.md`](VERSIONING.md).
 
-- **Current — `1.0-b8` (Keel, `1.0.0-beta.8`, Open Sea):** the Time Machine, editable shortcuts, search keywords, 18 themes, New Tab layouts and one file for the whole customization, links behind the page, no administrator rights on Windows, less memory while minimized, French and Russian, search in Settings, page videos in screen recordings and optional SmartScreen on Windows, automatic updates, addresses completed as you type, every ad-block rule on Linux, build attestations, frameless chrome, multi-part Rust downloader & native Downloads popover, open-canvas `gunwale://error` with on-demand diagnostics, local `gunwale://stats`, native context menus with toolbar hide/restore, public AdBlock list tiers, live 2-column New Tab Mini-Preview, encrypted local vault & smart login popup, in-app uninstaller, Migration v3 with Undo, Custom Theme Studio, Vertical Sidebar, Tab Groups, Split View, and `en` / `pt-BR` / `fr` / `ru`.
+- **Current — `1.0-b8` (Keel, `1.0.0-beta.8`, Open Sea):** the Time Machine, editable shortcuts, search keywords, 18 themes, New Tab layouts and one file for the whole customization, links behind the page, no administrator rights on Windows, less RAM at rest, full screen that fills the screen, workspaces, sites installed as apps (first phase, Windows), Linux files for ARM64, French and Russian, search in Settings, page videos in screen recordings and optional SmartScreen on Windows, automatic updates, addresses completed as you type, every ad-block rule on Linux, build attestations, frameless chrome, multi-part Rust downloader & native Downloads popover, open-canvas `gunwale://error` with on-demand diagnostics, local `gunwale://stats`, native context menus with toolbar hide/restore, public AdBlock list tiers, live 2-column New Tab Mini-Preview, encrypted local vault & smart login popup, in-app uninstaller, Migration v3 with Undo, Custom Theme Studio, Vertical Sidebar, Tab Groups, Split View, and `en` / `pt-BR` / `fr` / `ru`.
 - **Next:** the Microsoft Store release (submitted) and signed installers, live macOS/Linux benchmark verification, additional community locales, and optional end-to-end encrypted sync.
 
 ## Contributing
