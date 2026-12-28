@@ -112,11 +112,11 @@ pub const TEMP_ALLOW_DURATION: Duration = Duration::from_secs(30);
 
 /// Magic/version header for serialized [`RuleEngine`] snapshots.
 const SNAPSHOT_MAGIC: &[u8; 4] = b"MBAB";
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 
 /// Magic/version header for on-disk fingerprint-keyed snapshot cache files.
 const CACHE_MAGIC: &[u8; 4] = b"MBAC";
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 /// Sorted list of common two-label public suffixes for lightweight `same_site` checks.
 const MULTI_PART_SUFFIXES: &[&str] = &[
@@ -534,6 +534,117 @@ fn has_cosmetic_rules(text: &str) -> bool {
     })
 }
 
+/// The rules `||host^`, three quarters of the lists: each blocks a host with everything under it. The
+/// matcher takes some 50 bytes for one of them. Here it is the hash of its host, in order. Two hosts with
+/// the same 64 bits would be taken for each other: 1 chance in 10^14 for each host that is asked for.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HostTable(Vec<u64>);
+
+/// FNV-1a over the name read from its end, so that each label goes on from the hash of the shorter name.
+const HOST_HASH: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn hash_on(hash: u64, byte: u8) -> u64 {
+    (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+impl HostTable {
+    fn new(mut hosts: Vec<u64>, mut cancelled: Vec<u64>) -> Self {
+        cancelled.sort_unstable();
+        hosts.retain(|host| cancelled.binary_search(host).is_err());
+        hosts.sort_unstable();
+        hosts.dedup();
+        hosts.shrink_to_fit();
+        Self(hosts)
+    }
+
+    /// Whether a rule names this host or one that it is under. Runs for every request.
+    fn blocks(&self, host: &str) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let mut hash = HOST_HASH;
+        for &byte in host.strip_suffix('.').unwrap_or(host).as_bytes().iter().rev() {
+            if byte == b'.' && self.0.binary_search(&hash).is_ok() {
+                return true;
+            }
+            hash = hash_on(hash, byte);
+        }
+        self.0.binary_search(&hash).is_ok()
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.0.len() as u32).to_le_bytes());
+        self.0.iter().for_each(|hash| out.extend_from_slice(&hash.to_le_bytes()));
+    }
+
+    /// The table at the start of `bytes`, and what comes after it.
+    fn read(bytes: &[u8]) -> Option<(Self, &[u8])> {
+        let (count, rest) = bytes.split_first_chunk::<4>()?;
+        let (hosts, rest) = rest.split_at_checked((u32::from_le_bytes(*count) as usize).checked_mul(8)?)?;
+        let hosts: Vec<u64> = hosts.as_chunks::<8>().0.iter().map(|hash| u64::from_le_bytes(*hash)).collect();
+        hosts.is_sorted().then_some((Self(hosts), rest))
+    }
+}
+
+/// The host of a rule that is only `||host^`, and whether `$badfilter` cancels that rule instead. All
+/// that isn't plain (another option, an exception, capitals, other letters) is for the matcher.
+fn plain_host(line: &str) -> Option<(&str, bool)> {
+    let (host, options) = line.trim().strip_prefix("||")?.split_once('^')?;
+    let cancels = match options {
+        "" => false,
+        "$badfilter" => true,
+        _ => return None,
+    };
+    let plain = |b: u8| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.');
+    let labels = host.contains('.') && !host.starts_with('.') && !host.ends_with('.') && !host.contains("..");
+    (labels && host.bytes().all(plain)).then_some((host, cancels))
+}
+
+/// Takes the text of the lists apart, and lets go of each before the rules are compiled.
+struct Compiler {
+    set: adblock::lists::FilterSet,
+    options: adblock::lists::ParseOptions,
+    hosts: Vec<u64>,
+    cancelled: Vec<u64>,
+}
+
+impl Compiler {
+    fn new(cosmetic_enabled: bool) -> Self {
+        let rule_types =
+            if cosmetic_enabled { adblock::lists::RuleTypes::All } else { adblock::lists::RuleTypes::NetworkOnly };
+        Self {
+            set: adblock::lists::FilterSet::new(false),
+            options: adblock::lists::ParseOptions { rule_types, ..Default::default() },
+            hosts: Vec::new(),
+            cancelled: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, rules: &str) {
+        let mut others = String::new();
+        for line in rules.lines() {
+            match plain_host(line) {
+                Some((host, cancels)) => {
+                    let hash = host.bytes().rev().fold(HOST_HASH, hash_on);
+                    if cancels { &mut self.cancelled } else { &mut self.hosts }.push(hash);
+                }
+                None => {
+                    others.push_str(line);
+                    others.push('\n');
+                }
+            }
+        }
+        if !others.is_empty() {
+            self.set.add_filter_list(others, self.options);
+        }
+    }
+
+    fn finish(self) -> (adblock::Engine, HostTable) {
+        public_suffix::install();
+        (adblock::Engine::new_with_filter_set(self.set), HostTable::new(self.hosts, self.cancelled))
+    }
+}
+
 fn build_engine(rules: &str, cosmetic_enabled: bool) -> adblock::Engine {
     public_suffix::install();
     let mut set = adblock::lists::FilterSet::new(false);
@@ -544,30 +655,31 @@ fn build_engine(rules: &str, cosmetic_enabled: bool) -> adblock::Engine {
     adblock::Engine::new_with_filter_set(set)
 }
 
+/// The built-in rules that the settings leave on. The exceptions are apart: they come only with others.
+fn builtin_parts(cfg: &AdBlockConfig) -> Vec<&'static str> {
+    let mut parts = Vec::new();
+    if cfg.enabled && cfg.block_ads {
+        parts.push(ADS_RULES);
+    }
+    if cfg.enabled && cfg.block_trackers {
+        parts.push(match cfg.tier {
+            AdBlockTier::Compact => COMPACT_TRACKER_RULES,
+            AdBlockTier::Balanced | AdBlockTier::Full => TRACKER_RULES,
+        });
+    }
+    if cfg.enabled && cfg.effective_block_annoyances() {
+        parts.push(ANNOYANCES_RULES);
+    }
+    parts
+}
+
 fn build_rules_parts(cfg: &AdBlockConfig, override_rules: Option<&str>) -> String {
     if !cfg.enabled {
         return String::new();
     }
     let mut out = String::new();
-    if cfg.block_ads {
-        out.push_str(ADS_RULES);
-        out.push('\n');
-    }
-    if cfg.block_trackers {
-        match cfg.tier {
-            AdBlockTier::Compact => out.push_str(COMPACT_TRACKER_RULES),
-            AdBlockTier::Balanced | AdBlockTier::Full => out.push_str(TRACKER_RULES),
-        }
-        out.push('\n');
-    }
-    if cfg.effective_block_annoyances() {
-        out.push_str(ANNOYANCES_RULES);
-        out.push('\n');
-    }
-    if let Some(extra) = override_rules
-        && !extra.trim().is_empty()
-    {
-        out.push_str(extra);
+    for part in builtin_parts(cfg).into_iter().chain(override_rules.filter(|extra| !extra.trim().is_empty())) {
+        out.push_str(part);
         out.push('\n');
     }
     let custom = clamp_custom_rules(&cfg.custom_rules).trim();
@@ -794,6 +906,8 @@ pub(crate) fn write_bytes_atomic(path: &Path, data: &[u8]) -> std::io::Result<()
 /// and binary snapshot serialization.
 pub struct RuleEngine {
     engine: adblock::Engine,
+    /// The rules that only name a host. They are not in `engine`.
+    hosts: HostTable,
     /// Separate network-only matcher for user `custom_rules`, checked even on
     /// same-site essential subresources so explicit user rules still apply.
     custom_engine: Option<adblock::Engine>,
@@ -808,25 +922,23 @@ impl RuleEngine {
 
     /// Builds an engine from raw rules, parsing cosmetic selectors only when `cosmetic_enabled` is true.
     pub fn from_rules_with_cosmetic(rules: &str, cosmetic_enabled: bool) -> Self {
-        Self { engine: build_engine(rules, cosmetic_enabled), custom_engine: None, cosmetic_enabled }
+        Self::from_rules_with_custom(rules, "", cosmetic_enabled)
     }
 
     /// Builds an engine combining `base_rules` and user `custom_rules`, keeping
     /// a dedicated network-only matcher for `custom_rules` when non-empty.
     pub fn from_rules_with_custom(base_rules: &str, custom_rules: &str, cosmetic_enabled: bool) -> Self {
+        let mut compiler = Compiler::new(cosmetic_enabled);
+        compiler.add(base_rules);
+        Self::compile(compiler, custom_rules, cosmetic_enabled)
+    }
+
+    fn compile(mut compiler: Compiler, custom_rules: &str, cosmetic_enabled: bool) -> Self {
         let custom = clamp_custom_rules(custom_rules).trim();
-        let combined = if custom.is_empty() {
-            base_rules.to_string()
-        } else {
-            let mut s = String::with_capacity(base_rules.len() + custom.len() + 2);
-            s.push_str(base_rules);
-            s.push('\n');
-            s.push_str(custom);
-            s.push('\n');
-            s
-        };
+        compiler.add(custom);
         let custom_engine = if custom.is_empty() { None } else { Some(build_engine(custom, false)) };
-        Self { engine: build_engine(&combined, cosmetic_enabled), custom_engine, cosmetic_enabled }
+        let (engine, hosts) = compiler.finish();
+        Self { engine, hosts, custom_engine, cosmetic_enabled }
     }
 
     /// Builds an engine for the given [`AdBlockConfig`].
@@ -834,16 +946,25 @@ impl RuleEngine {
         Self::from_config_with_override(cfg, None)
     }
 
-    fn from_config_with_override(cfg: &AdBlockConfig, override_rules: Option<&str>) -> Self {
+    fn from_config_with_override(cfg: &AdBlockConfig, override_rules: Option<String>) -> Self {
         if !cfg.enabled {
             return Self::from_rules("");
         }
-        let base = build_rules_parts(cfg, override_rules);
         let parse_cosmetic = cfg.cosmetic_hiding
             && (cfg.effective_block_annoyances()
                 || has_cosmetic_rules(&cfg.custom_rules)
-                || override_rules.is_some_and(has_cosmetic_rules));
-        Self::from_rules_with_custom(&base, &cfg.custom_rules, parse_cosmetic)
+                || override_rules.as_deref().is_some_and(has_cosmetic_rules));
+        let mut compiler = Compiler::new(parse_cosmetic);
+        for part in builtin_parts(cfg) {
+            compiler.add(part);
+        }
+        compiler.add(EXCEPTIONS_RULES);
+        if let Some(lists) = override_rules {
+            compiler.add(&lists);
+            // Several megabytes of text that nothing needs from here on.
+            drop(lists);
+        }
+        Self::compile(compiler, &cfg.custom_rules, parse_cosmetic)
     }
 
     /// Builds a network-only engine from [`BUILTIN_RULES`].
@@ -858,20 +979,23 @@ impl RuleEngine {
 
     /// Serializes this engine into a self-describing binary snapshot.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let main = self.engine.serialize();
-        let custom = self.custom_engine.as_ref().map(adblock::Engine::serialize);
-        let custom_len = custom.as_ref().map_or(0, Vec::len);
-        let mut out = Vec::with_capacity(17 + main.len() + custom_len);
+        let mut out = Vec::new();
+        self.write(&mut out);
+        out
+    }
+
+    /// The snapshot, at the end of `out`: it is large, and a copy of it for each header would count.
+    fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(SNAPSHOT_MAGIC);
         out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
         out.push(u8::from(self.cosmetic_enabled));
-        out.extend_from_slice(&(main.len() as u32).to_le_bytes());
-        out.extend_from_slice(&main);
-        out.extend_from_slice(&(custom_len as u32).to_le_bytes());
-        if let Some(bytes) = custom {
+        for engine in [Some(&self.engine), self.custom_engine.as_ref()] {
+            let bytes = engine.map(adblock::Engine::serialize).unwrap_or_default();
+            out.reserve_exact(bytes.len() + 8 + self.hosts.0.len() * 8);
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             out.extend_from_slice(&bytes);
         }
-        out
+        self.hosts.write(out);
     }
 
     /// Restores a [`RuleEngine`] from bytes produced by [`to_bytes`](Self::to_bytes).
@@ -897,9 +1021,7 @@ impl RuleEngine {
         }
         let custom_len = u32::from_le_bytes(bytes[main_end..custom_len_end].try_into().ok()?) as usize;
         let total_end = custom_len_end.checked_add(custom_len)?;
-        if bytes.len() != total_end {
-            return None;
-        }
+        let (hosts, []) = HostTable::read(bytes.get(total_end..)?)? else { return None };
         public_suffix::install();
         let mut engine = adblock::Engine::default();
         engine.deserialize(&bytes[13..main_end]).ok()?;
@@ -910,7 +1032,7 @@ impl RuleEngine {
         } else {
             None
         };
-        Some(Self { engine, custom_engine, cosmetic_enabled })
+        Some(Self { engine, hosts, custom_engine, cosmetic_enabled })
     }
 
     /// Loads a cached snapshot from `path` if its header matches `fp`.
@@ -933,17 +1055,16 @@ impl RuleEngine {
 
     /// Saves a snapshot atomically to `path`, keyed by `fp`.
     pub fn save_cached(&self, path: &Path, fp: &str) -> std::io::Result<()> {
-        let payload = self.to_bytes();
         let fp_bytes = fp.as_bytes();
         let fp_len = u16::try_from(fp_bytes.len())
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "fingerprint too long"))?;
-        let mut out = Vec::with_capacity(11 + fp_bytes.len() + payload.len());
+        let mut out = Vec::new();
         out.extend_from_slice(CACHE_MAGIC);
         out.extend_from_slice(&CACHE_VERSION.to_le_bytes());
         out.push(u8::from(self.cosmetic_enabled));
         out.extend_from_slice(&fp_len.to_le_bytes());
         out.extend_from_slice(fp_bytes);
-        out.extend_from_slice(&payload);
+        self.write(&mut out);
         write_bytes_atomic(path, &out)
     }
 
@@ -1025,6 +1146,10 @@ impl ContentFilter for RuleEngine {
             return false;
         };
 
+        if req.is_supported && self.hosts.blocks(&req.hostname) {
+            // As if the matcher had found the rule itself: an exception still lets the request go.
+            return self.engine.check_network_request_subset(&req, true, false).should_block();
+        }
         self.engine.check_network_request(&req).should_block()
     }
 }
@@ -1599,7 +1724,7 @@ impl RuleSource {
             return cached;
         }
         let lists = self.lists.as_deref().and_then(read_rules_file).map(|text| enabled_sources(&self.config, text));
-        let engine = RuleEngine::from_config_with_override(&self.config, lists.as_deref());
+        let engine = RuleEngine::from_config_with_override(&self.config, lists);
         if self.may_save
             && let Some(path) = &self.snapshot
             && let Err(e) = engine.save_cached(path, &key)
@@ -2870,6 +2995,79 @@ mod tests {
         assert_eq!(ResourceType::guess_from_url("https://a.com/x/app.min.js?v=2"), ResourceType::Script);
         assert_eq!(ResourceType::guess_from_url("https://a.com/p.gif#x"), ResourceType::Image);
         assert_eq!(ResourceType::guess_from_url("https://a.com/api/data"), ResourceType::Other);
+    }
+
+    /// The same answer as the matcher gives with every rule in it.
+    fn as_the_matcher(rules: &str, urls: &[String]) {
+        let (whole, ours) = (build_engine(rules, true), RuleEngine::from_rules_with_cosmetic(rules, true));
+        let kinds = [ResourceType::Script, ResourceType::Image, ResourceType::Subdocument, ResourceType::Xhr];
+        let mut blocked = 0;
+        for url in urls {
+            for page in ["https://news.site.org/a", "https://shop.ads.example/"] {
+                for kind in kinds {
+                    let request = adblock::request::Request::new(url, page, kind.as_filter_type(), "GET").unwrap();
+                    let matcher = whole.check_network_request(&request).should_block();
+                    let same_site = same_site_hosts(http_host_slice(url).unwrap(), http_host_slice(page).unwrap());
+                    if !(same_site && kind == ResourceType::Image) {
+                        assert_eq!(ours.should_block(url, page, kind), matcher, "{url} on {page} as {kind:?}");
+                        blocked += usize::from(matcher);
+                    }
+                }
+            }
+        }
+        assert!(blocked > 0 && blocked < urls.len() * 8, "{blocked}");
+    }
+
+    #[test]
+    fn plain_hosts_block_as_in_the_matcher() {
+        assert_eq!(plain_host(" ||ads.example^\r"), Some(("ads.example", false)));
+        assert_eq!(plain_host("||ads.example^$badfilter"), Some(("ads.example", true)));
+        for other in ["||ads.example", "||ads.example^$third-party", "@@||ads.example^", "||ads.example/x^", "||Ads.example^",
+            "||ads*.example^", "||example^", "||.ads.example^", "||ads.example.^", "||ads..example^", "||ad\u{e9}.example^", "ads.example^", ""] {
+            assert_eq!(plain_host(other), None, "{other}");
+        }
+        let rules = "||ads.example^\n||a.b.track.net^\n||10.1.2.3^\n||gone.example^\n||gone.example^$badfilter\n||kept.example^\n||kept.example^$third-party,badfilter\n\
+            ||let.example^\n@@||let.example/ok/\n@@||cdn.let.example^$script\n||strong.example^$important\n@@||strong.example^\n||strong.example^\n\
+            ||img.example^\n||img.example^$image,redirect=1x1.gif\n@@||page.example^$domain=news.site.org\n||page.example^\n/banner/*\n||third.example^$third-party\nads.example##.x\n";
+        let hosts = ["ads.example", "x.ads.example", "a.x.ads.example", "myads.example", "ads.example.com", "ads.example.", "ads.example..", "x.ads.example..",
+            "ADS.Example", "example",
+            "track.net", "b.track.net", "a.b.track.net", "z.a.b.track.net", "10.1.2.3", "10.1.2.30", "gone.example", "kept.example", "let.example",
+            "cdn.let.example", "strong.example", "img.example", "page.example", "third.example", "free.example", "ads.example:8443", "me:pw@ads.example"];
+        let urls: Vec<String> = hosts
+            .iter()
+            .flat_map(|host| ["/", "/ok/a.js", "/banner/a.gif"].map(|path| format!("https://{host}{path}")))
+            .chain(["http://ads.example/x", "wss://ads.example/x", "ws://free.example/x"].map(String::from))
+            .collect();
+        as_the_matcher(rules, &urls);
+        let ours = RuleEngine::from_rules(rules);
+        assert_eq!(ours.hosts.0.len(), 8);
+        assert!(ours.hosts.blocks("x.ads.example") && !ours.hosts.blocks("ads") && !ours.hosts.blocks("") && !ours.hosts.blocks("."));
+    }
+
+    /// The same with downloaded lists: `MB_LISTS=<adblock-standard.txt> cargo test -- --ignored real_lists`.
+    #[test]
+    #[ignore]
+    fn real_lists_block_as_in_the_matcher() {
+        let rules = fs::read_to_string(std::env::var("MB_LISTS").unwrap()).unwrap();
+        let mut urls = Vec::new();
+        for (i, line) in rules.lines().enumerate() {
+            let rule = line.trim_start_matches("@@").trim_start_matches("||");
+            let host = rule.split(['^', '/', '$', '*', '#', ',']).next().unwrap_or_default();
+            // Every exception, some of the other rules, and fewer of the plain hosts.
+            let one_in = if line.starts_with("@@") { 1 } else if plain_host(line).is_some() { 60 } else { 6 };
+            if !host.contains('.') || host.starts_with('.') || i % one_in != 0 {
+                continue;
+            }
+            urls.extend(["", "a.b.", "not"].map(|before| format!("https://{before}{host}/ads/x.js?a=1")));
+            if let Some(path) = rule.split(['^', '$', '*']).next().filter(|path| path.contains('/')) {
+                urls.push(format!("https://{path}"));
+            }
+        }
+        urls.retain(|url| adblock::request::Request::new(url, url, "script", "GET").is_ok() && http_host_slice(url).is_some());
+        println!("{} addresses", urls.len());
+        as_the_matcher(&rules, &urls);
+        let (whole, ours) = (build_engine(&rules, true).serialize().len(), RuleEngine::from_rules_with_cosmetic(&rules, true));
+        println!("matcher alone {whole} bytes, now {} with {} hosts", ours.to_bytes().len(), ours.hosts.0.len());
     }
 
     #[test]
