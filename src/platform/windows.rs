@@ -68,8 +68,8 @@ use windows::Win32::System::SystemServices::{
     GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING, PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, ProcessExtensionPointDisablePolicy,
-    SetProcessMitigationPolicy, SetProcessWorkingSetSize,
+    GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    ProcessExtensionPointDisablePolicy, SetProcessMitigationPolicy, SetProcessWorkingSetSize,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::MARGINS;
@@ -87,7 +87,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, CallWindowProcW, DefWindowProcW, EnumWindows, GA_ROOT, GWL_STYLE, GWLP_WNDPROC,
-    GetAncestor, GetClientRect, GetCursorPos, GetWindowLongW, GetWindowPlacement, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT,
+    GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowPlacement, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IsIconic, IsWindowVisible, IsZoomed, MINMAXINFO,
     NCCALCSIZE_PARAMS, PostMessageW, SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME,
     SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
@@ -1405,6 +1405,19 @@ pub(super) fn since_input() -> Option<Duration> {
     }
 }
 
+/// How long nobody has touched the keyboard or the mouse in a window of the browser: ours, or one that
+/// a site opened, which belongs to the engine of `view`. Without an answer it counts as in use.
+pub fn since_use(view: &WebView) -> Duration {
+    let (mut engine, mut front) = (0, 0);
+    // SAFETY: a live view on the UI thread, and a plain query; no window in front gives 0.
+    unsafe {
+        let _ = view.webview().BrowserProcessId(&mut engine);
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut front));
+    }
+    let ours = front != 0 && (front == std::process::id() || front == engine);
+    if ours { since_input().unwrap_or_default() } else { Duration::MAX }
+}
+
 /// Run a script that only reads, in a world of its own.
 pub fn read_page(view: &WebView, script: &'static str, done: PageText) {
     let engine: ICoreWebView2 = view.webview();
@@ -1545,12 +1558,86 @@ pub fn set_drawn(view: &WebView, drawn: bool) {
     }
 }
 
-/// Let the system take back what this process has in memory and doesn't use. What is needed again
-/// comes back by itself, mostly without the disk. Only for a window that nobody looks at.
-pub fn trim_working_set() {
-    // SAFETY: the pseudo handle of this process; both sizes at their largest value mean "all of it".
-    if let Err(e) = unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) } {
+/// Let the system take back what a process has in memory and doesn't use. What is needed again comes
+/// back by itself, mostly without the disk. What the process asked the system for (its private bytes)
+/// stays the same.
+fn trim(process: HANDLE) {
+    // SAFETY: a live handle or the one of this process; both sizes at their largest value mean "all of it".
+    if let Err(e) = unsafe { SetProcessWorkingSetSize(process, usize::MAX, usize::MAX) } {
         tracing::debug!("could not give memory back: {e}");
+    }
+}
+
+/// [`trim`] for this process.
+pub fn trim_working_set() {
+    // SAFETY: the pseudo handle of this process needs no end.
+    trim(unsafe { GetCurrentProcess() });
+}
+
+/// [`trim`] for this process, for the ones that the engine has for the whole browser, and for the one
+/// of the top bar (`chrome`). A page that took long to come back would be noticed, so those of the
+/// websites are left alone.
+pub fn give_memory_back(chrome: &WebView) {
+    trim_working_set();
+    // SAFETY: live COM objects of the view, on the UI thread. The engine calls the handler there too.
+    let asked = unsafe {
+        (|| {
+            let mut bar = 0;
+            chrome.webview().cast::<ICoreWebView2_20>()?.FrameId(&mut bar)?;
+            let engine = chrome.environment().cast::<ICoreWebView2Environment13>()?;
+            engine.GetProcessExtendedInfos(&GetProcessExtendedInfosCompletedHandler::create(Box::new(
+                move |result, processes| {
+                    if let Some(all) = result.ok().and(processes) {
+                        shared_processes(&all, bar).into_iter().for_each(trim_other);
+                    }
+                    Ok(())
+                },
+            )))
+        })()
+    };
+    if let Err(e) = asked {
+        tracing::debug!("the engine did not name its processes: {e}");
+    }
+}
+
+/// The processes of the engine that belong to no website.
+fn shared_processes(processes: &ICoreWebView2ProcessExtendedInfoCollection, bar: u32) -> Vec<u32> {
+    let mut found = Vec::new();
+    // SAFETY: live COM objects that the engine handed over, on the UI thread.
+    unsafe {
+        let mut count = 0;
+        let _ = processes.Count(&mut count);
+        for i in 0..count {
+            let Ok(process) = processes.GetValueAtIndex(i) else { continue };
+            let Ok(info) = process.ProcessInfo() else { continue };
+            let (mut kind, mut id) = (COREWEBVIEW2_PROCESS_KIND::default(), 0);
+            if info.Kind(&mut kind).is_err() || info.ProcessId(&mut id).is_err() {
+                continue;
+            }
+            let shared = match kind {
+                COREWEBVIEW2_PROCESS_KIND_BROWSER | COREWEBVIEW2_PROCESS_KIND_GPU | COREWEBVIEW2_PROCESS_KIND_UTILITY => true,
+                COREWEBVIEW2_PROCESS_KIND_RENDERER => {
+                    let pages = pages_of(&process);
+                    !pages.is_empty() && pages.iter().all(|&(page, _)| page == bar)
+                }
+                _ => false,
+            };
+            found.extend(u32::try_from(id).ok().filter(|_| shared));
+        }
+    }
+    found
+}
+
+fn trim_other(process: u32) {
+    // SAFETY: the handle lives until `CloseHandle`.
+    unsafe {
+        match OpenProcess(PROCESS_SET_QUOTA, false, process) {
+            Ok(handle) => {
+                trim(handle);
+                let _ = CloseHandle(handle);
+            }
+            Err(e) => tracing::debug!("a process of the engine can't be asked for its memory: {e}"),
+        }
     }
 }
 
@@ -1924,23 +2011,12 @@ fn memory_of_page(processes: &ICoreWebView2ProcessExtendedInfoCollection, page: 
             if info.Kind(&mut kind).is_err() || kind != COREWEBVIEW2_PROCESS_KIND_RENDERER || info.ProcessId(&mut id).is_err() {
                 continue;
             }
-            // The iterator doesn't hold the list: without `list` it reads memory that is gone, and the
-            // browser ends (seen with WebView2 158).
-            let Ok(list) = process.AssociatedFrameInfos() else { continue };
-            let Ok(frames) = list.GetIterator() else { continue };
             let (mut main, mut ours, mut others) = (false, false, false);
-            let mut more = BOOL(0);
-            while frames.HasCurrent(&mut more).is_ok() && more.as_bool() {
-                if let Some((top, is_main)) = frames.GetCurrent().ok().and_then(|frame| page_of_frame(&frame)) {
-                    main |= top == page && is_main;
-                    ours |= top == page;
-                    others |= top != page;
-                }
-                if frames.MoveNext(&mut more).is_err() {
-                    break;
-                }
+            for (top, is_main) in pages_of(&process) {
+                main |= top == page && is_main;
+                ours |= top == page;
+                others |= top != page;
             }
-            drop((frames, list));
             let mb = || private_mb(u32::try_from(id).ok()?);
             if main {
                 found = mb().map(|mb| PageMemory { mb, shared: others });
@@ -1950,6 +2026,26 @@ fn memory_of_page(processes: &ICoreWebView2ProcessExtendedInfoCollection, page: 
         }
     }
     found.map(|page| PageMemory { mb: page.mb + frames_elsewhere, ..page })
+}
+
+/// What a process draws: for each frame the id of its page, and whether it is the page itself.
+fn pages_of(process: &ICoreWebView2ProcessExtendedInfo) -> Vec<(u32, bool)> {
+    let mut found = Vec::new();
+    // SAFETY: live COM objects of the engine, on the UI thread. The iterator doesn't hold the list:
+    // without `list` it reads memory that is gone, and the browser ends (seen with WebView2 158).
+    unsafe {
+        let Ok(list) = process.AssociatedFrameInfos() else { return found };
+        let Ok(frames) = list.GetIterator() else { return found };
+        let mut more = BOOL(0);
+        while frames.HasCurrent(&mut more).is_ok() && more.as_bool() {
+            found.extend(frames.GetCurrent().ok().and_then(|frame| page_of_frame(&frame)));
+            if frames.MoveNext(&mut more).is_err() {
+                break;
+            }
+        }
+        drop((frames, list));
+    }
+    found
 }
 
 /// The id of the page that a frame belongs to, and whether the frame is the page itself.
@@ -3355,6 +3451,7 @@ mod tests {
         assert!(unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok());
         assert!(status.ullTotalPhys > 1 << 29 && status.ullAvailPhys < status.ullTotalPhys);
         memory_pressure();
+        trim_other(std::process::id());
         trim_working_set();
     }
 

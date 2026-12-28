@@ -5,10 +5,12 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use super::{Browser, UserEvent, session_of};
 use crate::adblock::AdBlockConfig;
 use crate::config::{Config, Session};
+use crate::memory::Cleanup;
 use crate::storage::StorageEvent;
 use crate::userscripts::UserScriptRule;
 
@@ -17,12 +19,15 @@ use crate::userscripts::UserScriptRule;
 pub(super) struct Open {
     windows: BTreeMap<u32, Shown>,
     opened: u32,
+    cleanup: Cleanup,
 }
 
 #[derive(Debug, Default)]
 struct Shown {
     session: Session,
     downloads: usize,
+    /// A page of it loads or plays.
+    busy: bool,
 }
 
 pub(super) type SharedWindows = Rc<RefCell<Open>>;
@@ -32,6 +37,7 @@ impl Open {
     pub fn add(&mut self) -> u32 {
         self.opened += 1;
         self.windows.insert(self.opened, Shown::default());
+        self.used(Instant::now());
         self.opened
     }
 
@@ -53,6 +59,20 @@ impl Open {
 
     pub fn downloads(&self) -> usize {
         self.windows.values().map(|w| w.downloads).sum()
+    }
+
+    /// Something was done or loaded in one of them.
+    pub fn used(&mut self, now: Instant) {
+        self.cleanup.used(now);
+    }
+
+    /// Whether the browser is to give memory back now, and when to ask again. The engine is one for all
+    /// windows: none of them may be `busy`.
+    pub fn cleanup(&mut self, number: u32, busy: bool, now: Instant, since_input: impl FnOnce() -> Duration) -> (bool, Option<Instant>) {
+        if let Some(window) = self.windows.get_mut(&number) {
+            window.busy = busy;
+        }
+        self.cleanup.check(now, self.windows.values().any(|w| w.busy), since_input)
     }
 
     pub fn sessions(&self) -> Vec<Session> {
@@ -213,5 +233,20 @@ mod tests {
         open.set_downloads(b, 2);
         open.set_downloads(a, 7);
         assert_eq!(open.downloads(), 2);
+    }
+
+    #[test]
+    fn a_page_that_plays_in_one_window_keeps_the_memory_of_all() {
+        let mut open = Open::default();
+        let (a, b) = (open.add(), open.add());
+        let (later, still) = (Instant::now() + Duration::from_secs(60), || Duration::MAX);
+        assert_eq!(open.cleanup(b, true, later, still), (false, None));
+        assert_eq!(open.cleanup(a, false, later, still), (false, None), "the other window plays");
+        assert_eq!(open.cleanup(b, false, later, still), (true, None));
+        assert_eq!(open.cleanup(a, false, later, still), (false, None), "once for all of them");
+        open.used(later);
+        open.cleanup(b, true, later, still);
+        open.windows.remove(&b);
+        assert!(open.cleanup(a, false, later + Duration::from_secs(60), still).0, "the window that played is gone");
     }
 }

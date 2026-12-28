@@ -64,8 +64,11 @@ const PROFILE_BUSY_WAIT: Duration = Duration::from_millis(200);
 const TIDY_AFTER_START: Duration = Duration::from_secs(4);
 /// Views closed one after the other are cleaned up after together.
 const TIDY_AFTER_CLOSE: Duration = Duration::from_secs(2);
-/// The overlay is dropped after being hidden for this long.
+/// The overlay is dropped after being hidden for this long. Making the next one takes a quarter of a
+/// second, so it isn't dropped sooner: at rest it holds little.
 const OVERLAY_IDLE: Duration = Duration::from_secs(60);
+/// Until then it rests from here on: its page stands still and its memory goes back to the system.
+const OVERLAY_RESTS: Duration = Duration::from_secs(1);
 /// The same for one that was only prepared: the pointer passed and no panel was opened.
 const OVERLAY_UNUSED: Duration = Duration::from_secs(8);
 
@@ -250,6 +253,16 @@ struct Overlay {
     used: bool,
     /// A newer view was created on top of it (engines that cannot re-order).
     covered: bool,
+    /// Its page stands still. It has to be woken before it is shown or told something.
+    resting: Cell<bool>,
+}
+
+impl Overlay {
+    fn wake(&self) {
+        if self.resting.replace(false) {
+            platform::set_background(&self.view, false, false);
+        }
+    }
 }
 
 /// The file with the picture of the New Tab page.
@@ -1520,7 +1533,8 @@ impl Views {
             self.overlay = None;
         }
         if let Some(o) = &mut self.overlay {
-            // It must not be dropped while its panel is on the way.
+            // It must not rest or be dropped while its panel is on the way.
+            o.wake();
             o.hidden_since = Instant::now();
             o.used |= open;
             return Ok(false);
@@ -1577,7 +1591,15 @@ impl Views {
         let builder = platform::configure_builder(builder, options);
         let view = self.host.build(&self.window, builder)?;
         self.engine.watch_keys(&view);
-        self.overlay = Some(Overlay { view, bounds: Cell::default(), visible: false, hidden_since: Instant::now(), used: open, covered: false });
+        self.overlay = Some(Overlay {
+            view,
+            bounds: Cell::default(),
+            visible: false,
+            hidden_since: Instant::now(),
+            used: open,
+            covered: false,
+            resting: Cell::new(false),
+        });
         Ok(true)
     }
 
@@ -1594,6 +1616,7 @@ impl Views {
             position: PhysicalPosition::new((x * scale).round() as i32, (y * scale).round() as i32).into(),
             size: PhysicalSize::new((width * scale).round() as u32, (height * scale).round() as u32).into(),
         };
+        o.wake();
         place(&o.view, &o.bounds, bounds);
         if !o.visible {
             let _ = o.view.set_visible(true);
@@ -1622,9 +1645,9 @@ impl Views {
     }
 
     pub fn eval_overlay(&self, js: &str) {
-        if let Some(o) = &self.overlay
-            && let Err(e) = o.view.evaluate_script(js)
-        {
+        let Some(o) = &self.overlay else { return };
+        o.wake();
+        if let Err(e) = o.view.evaluate_script(js) {
             tracing::warn!("overlay script failed: {e}");
         }
     }
@@ -1643,22 +1666,33 @@ impl Views {
         self.tidy_at
     }
 
-    /// Drop the overlay if it has been hidden long enough. Returns true if
-    /// it was dropped. `due` is when to check again.
-    pub fn drop_idle_overlay(&mut self, now: Instant) -> (bool, Option<Instant>) {
-        match &self.overlay {
-            Some(o) if !o.visible => {
-                let at = o.hidden_since + if o.used { OVERLAY_IDLE } else { OVERLAY_UNUSED };
-                if now >= at {
-                    self.overlay = None;
-                    self.tidy_at = Some(now + TIDY_AFTER_CLOSE);
-                    (true, None)
-                } else {
-                    (false, Some(at))
-                }
-            }
-            _ => (false, None),
+    /// Let the overlay rest while it is hidden, and drop it if that lasts. `may_rest`: its page is there
+    /// and has nothing to do (it could not say that it is ready while it stands still). Returns true if
+    /// it was dropped, and when to check again.
+    pub fn drop_idle_overlay(&mut self, now: Instant, may_rest: bool) -> (bool, Option<Instant>) {
+        let Some(o) = self.overlay.as_ref().filter(|o| !o.visible) else { return (false, None) };
+        let end = o.hidden_since + if o.used { OVERLAY_IDLE } else { OVERLAY_UNUSED };
+        if now >= end {
+            self.overlay = None;
+            self.tidy_at = Some(now + TIDY_AFTER_CLOSE);
+            return (true, None);
         }
+        let rests = o.hidden_since + OVERLAY_RESTS;
+        if !may_rest || o.resting.get() {
+            return (false, Some(end));
+        }
+        if now < rests {
+            return (false, Some(rests));
+        }
+        o.resting.set(true);
+        platform::set_background(&o.view, true, true);
+        (false, Some(end))
+    }
+
+    /// Nobody uses the browser now: what it and its engine have in memory and don't need goes back to
+    /// the system. The processes of the websites aren't touched.
+    pub fn give_memory_back(&self) {
+        platform::give_memory_back(&self.chrome);
     }
 }
 

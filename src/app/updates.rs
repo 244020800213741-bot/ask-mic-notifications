@@ -480,7 +480,9 @@ impl Browser {
 
     /// The person did something in the top bar or an internal page, or used a shortcut.
     pub(super) fn note_action(&mut self) {
-        self.updates.last_action = Some(Instant::now());
+        let now = Instant::now();
+        self.updates.last_action = Some(now);
+        self.windows.borrow_mut().used(now);
     }
 
     /// The person clicked, typed or scrolled in the page of a tab.

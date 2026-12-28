@@ -201,8 +201,72 @@ pub fn tabs_to_sleep_now(tabs: &[Tab], policy: &SleepPolicy) -> Vec<TabId> {
     tabs.iter().filter(|t| policy.may_sleep(t)).map(|t| t.id).collect()
 }
 
+/// How long nobody has used the browser when it gives memory back.
+const LEFT_ALONE: Duration = Duration::from_secs(20);
+/// A page doesn't tell of somebody who only scrolls: in the active window it waits until this has passed.
+const HANDS_OFF: Duration = Duration::from_secs(5);
+/// When to look again if it wasn't the time.
+const LOOK_AGAIN: Duration = Duration::from_secs(10);
+/// The least time from one to the next.
+const NOT_SOONER: Duration = Duration::from_secs(60);
+
+/// When the browser gives back what it has in memory and doesn't use: once after each time of use, for
+/// all windows together, because they share the engine.
+#[derive(Debug, Default)]
+pub struct Cleanup {
+    due: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl Cleanup {
+    /// Something was opened, done or loaded.
+    pub fn used(&mut self, now: Instant) {
+        let soonest = self.last.map_or(now, |last| last + NOT_SOONER);
+        self.due = Some((now + LEFT_ALONE).max(soonest));
+    }
+
+    /// Whether to do it now, and when to ask again. `busy`: a page loads or plays, and the end of that
+    /// is an event, so it needs no timer. `since_input`: how long nobody has touched the keyboard or
+    /// the mouse in a window of the browser.
+    pub fn check(&mut self, now: Instant, busy: bool, since_input: impl FnOnce() -> Duration) -> (bool, Option<Instant>) {
+        let Some(due) = self.due else { return (false, None) };
+        if now < due {
+            return (false, Some(due));
+        }
+        if busy {
+            return (false, None);
+        }
+        if since_input() < HANDS_OFF {
+            self.due = Some(now + LOOK_AGAIN);
+            return (false, self.due);
+        }
+        (self.due, self.last) = (None, Some(now));
+        (true, None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn memory_goes_back_once_after_each_time_of_use() {
+        let (start, mut cleanup) = (Instant::now(), Cleanup::default());
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let still = || Duration::from_secs(60);
+        assert_eq!(cleanup.check(at(0), false, still), (false, None), "nothing was opened yet");
+        cleanup.used(at(0));
+        cleanup.used(at(3));
+        assert_eq!(cleanup.check(at(20), false, still), (false, Some(at(23))));
+        assert_eq!(cleanup.check(at(23), true, still), (false, None), "a page that plays for hours needs no timer");
+        assert_eq!(cleanup.check(at(33), false, || Duration::from_secs(1)), (false, Some(at(43))), "somebody scrolls");
+        assert_eq!(cleanup.check(at(43), false, still), (true, None));
+        assert_eq!(cleanup.check(at(500), false, still), (false, None), "no timer goes on");
+        cleanup.used(at(44));
+        assert_eq!(cleanup.check(at(64), false, still), (false, Some(at(103))), "not one after the other");
+        assert!(cleanup.check(at(103), false, still).0);
+        cleanup.used(at(900));
+        assert!(cleanup.check(at(920), false, still).0);
+    }
+
     #[test]
     fn a_card_asks_once_for_the_memory_of_its_tab() {
         let (start, memory) = (Instant::now(), Some(PageMemory { mb: 42.0, shared: false }));

@@ -23,6 +23,7 @@
 //!   [`start_drag_window`], [`is_window_maximized`] — custom window controls.
 //! * [`open_default_apps_settings`] — open OS default browser settings.
 //! * [`release_freed_memory`] — what this process freed goes back to the system.
+//! * [`give_memory_back`] — the same for what the engine has for the whole browser, when nobody uses it.
 //! * [`is_profile_busy`] — the engine of a copy that just closed still has the profile.
 //! * [`on_quit_signal`] — the system asks the program to end.
 //! * [`engine_ended`] — the last window closed: whether the engine is gone too, so that a removed

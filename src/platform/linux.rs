@@ -725,6 +725,16 @@ pub fn set_drawn(_view: &WebView, _drawn: bool) {}
 /// Not needed: see [`DRAWS_WHEN_MINIMIZED`].
 pub fn trim_working_set() {}
 
+/// How long nobody has touched the keyboard or the mouse in our windows.
+pub fn since_use(_view: &WebView) -> std::time::Duration {
+    super::since_input()
+}
+
+/// WebKit looks after the memory of its own processes.
+pub fn give_memory_back(_chrome: &WebView) {
+    release_freed_memory();
+}
+
 /// Bring a child web view above its siblings (the overlay).
 pub fn raise(_view: &WebView) {
     // See CAN_RAISE.

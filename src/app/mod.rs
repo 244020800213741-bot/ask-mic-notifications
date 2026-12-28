@@ -3108,6 +3108,7 @@ impl Browser {
             return;
         }
         self.tabs.set_loading(tab, !finished);
+        self.windows.borrow_mut().used(Instant::now());
         if finished && has_page && self.tabs.get(tab).is_some_and(|t| t.title.is_empty()) {
             // The same address again, or a load that was stopped or had nothing to show: the title is
             // the one from before, and no engine tells it again.
@@ -3716,6 +3717,8 @@ impl Browser {
     }
 
     fn on_adblock_loaded(&mut self) {
+        // Reading or compiling the rules leaves a lot behind.
+        self.windows.borrow_mut().used(Instant::now());
         if !self.adblock.loaded() {
             return;
         }
@@ -5862,7 +5865,20 @@ impl Browser {
             push_deadline(at);
         }
 
-        let (dropped, next) = self.views.drop_idle_overlay(now);
+        // A video without sound may fill the screen.
+        let busy = self.full_screen.page().is_some() || tabs.tabs().iter().any(|t| t.loading || t.playing_audio);
+        let since_input = || platform::since_use(self.views.chrome());
+        let (now_is_the_time, next) = self.windows.borrow_mut().cleanup(self.number, busy, now, since_input);
+        if now_is_the_time {
+            self.views.give_memory_back();
+        }
+        if let Some(next) = next {
+            push_deadline(next);
+        }
+
+        // A panel that was asked for shows once its page has said how tall it is.
+        let may_rest = self.overlay.ready && self.overlay.panel.is_none();
+        let (dropped, next) = self.views.drop_idle_overlay(now, may_rest);
         if dropped {
             self.overlay.ready = false;
         }
