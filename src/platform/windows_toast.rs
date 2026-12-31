@@ -68,8 +68,18 @@ fn fetch(address: &str) -> Option<PathBuf> {
     if !(address.starts_with("https://") || address.starts_with("http://")) {
         return None;
     }
-    let config = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(4))).build();
-    let mut answer = ureq::Agent::new_with_config(config).get(address).call().ok()?;
+    let config = ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .timeout_global(Some(Duration::from_secs(4)))
+        .max_redirects(0)
+        .build();
+    // A page chooses this address: the guard keeps it off this computer and its network.
+    let mut answer = crate::outside::Guard::new(address).agent(config).get(address).call().ok()?;
     let bytes = answer.body_mut().with_config().limit(MAX_PICTURE).read_to_vec().ok()?;
     let picture = image::load_from_memory(&bytes).ok()?;
     let dir = std::env::temp_dir().join("gunwale-toasts");

@@ -81,7 +81,14 @@ fn listen(url: &str, round: u64, open_label: &str) {
     while ROUND.load(Ordering::SeqCst) == round {
         let address = if since.is_empty() { url.to_string() } else { format!("{url}?since={since}") };
         // No overall limit: the stream stays open. A read waits at most past ntfy's keepalive.
+        // The TLS this build has: the default provider (Rustls) isn't compiled in and panics.
         let config = ureq::Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_body(Some(Duration::from_secs(90)))
             .build();
