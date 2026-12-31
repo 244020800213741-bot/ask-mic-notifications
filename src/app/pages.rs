@@ -147,6 +147,7 @@ impl Browser {
             ("captureVideos", now.capture_videos != next.capture_videos),
             ("shareSites", now.share_sites != next.share_sites),
             ("smartScreen", now.smart_screen != next.smart_screen),
+            ("agentControl", now.agent_control != next.agent_control),
         ]
         .into_iter()
         .filter_map(|(name, waits)| waits.then_some(name))

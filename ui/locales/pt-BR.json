@@ -506,6 +506,8 @@
       "blockSensorsHint": "Bateria, movimento, controles de jogo, dispositivos USB, Bluetooth e seriais, e detecção de inatividade.",
       "blockBeacons": "Bloquear rastreamento de cliques",
       "blockBeaconsHint": "Impede que as páginas informem quais links você abre.",
+      "agentControl": "Deixar um agente controlar o navegador",
+      "agentControlHint": "Abre a porta de depuração 9222 neste computador, para que um agente ou o Playwright controle as abas. Qualquer programa deste computador pode então ler suas páginas. As páginas mostram uma moldura e um ponteiro laranja enquanto estiver ativo.",
       "clipboardGuard": "Negar pedidos de permissão e leitura da área de transferência",
       "clipboardGuardHint": "Localização, câmera, microfone e notificações são negados sem perguntar.",
       "askMicNotifications": "Ainda perguntar pelo microfone e notificações",
@@ -972,6 +974,7 @@
       "zoomOut": "Diminuir zoom",
       "zoomReset": "Zoom normal",
       "find": "Localizar na página",
+      "devtools": "Ferramentas de desenvolvedor",
       "searchSettings": "Buscar nas configurações",
       "set": "Definir",
       "press": "Pressione as teclas…",
@@ -1895,5 +1898,8 @@
     "failed": "Não foi possível salvar o espaço de trabalho.",
     "tabsOne": "{count} aba",
     "tabsOther": "{count} abas"
+  },
+  "agent": {
+    "controlled": "Controlado por um agente"
   }
 }

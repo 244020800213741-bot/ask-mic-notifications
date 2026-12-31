@@ -382,7 +382,12 @@ pub struct EngineSwitches {
     pub capture_videos: bool,
     /// Windows: the tabs of a site share one process.
     pub share_sites: bool,
+    /// Windows: the engine listens for an agent on [`AGENT_PORT`], on this computer only.
+    pub agent_control: bool,
 }
+
+/// The port of the engine's debugging protocol while an agent may drive the browser.
+pub const AGENT_PORT: u16 = 9222;
 
 /// Options that affect how a web view is created.
 #[derive(Debug, Clone, Copy)]

@@ -266,6 +266,7 @@ const COMMANDS: &[(Shortcut, &str, Option<&str>)] = &[
     (Shortcut::BookmarkPage, "Mod+D", None),
     (Shortcut::Print, "Mod+P", None),
     (Shortcut::CapturePage, "", None),
+    (Shortcut::OpenDevtools, "F12 Mod+Shift+I", Some("Mod+Alt+I")),
     (Shortcut::ZoomIn, "Mod+Plus", None),
     (Shortcut::ZoomOut, "Mod+Minus", None),
     (Shortcut::ZoomReset, "Mod+0", None),

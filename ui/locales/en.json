@@ -506,6 +506,8 @@
       "blockSensorsHint": "Battery, motion, game controllers, USB, Bluetooth and serial devices, and idle detection.",
       "blockBeacons": "Block click tracking",
       "blockBeaconsHint": "Stops pages from reporting which links you open.",
+      "agentControl": "Let an agent control the browser",
+      "agentControlHint": "Opens the debugging port 9222 on this computer, so that an agent or Playwright can drive the tabs. Any program on this computer can then read your pages. Pages show an orange frame and pointer while it is on.",
       "clipboardGuard": "Deny permission requests and clipboard reading",
       "clipboardGuardHint": "Location, camera, microphone and notifications are denied without asking.",
       "askMicNotifications": "Still ask for the microphone and notifications",
@@ -972,6 +974,7 @@
       "zoomOut": "Zoom out",
       "zoomReset": "Actual size",
       "find": "Find in page",
+      "devtools": "Developer tools",
       "searchSettings": "Search in Settings",
       "set": "Set",
       "press": "Press the keys…",
@@ -1895,5 +1898,8 @@
     "failed": "The workspace could not be saved.",
     "tabsOne": "{count} tab",
     "tabsOther": "{count} tabs"
+  },
+  "agent": {
+    "controlled": "Controlled by an agent"
   }
 }

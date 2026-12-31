@@ -209,6 +209,10 @@ fn browser_args(switches: EngineSwitches) -> String {
     if switches.share_sites {
         args.push_str(" --process-per-site");
     }
+    if switches.agent_control {
+        // Chromium binds the port to 127.0.0.1 only.
+        args.push_str(&format!(" --remote-debugging-port={}", super::AGENT_PORT));
+    }
     if !switches.hardware_acceleration {
         args.push_str(" --disable-gpu");
     } else if switches.capture_videos {
@@ -3391,7 +3395,14 @@ mod tests {
         smart_screen: false,
         capture_videos: true,
         share_sites: false,
+        agent_control: false,
     };
+
+    #[test]
+    fn the_agent_port_opens_only_when_asked() {
+        assert!(!browser_args(USUAL).contains("remote-debugging"));
+        assert!(browser_args(EngineSwitches { agent_control: true, ..USUAL }).contains("--remote-debugging-port=9222"));
+    }
 
     #[test]
     fn smartscreen_is_off_unless_it_was_turned_on() {

@@ -506,6 +506,8 @@
       "blockSensorsHint": "Batterie, mouvement, manettes de jeu, appareils USB, Bluetooth et série, et détection d’inactivité.",
       "blockBeacons": "Bloquer le suivi des clics",
       "blockBeaconsHint": "Empêche les pages de signaler les liens que vous ouvrez.",
+      "agentControl": "Laisser un agent contrôler le navigateur",
+      "agentControlHint": "Ouvre le port de débogage 9222 sur cet ordinateur, pour qu’un agent ou Playwright pilote les onglets. Tout programme de cet ordinateur peut alors lire vos pages. Les pages montrent un cadre et un pointeur orange tant qu’il est activé.",
       "clipboardGuard": "Refuser les demandes d’autorisation et la lecture du presse-papiers",
       "clipboardGuardHint": "La position, la caméra, le micro et les notifications sont refusés sans rien demander.",
       "askMicNotifications": "Demander quand même le micro et les notifications",
@@ -972,6 +974,7 @@
       "zoomOut": "Zoom arrière",
       "zoomReset": "Taille réelle",
       "find": "Rechercher dans la page",
+      "devtools": "Outils de développement",
       "searchSettings": "Rechercher dans les paramètres",
       "set": "Définir",
       "press": "Appuyez sur les touches…",
@@ -1895,5 +1898,8 @@
     "failed": "Impossible d’enregistrer l’espace de travail.",
     "tabsOne": "{count} onglet",
     "tabsOther": "{count} onglets"
+  },
+  "agent": {
+    "controlled": "Contrôlé par un agent"
   }
 }

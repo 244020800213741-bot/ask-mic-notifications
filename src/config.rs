@@ -1290,6 +1290,9 @@ pub struct Config {
     /// Linux: sites may keep IndexedDB databases, as they can on the other systems. On, because a
     /// site that needs them fails without saying why.
     pub site_databases: bool,
+    /// Windows: an agent (Playwright, a DevTools client) may drive the browser through a debugging port
+    /// on this computer only. Read when the engine starts. Off: whoever can reach it reads every page.
+    pub agent_control: bool,
     pub appearance: Appearance,
     pub new_tab: NewTabPrefs,
     pub performance: Performance,
@@ -1318,6 +1321,7 @@ impl Default for Config {
             start_with_os: false,
             default_zoom: 100,
             site_databases: true,
+            agent_control: false,
             appearance: Appearance::default(),
             new_tab: NewTabPrefs::default(),
             performance: Performance::default(),
@@ -1366,6 +1370,7 @@ impl Config {
             smart_screen: self.privacy.smart_screen,
             capture_videos: self.performance.capture_videos,
             share_sites: self.performance.share_sites,
+            agent_control: self.agent_control,
         }
     }
 

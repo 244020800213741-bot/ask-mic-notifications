@@ -160,6 +160,8 @@ pub enum Shortcut {
     MuteTab,
     SleepTab,
     CapturePage,
+    /// The engine's developer tools for the page.
+    OpenDevtools,
     OpenStats,
     OpenPasswords,
     OpenTimeMachine,

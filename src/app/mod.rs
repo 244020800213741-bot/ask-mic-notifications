@@ -1713,6 +1713,17 @@ impl Browser {
     }
 
     /// Native hooks for a website tab: engine signals become events.
+    /// While an agent may drive the browser, the pages say so: an orange frame, a label and an orange
+    /// pointer. shortcut: the pointer follows every mouse move, the person's too, because the events
+    /// of the debugging protocol can't be told apart from them in the page.
+    fn agent_mark(&self) -> String {
+        if !self.engine_switches.agent_control {
+            return String::new();
+        }
+        let label = serde_json::Value::from(i18n::t(&self.config.language, "agent.controlled"));
+        AGENT_MARK.replace("{label}", &label.to_string())
+    }
+
     fn tab_hooks(&self, owner: &Owner) -> TabHooks {
         let proxy = self.proxy.clone();
         let window = self.views.window_id();
@@ -1775,7 +1786,8 @@ impl Browser {
         };
         let (privacy_script, video_script) = if ViewKind::for_url(url) == ViewKind::Web {
             (
-                privacy::build_protection_script(&self.config.privacy, host.as_deref(), self.session_seed),
+                privacy::build_protection_script(&self.config.privacy, host.as_deref(), self.session_seed)
+                    + &self.agent_mark(),
                 video_ads::script(self.video_mark, &self.config.adblock, &self.config.privacy.paused_sites),
             )
         } else {
@@ -2754,6 +2766,11 @@ impl Browser {
             Shortcut::MuteTab => self.active_tab_action(TabAction::ToggleMute),
             Shortcut::SleepTab => self.active_tab_action(TabAction::Sleep),
             Shortcut::CapturePage => self.capture_page(),
+            Shortcut::OpenDevtools => {
+                if let Some(id) = active {
+                    self.views.open_devtools(id);
+                }
+            }
             Shortcut::CloseWindow => self.views.close_window(),
             Shortcut::Escape => {
                 if self.views.overlay_visible() {
@@ -6652,3 +6669,6 @@ mod tests {
         assert!(!should_suppress_download_error(None, "ERR_CONNECTION_ABORTED", t0));
     }
 }
+
+/// The marks of [`Browser::agent_mark`], drawn in the top frame only, outside the page's own tree.
+const AGENT_MARK: &str = r##"try{if(window.top===window){var mark=function(){if(document.getElementById("gunwale-agent"))return;var host=document.createElement("div");host.id="gunwale-agent";var root=host.attachShadow({mode:"closed"});root.innerHTML='<style>*{pointer-events:none}.frame{position:fixed;inset:0;border:3px solid #ff7a1a;z-index:2147483647}.label{position:fixed;top:6px;left:50%;transform:translateX(-50%);background:#ff7a1a;color:#fff;font:600 12px system-ui,sans-serif;padding:4px 10px;border-radius:999px;z-index:2147483647}.pointer{position:fixed;left:0;top:0;width:22px;height:22px;z-index:2147483647;transition:transform .08s linear;display:none}</style><div class="frame"></div><div class="label"></div><svg class="pointer" viewBox="0 0 24 24"><path d="M3 2l7 19 2.5-7.5L20 11z" fill="#ff7a1a" stroke="#fff" stroke-width="1.5"/></svg>';root.querySelector(".label").textContent={label};var p=root.querySelector(".pointer");addEventListener("mousemove",function(e){p.style.display="block";p.style.transform="translate("+(e.clientX-3)+"px,"+(e.clientY-2)+"px)";},{capture:true,passive:true});(document.body||document.documentElement).appendChild(host);};if(document.readyState==="loading")addEventListener("DOMContentLoaded",mark);else mark();}}catch(_){}"##;
