@@ -508,6 +508,8 @@
       "blockBeaconsHint": "Impede que as páginas informem quais links você abre.",
       "clipboardGuard": "Negar pedidos de permissão e leitura da área de transferência",
       "clipboardGuardHint": "Localização, câmera, microfone e notificações são negados sem perguntar.",
+      "askMicNotifications": "Ainda perguntar pelo microfone e notificações",
+      "askMicNotificationsHint": "Com a proteção ativa, os sites ainda podem pedir o microfone ou enviar notificações. Janelas privadas nunca perguntam.",
       "networkGroup": "Conexões e rastreamento",
       "httpsOnly": "Usar só conexões criptografadas (HTTPS)",
       "httpsOnlyHint": "Avisa antes de abrir um site sem criptografia. Sua rede local não é afetada.",

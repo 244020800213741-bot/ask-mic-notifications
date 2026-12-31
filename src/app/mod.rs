@@ -811,6 +811,7 @@ fn request_policy(p: &PrivacySettings) -> PrivacyRequestPolicy {
         dnt: p.do_not_track,
         strict_referrer: p.strict_referrer,
         clipboard_permissions_guard: p.clipboard_permissions_guard,
+        ask_mic_notifications: p.ask_mic_notifications,
         block_beacon_ping: p.block_beacon_ping,
     }
 }

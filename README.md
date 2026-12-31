@@ -1,3 +1,42 @@
+# ask-mic-notifications (fork de Gunwale)
+
+Fork de [Hansolox80/gunwale](https://github.com/Hansolox80/gunwale) que deja que los sitios **pidan el micrófono y enviar notificaciones** aunque el bloqueo de permisos esté activado.
+
+## El problema
+
+Gunwale ya dejaba pedir micrófono y notificaciones en el perfil **Estándar**. Pero en el perfil **Estricto** y en las **ventanas privadas**, la opción `clipboardPermissionsGuard` rechazaba **todos** los permisos sin preguntar. Además, un script hacía que las páginas vieran siempre `Notification.permission` como `"denied"`. Así, las llamadas, las reuniones y los avisos de las webs no funcionaban.
+
+## Qué cambia
+
+1. **El modo Estricto ahora pregunta** por el micrófono y las notificaciones en vez de rechazarlos. La cámara, la ubicación y la lectura del portapapeles siguen bloqueadas.
+2. **Interruptor nuevo** en *Ajustes → Privacidad*: **"Still ask for the microphone and notifications"** (en, fr, pt-BR y ru). En la configuración se llama `privacy.askMicNotifications`. Viene encendido en Estándar y en Estricto, y apagado en las ventanas privadas, que siguen rechazándolo todo. Se incluye al exportar e importar la configuración.
+
+## Cómo funciona en cada sistema
+
+| Sistema | Micrófono | Notificaciones |
+|---|---|---|
+| Windows (WebView2) | aviso del motor | aviso del motor |
+| Linux (WebKitGTK) | aviso del navegador, guardado por sitio | aviso del navegador, guardado por sitio |
+| macOS (WKWebView) | aviso del sistema | no disponible: WKWebView no da notificaciones a las páginas |
+
+## Archivos tocados
+
+- `src/privacy.rs`: campo `ask_mic_notifications`, valores de cada perfil, script de notificaciones aparte (`JS_DENY_NOTIFICATIONS`) que solo se añade si el interruptor está apagado, y tests.
+- `src/platform/mod.rs`, `src/app/mod.rs`: llevan el ajuste a los motores.
+- `src/platform/windows.rs`: con el bloqueo activo, `MICROPHONE` y `NOTIFICATIONS` pasan al aviso de WebView2.
+- `src/platform/linux.rs`: con el bloqueo activo, se pregunta por `permissions.microphone` y `permissions.notifications` en vez de rechazar.
+- `src/webview.rs`: en macOS, el micrófono responde `Default`, así el sistema pregunta. El test lo cubre.
+- `src/import_preview.rs`: el ajuste aparece al importar la configuración.
+- `ui/pages/settings.html`, `ui/locales/*.json`: el interruptor y sus textos.
+
+## Estado
+
+- En Windows compila y pasan todos los tests (`cargo test`).
+- En Linux y macOS **no se compiló**: no se puede desde Windows. Usa la CI de GitHub para comprobarlo.
+- No se ha probado a mano en el navegador.
+
+---
+
 <p align="center">
   <img src="assets/icons/gunwale-128.png" width="88" height="88" alt="Gunwale" />
 </p>

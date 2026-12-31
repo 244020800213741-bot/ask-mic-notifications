@@ -66,6 +66,8 @@ pub struct PrivacySettings {
     pub block_hardware_sensors: bool,
     pub block_beacon_ping: bool,
     pub clipboard_permissions_guard: bool,
+    /// With the guard on, sites may still ask for the microphone and to send notifications.
+    pub ask_mic_notifications: bool,
     pub https_only: bool,
     pub strip_tracking_params: bool,
     pub strict_referrer: bool,
@@ -102,6 +104,7 @@ impl PrivacySettings {
             block_hardware_sensors: false,
             block_beacon_ping: true,
             clipboard_permissions_guard: false,
+            ask_mic_notifications: true,
             https_only: false,
             strip_tracking_params: true,
             strict_referrer: true,
@@ -127,6 +130,7 @@ impl PrivacySettings {
             block_hardware_sensors: true,
             block_beacon_ping: true,
             clipboard_permissions_guard: true,
+            ask_mic_notifications: true,
             https_only: true,
             strip_tracking_params: true,
             strict_referrer: true,
@@ -155,6 +159,7 @@ impl PrivacySettings {
             block_hardware_sensors: true,
             block_beacon_ping: true,
             clipboard_permissions_guard: true,
+            ask_mic_notifications: false,
             https_only: true,
             strip_tracking_params: true,
             strict_referrer: true,
@@ -645,6 +650,9 @@ function noiseBit(n){{return prng(n)<0.5?-1:1;}}"
 
     if clipboard_guard {
         body.push_str(JS_CLIPBOARD_PERMISSIONS);
+        if !settings.ask_mic_notifications {
+            body.push_str(JS_DENY_NOTIFICATIONS);
+        }
     }
 
     if gpc {
@@ -686,7 +694,9 @@ const JS_BLOCK_SENSORS: &str = r#"try{var rejectSensor=function(){try{return Pro
 
 const JS_BLOCK_BEACON_PING: &str = r#"try{var stripPing=function(ev){try{var t=ev&&ev.target;var el=t&&typeof t.closest==="function"?t.closest("a[ping],area[ping]"):null;if(el)el.removeAttribute("ping");}catch(_){}};if(typeof document!=="undefined"&&typeof document.addEventListener==="function"){document.addEventListener("click",stripPing,true);document.addEventListener("auxclick",stripPing,true);}if(typeof Navigator!=="undefined"&&Navigator.prototype&&typeof Navigator.prototype.sendBeacon==="function"){var origBeacon=Navigator.prototype.sendBeacon;var trackerRe=/(?:google-analytics\.com|googletagmanager\.com|doubleclick\.net|googlesyndication\.com|facebook\.com\/tr|connect\.facebook\.net|hotjar\.com|mixpanel\.com|segment\.(?:io|com)|amplitude\.com|sentry\.io|clarity\.ms|scorecardresearch\.com|quantserve\.com|fullstory\.com|heapanalytics\.com|newrelic\.com|nr-data\.net|datadoghq\.com|bugsnag\.com|branch\.io|appsflyer\.com|adjust\.com|taboola\.com|outbrain\.com|criteo\.(?:com|net)|adnxs\.com|pubmatic\.com|rubiconproject\.com|openx\.net|analytics\.tiktok\.com|px\.ads\.linkedin\.com|bat\.bing\.com|mc\.yandex\.ru|\/(?:beacon|collect|telemetry|pixel|track|analytics|ping|log_event)(?:[/?#]|$))/i;Navigator.prototype.sendBeacon=function(url){try{var abs=new URL(String(url),location.href).href;if(trackerRe.test(abs))return true;}catch(_){}return origBeacon.apply(this,arguments);};}}catch(_){}"#;
 
-const JS_CLIPBOARD_PERMISSIONS: &str = r#"try{var lastGesture=0;var markGesture=function(e){if(e&&e.isTrusted)lastGesture=Date.now();};if(typeof window!=="undefined"&&typeof window.addEventListener==="function"){["pointerdown","mousedown","keydown","click","paste"].forEach(function(ev){try{window.addEventListener(ev,markGesture,true);}catch(_){}});}var hasGesture=function(){if(Date.now()-lastGesture<2000)return true;try{if(navigator.userActivation&&navigator.userActivation.isActive)return true;}catch(_){}return false;};var denyClip=function(){try{return Promise.reject(new DOMException("Clipboard read blocked","NotAllowedError"));}catch(_){return Promise.reject(new Error("Clipboard read blocked"));}};var wrapClip=function(obj){if(!obj)return;["read","readText"].forEach(function(m){if(typeof obj[m]!=="function")return;var orig=obj[m];obj[m]=function(){if(!hasGesture())return denyClip();return orig.apply(this,arguments);};});};if(typeof Clipboard!=="undefined"&&Clipboard.prototype)wrapClip(Clipboard.prototype);else if(typeof navigator!=="undefined"&&navigator.clipboard)wrapClip(navigator.clipboard);var denyGeo=function(errCb){if(typeof errCb==="function"){setTimeout(function(){try{errCb({code:1,PERMISSION_DENIED:1,POSITION_UNAVAILABLE:2,TIMEOUT:3,message:"Geolocation blocked"});}catch(_){}},0);}};var wrapGeo=function(obj){if(!obj)return;if(typeof obj.getCurrentPosition==="function"){obj.getCurrentPosition=function(_ok,err){denyGeo(err);};}if(typeof obj.watchPosition==="function"){obj.watchPosition=function(_ok,err){denyGeo(err);return 0;};}};if(typeof Geolocation!=="undefined"&&Geolocation.prototype)wrapGeo(Geolocation.prototype);else if(typeof navigator!=="undefined"&&navigator.geolocation)wrapGeo(navigator.geolocation);if(typeof Notification!=="undefined"){try{Notification.requestPermission=function(cb){if(typeof cb==="function"){try{cb("denied");}catch(_){}}return Promise.resolve("denied");};}catch(_){}try{Object.defineProperty(Notification,"permission",{get:function(){return "denied";},configurable:true});}catch(_){}}}catch(_){}"#;
+const JS_CLIPBOARD_PERMISSIONS: &str = r#"try{var lastGesture=0;var markGesture=function(e){if(e&&e.isTrusted)lastGesture=Date.now();};if(typeof window!=="undefined"&&typeof window.addEventListener==="function"){["pointerdown","mousedown","keydown","click","paste"].forEach(function(ev){try{window.addEventListener(ev,markGesture,true);}catch(_){}});}var hasGesture=function(){if(Date.now()-lastGesture<2000)return true;try{if(navigator.userActivation&&navigator.userActivation.isActive)return true;}catch(_){}return false;};var denyClip=function(){try{return Promise.reject(new DOMException("Clipboard read blocked","NotAllowedError"));}catch(_){return Promise.reject(new Error("Clipboard read blocked"));}};var wrapClip=function(obj){if(!obj)return;["read","readText"].forEach(function(m){if(typeof obj[m]!=="function")return;var orig=obj[m];obj[m]=function(){if(!hasGesture())return denyClip();return orig.apply(this,arguments);};});};if(typeof Clipboard!=="undefined"&&Clipboard.prototype)wrapClip(Clipboard.prototype);else if(typeof navigator!=="undefined"&&navigator.clipboard)wrapClip(navigator.clipboard);var denyGeo=function(errCb){if(typeof errCb==="function"){setTimeout(function(){try{errCb({code:1,PERMISSION_DENIED:1,POSITION_UNAVAILABLE:2,TIMEOUT:3,message:"Geolocation blocked"});}catch(_){}},0);}};var wrapGeo=function(obj){if(!obj)return;if(typeof obj.getCurrentPosition==="function"){obj.getCurrentPosition=function(_ok,err){denyGeo(err);};}if(typeof obj.watchPosition==="function"){obj.watchPosition=function(_ok,err){denyGeo(err);return 0;};}};if(typeof Geolocation!=="undefined"&&Geolocation.prototype)wrapGeo(Geolocation.prototype);else if(typeof navigator!=="undefined"&&navigator.geolocation)wrapGeo(navigator.geolocation);}catch(_){}"#;
+
+const JS_DENY_NOTIFICATIONS: &str = r#"try{if(typeof Notification!=="undefined"){try{Notification.requestPermission=function(cb){if(typeof cb==="function"){try{cb("denied");}catch(_){}}return Promise.resolve("denied");};}catch(_){}try{Object.defineProperty(Notification,"permission",{get:function(){return "denied";},configurable:true});}catch(_){}}}catch(_){}"#;
 
 const JS_GPC: &str = r#"try{defNav("globalPrivacyControl",true);}catch(_){}"#;
 
@@ -711,6 +721,7 @@ mod tests {
             block_hardware_sensors: false,
             block_beacon_ping: false,
             clipboard_permissions_guard: false,
+            ask_mic_notifications: false,
             https_only: false,
             strip_tracking_params: false,
             strict_referrer: false,
@@ -926,6 +937,7 @@ mod tests {
         assert!(strict_cfg.block_webgpu);
         assert!(strict_cfg.https_only);
         assert!(strict_cfg.clipboard_permissions_guard);
+        assert!(strict_cfg.ask_mic_notifications, "mic and notifications still ask");
         assert!(strict_cfg.do_not_track);
         assert!(strict_cfg.webrtc_relay_only);
 
@@ -935,6 +947,7 @@ mod tests {
         assert!(priv_cfg.resist_fingerprinting);
         assert!(priv_cfg.https_only);
         assert!(priv_cfg.clipboard_permissions_guard);
+        assert!(!priv_cfg.ask_mic_notifications);
         assert!(priv_cfg.block_hardware_sensors);
         assert!(priv_cfg.do_not_track);
         assert!(priv_cfg.webrtc_relay_only);

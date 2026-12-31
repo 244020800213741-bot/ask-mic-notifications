@@ -11,7 +11,7 @@ use crate::userscripts::UserScriptRule;
 use crate::{customization, migration, tabs};
 
 /// Settings that protect while they are on, by their names in the file. The page has a switch for each.
-const PROTECTIONS: [&str; 25] = [
+const PROTECTIONS: [&str; 26] = [
     "privacy.resistFingerprinting",
     "privacy.blockWebgl",
     "privacy.blockWebgpu",
@@ -20,6 +20,7 @@ const PROTECTIONS: [&str; 25] = [
     "privacy.blockHardwareSensors",
     "privacy.blockBeaconPing",
     "privacy.clipboardPermissionsGuard",
+    "privacy.askMicNotifications",
     "privacy.httpsOnly",
     "privacy.stripTrackingParams",
     "privacy.strictReferrer",

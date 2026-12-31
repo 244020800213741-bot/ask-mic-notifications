@@ -432,6 +432,7 @@ pub struct PrivacyRequestPolicy {
     pub dnt: bool,
     pub strict_referrer: bool,
     pub clipboard_permissions_guard: bool,
+    pub ask_mic_notifications: bool,
     pub block_beacon_ping: bool,
 }
 

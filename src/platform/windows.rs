@@ -2843,6 +2843,12 @@ fn attach(
                         }
                         return Ok(());
                     }
+                    // The engine's own prompt asks the person, as with the guard off.
+                    if (privacy_policy)().ask_mic_notifications
+                        && matches!(kind, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE | COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS)
+                    {
+                        return Ok(());
+                    }
                     if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
                         let _ = args3.SetSavesInProfile(false);
                     }

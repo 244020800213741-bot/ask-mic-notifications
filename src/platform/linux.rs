@@ -2009,7 +2009,10 @@ fn guard_permissions(wv: &webkit2gtk::WebView, hooks: &TabHooks, answers: &Permi
     wv.connect_permission_request(move |wv, request| {
         // The engine decides the rest: the pointer lock of games works, the others are refused.
         let Some(question) = permission_question(request) else { return false };
-        if (policy)().clipboard_permissions_guard {
+        let policy = (policy)();
+        let may_ask = policy.ask_mic_notifications
+            && matches!(question, "permissions.microphone" | "permissions.notifications");
+        if policy.clipboard_permissions_guard && !may_ask {
             request.deny();
         } else {
             ask_permission(wv, request, question, &text, &answers);

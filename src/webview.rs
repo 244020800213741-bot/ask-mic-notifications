@@ -301,6 +301,7 @@ pub struct Views {
     downloads: DownloadHooks,
     /// Whether this window refuses permission requests; the open pages read it too.
     refuse_permissions: Arc<AtomicBool>,
+    ask_microphone: Arc<AtomicBool>,
     /// Until when new pages say that they are used (Unix milliseconds).
     used_until: u64,
     /// When to give back the memory that a view (or the start of the window) left behind.
@@ -668,6 +669,7 @@ impl Views {
             time_machine,
             downloads,
             refuse_permissions: Arc::new(AtomicBool::new(true)),
+            ask_microphone: Arc::new(AtomicBool::new(false)),
             used_until: 0,
             tidy_at: Some(Instant::now() + TIDY_AFTER_START),
             chrome_bounds: Cell::default(),
@@ -766,6 +768,7 @@ impl Views {
     /// Follow the privacy settings from now on, also in the pages that are open.
     pub fn set_privacy_policy(&self, policy: PrivacyRequestPolicy) {
         self.refuse_permissions.store(policy.clipboard_permissions_guard, Ordering::Relaxed);
+        self.ask_microphone.store(policy.ask_mic_notifications, Ordering::Relaxed);
         self.engine.set_privacy_policy(policy);
     }
 
@@ -994,7 +997,7 @@ impl Views {
                     });
                 }
                 if !platform::NATIVE_PERMISSIONS {
-                    builder = builder.with_permission_handler(permission_answer(self.refuse_permissions.clone()));
+                    builder = builder.with_permission_handler(permission_answer(self.refuse_permissions.clone(), self.ask_microphone.clone()));
                 }
                 if !platform::NATIVE_DOWNLOADS {
                     builder = with_portable_downloads(builder, &self.downloads, hooks.signal.clone());
@@ -1759,9 +1762,13 @@ fn with_protocol<'a>(
 
 /// Answer to a page that asks for a permission, for the engines that leave it
 /// to wry (macOS). `Default` lets the system ask the person, site by site.
-fn permission_answer(refuse: Arc<AtomicBool>) -> impl Fn(PermissionKind) -> PermissionResponse + Send + Sync {
-    move |_| {
-        if refuse.load(Ordering::Relaxed) { PermissionResponse::Deny } else { PermissionResponse::Default }
+fn permission_answer(
+    refuse: Arc<AtomicBool>,
+    ask_microphone: Arc<AtomicBool>,
+) -> impl Fn(PermissionKind) -> PermissionResponse + Send + Sync {
+    move |kind| {
+        let may_ask = kind == PermissionKind::Microphone && ask_microphone.load(Ordering::Relaxed);
+        if refuse.load(Ordering::Relaxed) && !may_ask { PermissionResponse::Deny } else { PermissionResponse::Default }
     }
 }
 
@@ -1878,9 +1885,14 @@ mod tests {
     #[test]
     fn permission_requests_follow_the_setting() {
         let refuse = Arc::new(AtomicBool::new(true));
-        let answer = permission_answer(refuse.clone());
+        let ask = Arc::new(AtomicBool::new(false));
+        let answer = permission_answer(refuse.clone(), ask.clone());
         assert_eq!(answer(PermissionKind::Camera), PermissionResponse::Deny);
         assert_eq!(answer(PermissionKind::Microphone), PermissionResponse::Deny);
+        // With the guard on, the microphone may still ask; the camera stays refused.
+        ask.store(true, Ordering::Relaxed);
+        assert_eq!(answer(PermissionKind::Microphone), PermissionResponse::Default);
+        assert_eq!(answer(PermissionKind::Camera), PermissionResponse::Deny);
         // The handler of an open page sees the change, and never grants by itself.
         refuse.store(false, Ordering::Relaxed);
         assert_eq!(answer(PermissionKind::Camera), PermissionResponse::Default);

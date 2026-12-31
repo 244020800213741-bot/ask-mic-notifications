@@ -508,6 +508,8 @@
       "blockBeaconsHint": "Stops pages from reporting which links you open.",
       "clipboardGuard": "Deny permission requests and clipboard reading",
       "clipboardGuardHint": "Location, camera, microphone and notifications are denied without asking.",
+      "askMicNotifications": "Still ask for the microphone and notifications",
+      "askMicNotificationsHint": "With the guard on, sites may still ask to use the microphone or to send notifications. Private windows never ask.",
       "networkGroup": "Connections and tracking",
       "httpsOnly": "Only use encrypted connections (HTTPS)",
       "httpsOnlyHint": "Warns you before opening a site that isn't encrypted. Your local network is not affected.",
