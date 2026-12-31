@@ -251,6 +251,8 @@ impl PrivacySettings {
             entry.allow_fingerprinting |= ex.allow_fingerprinting;
             entry.allow_webgl |= ex.allow_webgl;
             entry.allow_http |= ex.allow_http;
+            entry.allow_microphone |= ex.allow_microphone;
+            entry.allow_notifications |= ex.allow_notifications;
         }
 
         let raw_paused = std::mem::take(&mut self.paused_sites);
@@ -939,6 +941,9 @@ mod tests {
         assert!(!denies(&s, "dolly.example"));
         assert!(denies(&s, "other.example"));
         assert!(!SiteException { allow_microphone: true, ..Default::default() }.is_empty());
+        // Saving the settings keeps them.
+        s.sanitize();
+        assert!(s.exception_for("dolly.example").allow_notifications);
     }
 
     #[test]
