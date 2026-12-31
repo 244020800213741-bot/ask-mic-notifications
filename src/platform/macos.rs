@@ -1292,6 +1292,9 @@ impl Engine {
     /// WKWebView has no API to change the headers of the requests a page makes.
     pub fn set_privacy_policy(&self, _policy: PrivacyRequestPolicy) {}
 
+    /// shortcut: wry's permission handler doesn't say which site asks, so macOS keeps asking.
+    pub fn set_site_permissions(&self, _origin: &str, _microphone: Option<bool>, _notifications: Option<bool>) {}
+
     pub fn refresh_filters(&self) {
         let wanted = {
             let mut state = self.filter.borrow_mut();

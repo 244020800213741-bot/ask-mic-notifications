@@ -702,6 +702,8 @@ impl Browser {
                         "allowFingerprinting": ex.allow_fingerprinting,
                         "allowWebgl": ex.allow_webgl,
                         "allowHttp": ex.allow_http,
+                        "allowMicrophone": ex.allow_microphone,
+                        "allowNotifications": ex.allow_notifications,
                     },
                 })
             }
@@ -1031,6 +1033,39 @@ impl Browser {
         } else {
             self.reload();
         }
+        self.overlay.refresh_pending = true;
+    }
+
+    /// The shield's switches for the microphone and notifications of the active site: saved, told to the
+    /// engine (so that the page sees them granted at once) and the page reloaded.
+    pub(super) fn set_site_permissions(&mut self, microphone: Option<bool>, notifications: Option<bool>) {
+        let Some(id) = self.tabs.active_id() else { return };
+        let Some(url) = self.tabs.get(id).map(|t| t.url.clone()) else { return };
+        let Some(host) = AdBlocker::site_key(&url) else { return };
+        let mut next = self.config.clone();
+        let mut ex = next.privacy.exception_for(&host);
+        if let Some(v) = microphone {
+            ex.allow_microphone = v;
+        }
+        if let Some(v) = notifications {
+            ex.allow_notifications = v;
+        }
+        next.privacy.set_site_exception(&host, ex);
+        self.apply_config(next);
+        if let Ok(page) = url::Url::parse(&url) {
+            let origin = page.origin().ascii_serialization();
+            self.views.set_site_permissions(&origin, microphone, notifications);
+            // `www.` and the bare name are one site here, two origins for the engine.
+            let other = match page.host_str() {
+                Some(h) if h.starts_with("www.") => origin.replacen("://www.", "://", 1),
+                Some(_) => origin.replacen("://", "://www.", 1),
+                None => String::new(),
+            };
+            if !other.is_empty() {
+                self.views.set_site_permissions(&other, microphone, notifications);
+            }
+        }
+        self.reload();
         self.overlay.refresh_pending = true;
     }
 

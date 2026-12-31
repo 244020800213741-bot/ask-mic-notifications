@@ -1144,6 +1144,8 @@
     "shieldAllowFingerprint": "Device fingerprinting",
     "shieldAllowWebgl": "WebGL graphics",
     "shieldAllowHttp": "Connections without HTTPS",
+    "shieldAllowMicrophone": "Microphone, without asking",
+    "shieldAllowNotifications": "Notifications, without asking",
     "shieldActiveProtections": "Also active here: {list}.",
     "shieldTagFingerprint": "fingerprint protection",
     "shieldTagWebgl": "WebGL blocking",

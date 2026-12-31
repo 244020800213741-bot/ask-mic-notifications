@@ -11,6 +11,21 @@ Gunwale ya dejaba pedir micrófono y notificaciones en el perfil **Estándar**. 
 1. **El modo Estricto ahora pregunta** por el micrófono y las notificaciones en vez de rechazarlos. La cámara, la ubicación y la lectura del portapapeles siguen bloqueadas.
 2. **Interruptor nuevo** en *Ajustes → Privacidad*: **"Still ask for the microphone and notifications"** (en, fr, pt-BR y ru). En la configuración se llama `privacy.askMicNotifications`. Viene encendido en Estándar y en Estricto, y apagado en las ventanas privadas, que siguen rechazándolo todo. Se incluye al exportar e importar la configuración.
 
+## Permisos a mano para cada sitio
+
+En el **escudo** de la barra de direcciones, bajo el grupo de privacidad, hay dos interruptores para el sitio abierto:
+
+- **Micrófono, sin preguntar**
+- **Notificaciones, sin preguntar**
+
+Al encenderlos, el permiso se guarda en las excepciones del sitio (`privacy.siteExceptions[host].allowMicrophone` y `allowNotifications`) y la página se recarga.
+
+- **Windows:** también se guarda en el perfil de WebView2 (`SetPermissionState`), para `www.` y sin `www.`. Así la página ve `Notification.permission === "granted"` aunque nunca lo haya pedido.
+- **Linux:** se concede cuando la página lo pide.
+- **macOS:** todavía no, porque wry no dice qué sitio pide el permiso.
+
+Al apagarlos, el permiso vuelve a "preguntar".
+
 ## Cómo funciona en cada sistema
 
 | Sistema | Micrófono | Notificaciones |

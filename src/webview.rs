@@ -1512,6 +1512,11 @@ impl Views {
         }
     }
 
+    /// Give or take back the microphone and notifications of `origin` (`None`: unchanged).
+    pub fn set_site_permissions(&self, origin: &str, microphone: Option<bool>, notifications: Option<bool>) {
+        self.engine.set_site_permissions(origin, microphone, notifications);
+    }
+
     /// Clear what the engine keeps. `done` may run on any thread.
     pub fn clear_data(&self, kinds: ClearKinds, done: Box<dyn FnOnce(bool) + Send>) {
         self.engine.clear_data(&self.chrome, kinds, done);

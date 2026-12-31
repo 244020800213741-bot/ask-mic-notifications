@@ -1144,6 +1144,8 @@
     "shieldAllowFingerprint": "Цифровой отпечаток устройства",
     "shieldAllowWebgl": "Графика WebGL",
     "shieldAllowHttp": "Соединения без HTTPS",
+    "shieldAllowMicrophone": "Микрофон без вопросов",
+    "shieldAllowNotifications": "Уведомления без вопросов",
     "shieldActiveProtections": "Здесь также действуют: {list}.",
     "shieldTagFingerprint": "защита от цифровых отпечатков",
     "shieldTagWebgl": "блокировка WebGL",

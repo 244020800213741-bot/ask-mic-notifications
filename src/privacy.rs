@@ -39,12 +39,21 @@ pub struct SiteException {
     pub allow_fingerprinting: bool,
     pub allow_webgl: bool,
     pub allow_http: bool,
+    /// Given by hand: the site gets the microphone without asking, whatever the guard says.
+    pub allow_microphone: bool,
+    /// Given by hand: the site may send notifications without asking.
+    pub allow_notifications: bool,
 }
 
 impl SiteException {
     /// True when no override is set (entry can be pruned from config).
     pub fn is_empty(&self) -> bool {
-        !self.pause_adblock && !self.allow_fingerprinting && !self.allow_webgl && !self.allow_http
+        !self.pause_adblock
+            && !self.allow_fingerprinting
+            && !self.allow_webgl
+            && !self.allow_http
+            && !self.allow_microphone
+            && !self.allow_notifications
     }
 }
 
@@ -400,6 +409,8 @@ fn lookup_exception(exceptions: &BTreeMap<String, SiteException>, normalized_hos
             merged.allow_fingerprinting |= ex.allow_fingerprinting;
             merged.allow_webgl |= ex.allow_webgl;
             merged.allow_http |= ex.allow_http;
+            merged.allow_microphone |= ex.allow_microphone;
+            merged.allow_notifications |= ex.allow_notifications;
         }
     }
     merged
@@ -650,7 +661,8 @@ function noiseBit(n){{return prng(n)<0.5?-1:1;}}"
 
     if clipboard_guard {
         body.push_str(JS_CLIPBOARD_PERMISSIONS);
-        if !settings.ask_mic_notifications {
+        let given = host.is_some_and(|h| settings.exception_for(h).allow_notifications);
+        if !settings.ask_mic_notifications && !given {
             body.push_str(JS_DENY_NOTIFICATIONS);
         }
     }
@@ -915,6 +927,18 @@ mod tests {
         capped.sanitize();
         assert_eq!(capped.paused_sites.len(), MAX_SITE_EXCEPTIONS);
         assert_eq!(capped.site_exceptions.len(), MAX_SITE_EXCEPTIONS);
+    }
+
+    #[test]
+    fn notifications_given_by_hand_are_not_hidden() {
+        let mut s = PrivacySettings::strict();
+        s.ask_mic_notifications = false;
+        let denies = |s: &PrivacySettings, h| build_protection_script(s, Some(h), 1).contains("Notification.requestPermission");
+        assert!(denies(&s, "dolly.example"));
+        s.set_site_exception("dolly.example", SiteException { allow_notifications: true, ..Default::default() });
+        assert!(!denies(&s, "dolly.example"));
+        assert!(denies(&s, "other.example"));
+        assert!(!SiteException { allow_microphone: true, ..Default::default() }.is_empty());
     }
 
     #[test]

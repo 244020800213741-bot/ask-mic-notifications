@@ -1522,6 +1522,9 @@ impl Engine {
         }
     }
 
+    /// Linux: the permission hook reads the shield's answer when the page asks.
+    pub fn set_site_permissions(&self, _origin: &str, _microphone: Option<bool>, _notifications: Option<bool>) {}
+
     /// No-op on Linux (window signals come from [`install_window_hooks`]).
     pub fn set_window_signal_handler(&self, _handler: Rc<dyn Fn(WindowEventSignal)>) {}
 
@@ -2006,9 +2009,21 @@ fn swipe_when_used(wv: &webkit2gtk::WebView) {
 
 fn guard_permissions(wv: &webkit2gtk::WebView, hooks: &TabHooks, answers: &PermissionAnswers) {
     let (policy, text, answers) = (Rc::clone(&hooks.privacy_policy), Rc::clone(&hooks.text), Rc::clone(answers));
+    let site_allows = Rc::clone(&hooks.site_allows);
     wv.connect_permission_request(move |wv, request| {
         // The engine decides the rest: the pointer lock of games works, the others are refused.
         let Some(question) = permission_question(request) else { return false };
+        let given = match question {
+            "permissions.microphone" => Some(crate::platform::SitePermission::Microphone),
+            "permissions.notifications" => Some(crate::platform::SitePermission::Notifications),
+            _ => None,
+        };
+        if let Some(what) = given
+            && wv.uri().is_some_and(|page| (site_allows)(&page, what))
+        {
+            request.allow();
+            return true;
+        }
         let policy = (policy)();
         let may_ask = policy.ask_mic_notifications
             && matches!(question, "permissions.microphone" | "permissions.notifications");

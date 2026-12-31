@@ -123,6 +123,7 @@ fn failure_hooks(told: Told, report: impl Fn(String) + 'static) -> TabHooks {
         filter_active: Rc::new(|_| false),
         opens_windows: Rc::new(|_| false),
         privacy_policy: Rc::new(PrivacyRequestPolicy::default),
+        site_allows: Rc::new(|_, _| false),
         text: Rc::new(str::to_string),
         security_warnings: false,
     }

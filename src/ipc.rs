@@ -610,6 +610,10 @@ pub enum IpcMessage {
         allow_webgl: Option<bool>,
         #[serde(default)]
         allow_http: Option<bool>,
+        #[serde(default)]
+        allow_microphone: Option<bool>,
+        #[serde(default)]
+        allow_notifications: Option<bool>,
     },
     /// Shield popover one-click button: pause protections on site & reload.
     ReloadWithoutProtections,

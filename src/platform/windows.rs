@@ -2203,6 +2203,30 @@ impl Engine {
     /// Every request asks for the policy in effect; nothing to send.
     pub fn set_privacy_policy(&self, _policy: PrivacyRequestPolicy) {}
 
+    /// Saved in the profile, so that the page finds them granted (`Notification.permission`) before it asks.
+    pub fn set_site_permissions(&self, origin: &str, microphone: Option<bool>, notifications: Option<bool>) {
+        // SAFETY: valid COM objects owned by the live chrome web view, on its thread.
+        let profile = self
+            .chrome
+            .cast::<ICoreWebView2_13>()
+            .and_then(|w| unsafe { w.Profile() })
+            .and_then(|p| p.cast::<ICoreWebView2Profile4>());
+        let Ok(profile) = profile else { return };
+        let site = HSTRING::from(origin);
+        for (kind, given) in [
+            (COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, microphone),
+            (COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, notifications),
+        ] {
+            let Some(given) = given else { continue };
+            let state = if given { COREWEBVIEW2_PERMISSION_STATE_ALLOW } else { COREWEBVIEW2_PERMISSION_STATE_DEFAULT };
+            let done = SetPermissionStateCompletedHandler::create(Box::new(|_| Ok(())));
+            // SAFETY: a live profile and a valid string, on the thread of the view.
+            if let Err(e) = unsafe { profile.SetPermissionState(kind, &site, state, &done) } {
+                tracing::warn!("the answer for {origin} could not be saved: {e}");
+            }
+        }
+    }
+
     /// The blocker decides per request; nothing to refresh.
     pub fn refresh_filters(&self) {}
 
@@ -2832,11 +2856,25 @@ fn attach(
         // when enabled, else let WebView2 ask (wry allows every clipboard read).
         {
             let privacy_policy = Rc::clone(&hooks.privacy_policy);
+            let site_allows = Rc::clone(&hooks.site_allows);
             webview.add_PermissionRequested(
                 &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
                     let Some(args) = args else { return Ok(()) };
                     let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
                     args.PermissionKind(&mut kind)?;
+                    let given = match kind {
+                        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE => Some(crate::platform::SitePermission::Microphone),
+                        COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => Some(crate::platform::SitePermission::Notifications),
+                        _ => None,
+                    };
+                    if let Some(what) = given {
+                        let mut uri = PWSTR::null();
+                        args.Uri(&mut uri)?;
+                        if (site_allows)(&take_pwstr(uri), what) {
+                            args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
+                            return Ok(());
+                        }
+                    }
                     if !(privacy_policy)().clipboard_permissions_guard {
                         if kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ {
                             args.SetState(COREWEBVIEW2_PERMISSION_STATE_DEFAULT)?;

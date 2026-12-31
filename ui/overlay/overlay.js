@@ -440,6 +440,8 @@
     allowFingerprinting: "overlay.shieldAllowFingerprint",
     allowWebgl: "overlay.shieldAllowWebgl",
     allowHttp: "overlay.shieldAllowHttp",
+    allowMicrophone: "overlay.shieldAllowMicrophone",
+    allowNotifications: "overlay.shieldAllowNotifications",
   };
 
   function shieldModel(content) {
@@ -456,6 +458,8 @@
       if (on[p[0]] && !except[p[1]]) m.active.push(MB.t(p[2]));
       if (m.host && p[1] && (on[p[0]] || except[p[1]])) m.fields.push(p[1]);
     });
+    // The microphone and notifications can always be given by hand.
+    if (m.host) m.fields.push("allowMicrophone", "allowNotifications");
     m.key = [m.state, m.host, m.fields.join()].join("|");
     return m;
   }

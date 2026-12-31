@@ -425,6 +425,13 @@ impl Default for WindowThemeColors {
 /// Background colour painted before any page content (matches `--bg-chrome`).
 pub const DARK_BACKGROUND: (u8, u8, u8, u8) = (13, 15, 18, 255);
 
+/// What the person may give a site by hand in the shield.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SitePermission {
+    Microphone,
+    Notifications,
+}
+
 /// Per-request privacy flags evaluated by native request/permission hooks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrivacyRequestPolicy {
@@ -585,6 +592,8 @@ pub struct TabHooks {
     pub opens_windows: Rc<dyn Fn(&str) -> bool>,
     /// Current live privacy request/permission policy.
     pub privacy_policy: Rc<dyn Fn() -> PrivacyRequestPolicy>,
+    /// Did the person give this page `(url, what)` by hand in the shield?
+    pub site_allows: Rc<dyn Fn(&str, SitePermission) -> bool>,
     /// Interface text by locale key, for native dialogs.
     pub text: Rc<dyn Fn(&str) -> String>,
     /// Windows: a SmartScreen warning can take the place of a page, and has to stay there.

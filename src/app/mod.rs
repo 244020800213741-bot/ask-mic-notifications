@@ -1722,6 +1722,7 @@ impl Browser {
         let let_go = Rc::clone(&self.adblock);
         let rules = Rc::clone(&self.adblock);
         let priv_ref = Rc::clone(&self.shared_privacy);
+        let given_ref = Rc::clone(&self.shared_privacy);
         TabHooks {
             loads: LoadSeq::default(),
             signal: Rc::new(move |signal| {
@@ -1732,6 +1733,14 @@ impl Browser {
             filter_active: Rc::new(move |page| !filter.is_inactive_on(page)),
             opens_windows: Rc::new(move |page| let_go.is_let_go(page)),
             privacy_policy: Rc::new(move || request_policy(&priv_ref.borrow())),
+            site_allows: Rc::new(move |page, what| {
+                let Some(host) = AdBlocker::site_key(page) else { return false };
+                let ex = given_ref.borrow().exception_for(&host);
+                match what {
+                    platform::SitePermission::Microphone => ex.allow_microphone,
+                    platform::SitePermission::Notifications => ex.allow_notifications,
+                }
+            }),
             text: self.views.text(),
             security_warnings: self.engine_switches.smart_screen,
         }
@@ -4265,8 +4274,18 @@ impl Browser {
             IpcMessage::Workspace { act, name } => self.on_workspace(act, &name),
             IpcMessage::WebApp { act, site, name } => self.on_web_app(act, &site, &name),
             IpcMessage::SetSitePaused { paused } => self.set_site_paused(paused),
-            IpcMessage::SetSiteException { pause_adblock, allow_fingerprinting, allow_webgl, allow_http } => {
+            IpcMessage::SetSiteException {
+                pause_adblock,
+                allow_fingerprinting,
+                allow_webgl,
+                allow_http,
+                allow_microphone,
+                allow_notifications,
+            } => {
                 self.set_site_exception(pause_adblock, allow_fingerprinting, allow_webgl, allow_http);
+                if allow_microphone.is_some() || allow_notifications.is_some() {
+                    self.set_site_permissions(allow_microphone, allow_notifications);
+                }
             }
             IpcMessage::ReloadWithoutProtections => self.reload_without_protections(),
             IpcMessage::OpenRefusedWindow => {
