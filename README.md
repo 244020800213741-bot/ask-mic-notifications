@@ -41,6 +41,16 @@ Límite: el botón abre el sitio con el navegador predeterminado y la página no
 
 **Web Push no funciona.** Los sitios que se suscriben a push (`PushManager.subscribe`) fallan con "push service error", porque WebView2 no tiene servicio de push. Esas webs tienen que mostrar sus avisos con `new Notification(...)` mientras la pestaña está abierta.
 
+## Notificaciones de ntfy (en lugar de Web Push)
+
+Como WebView2 no tiene Web Push, Gunwale puede **escuchar temas de [ntfy](https://ntfy.sh)** directamente (`src/ntfy.rs`). En *Ajustes → Privacidad → Notificaciones de ntfy*, pega la dirección de tu tema, una por línea: por ejemplo `https://ntfy.tu-servidor.org/tu-tema` o el enlace `ntfy://…` que te da Dolly.
+
+- Cada tema se lee por su flujo `…/tema/json`. Si se corta, se reconecta solo con pausas crecientes y pide solo lo que llegó desde el último mensaje (`?since=`).
+- Cada mensaje sale como aviso de Windows: título, texto, icono, imagen adjunta, servidor y botón **Abrir**, que abre el `click` del mensaje.
+- Se escucha una sola vez aunque haya varias ventanas abiertas.
+- Las direcciones son secretas: no se exportan ni se importan con la configuración.
+- Funciona mientras Gunwale está abierto. En Linux y macOS todavía solo se registra en el log.
+
 ## Herramientas de desarrollo (F12)
 
 `F12` y `Ctrl+Shift+I` abren las DevTools de la pestaña. Antes no hacían nada, porque Gunwale apaga los atajos del motor. El atajo se puede cambiar en *Ajustes → Atajos*.

@@ -112,6 +112,8 @@ mod windows_edge;
 #[cfg(target_os = "windows")]
 mod windows_toast;
 #[cfg(target_os = "windows")]
+pub use windows_toast::{WebNotification, show as show_notification};
+#[cfg(target_os = "windows")]
 pub use windows::*;
 #[cfg(target_os = "windows")]
 pub use windows_downloads::{

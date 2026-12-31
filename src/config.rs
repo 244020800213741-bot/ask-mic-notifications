@@ -1293,6 +1293,9 @@ pub struct Config {
     /// Windows: an agent (Playwright, a DevTools client) may drive the browser through a debugging port
     /// on this computer only. Read when the engine starts. Off: whoever can reach it reads every page.
     pub agent_control: bool,
+    /// ntfy topics (`https://server/topic`) whose messages show as notifications while the browser
+    /// runs. Secret addresses: they stay on this computer.
+    pub ntfy_topics: Vec<String>,
     pub appearance: Appearance,
     pub new_tab: NewTabPrefs,
     pub performance: Performance,
@@ -1322,6 +1325,7 @@ impl Default for Config {
             default_zoom: 100,
             site_databases: true,
             agent_control: false,
+            ntfy_topics: Vec::new(),
             appearance: Appearance::default(),
             new_tab: NewTabPrefs::default(),
             performance: Performance::default(),

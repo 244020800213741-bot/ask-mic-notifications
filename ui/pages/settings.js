@@ -1910,7 +1910,14 @@
       $("update-adblock-lists").disabled = !!lists.checking;
     }
 
+    // ntfy topics, one address per line.
+    $("ntfy-topics").addEventListener("change", function () {
+      config.ntfyTopics = this.value.split("\n").map(function (t) { return t.trim(); }).filter(Boolean);
+      save();
+    });
+
     function renderAllowedSites() {
+      if (document.activeElement !== $("ntfy-topics")) $("ntfy-topics").value = (config.ntfyTopics || []).join("\n");
       var list = $("paused-sites");
       list.textContent = "";
       config.privacy.pausedSites.forEach(function (host) {

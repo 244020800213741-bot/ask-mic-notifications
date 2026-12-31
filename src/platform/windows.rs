@@ -2874,6 +2874,7 @@ fn attach(
                         image: read(&|v| note.BodyImageUri(v)),
                         origin: read(&|v| args.SenderOrigin(v)),
                         open_label: text("toast.open"),
+                        open_url: String::new(),
                     };
                     args.SetHandled(true)?;
                     super::windows_toast::show(toast);

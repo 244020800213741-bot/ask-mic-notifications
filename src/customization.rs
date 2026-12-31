@@ -134,7 +134,7 @@ mod tests {
     fn every_setting_is_either_customization_or_stays_here() {
         let stay = [
             "version", "language", "homePage", "onboardingCompleted", "startupBehavior", "startupPages", "startWithOs",
-            "performance", "privacy", "adblock", "autofill", "downloads", "updates", "timeMachine", "siteDatabases", "agentControl",
+            "performance", "privacy", "adblock", "autofill", "downloads", "updates", "timeMachine", "siteDatabases", "agentControl", "ntfyTopics",
         ];
         let all = serde_json::to_value(Config::default()).unwrap();
         let known: BTreeSet<&str> = PARTS.into_iter().chain(stay).collect();

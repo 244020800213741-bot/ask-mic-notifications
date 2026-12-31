@@ -29,6 +29,7 @@ pub mod loads;
 pub mod memory;
 pub mod migration;
 pub mod navigation;
+pub mod ntfy;
 pub mod outside;
 pub mod owner_only;
 pub mod page_scripts;

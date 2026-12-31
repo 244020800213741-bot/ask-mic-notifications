@@ -1035,6 +1035,7 @@ impl Browser {
 
         // The engine runs already, with what it was started with.
         let switches = beside.map_or_else(|| config.engine_switches(), |b| b.engine_switches);
+        crate::ntfy::follow(&config.ntfy_topics, i18n::t(&config.language, "toast.open"));
         // A restart for an update shows the window as it was.
         let maximized = session.restart && session.maximized;
         let mut views = Views::new(
@@ -5666,6 +5667,7 @@ impl Browser {
             next.shortcuts = self.config.shortcuts.clone();
         }
         next.sanitize();
+        crate::ntfy::follow(&next.ntfy_topics, i18n::t(&next.language, "toast.open"));
         // While it follows the system it is told about every change.
         if next.appearance.follows_system() && !self.config.appearance.follows_system() {
             self.system_dark = platform::system_prefers_dark();

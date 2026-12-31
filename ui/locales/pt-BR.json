@@ -512,6 +512,8 @@
       "clipboardGuardHint": "Localização, câmera, microfone e notificações são negados sem perguntar.",
       "askMicNotifications": "Ainda perguntar pelo microfone e notificações",
       "askMicNotificationsHint": "Com a proteção ativa, os sites ainda podem pedir o microfone ou enviar notificações. Janelas privadas nunca perguntam.",
+      "ntfyTopics": "Notificações do ntfy",
+      "ntfyTopicsHint": "Endereços de tópicos do ntfy, um por linha (por exemplo o que o Dolly te dá). As mensagens aparecem como notificações enquanto o navegador estiver aberto.",
       "networkGroup": "Conexões e rastreamento",
       "httpsOnly": "Usar só conexões criptografadas (HTTPS)",
       "httpsOnlyHint": "Avisa antes de abrir um site sem criptografia. Sua rede local não é afetada.",

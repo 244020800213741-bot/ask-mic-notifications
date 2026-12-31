@@ -512,6 +512,8 @@
       "clipboardGuardHint": "La position, la caméra, le micro et les notifications sont refusés sans rien demander.",
       "askMicNotifications": "Demander quand même le micro et les notifications",
       "askMicNotificationsHint": "Même avec la protection, les sites peuvent demander le micro ou l’envoi de notifications. Les fenêtres privées ne demandent jamais.",
+      "ntfyTopics": "Notifications ntfy",
+      "ntfyTopicsHint": "Adresses de sujets ntfy, une par ligne (par exemple celle que Dolly vous donne). Leurs messages s’affichent en notifications tant que le navigateur est ouvert.",
       "networkGroup": "Connexions et suivi",
       "httpsOnly": "Utiliser uniquement des connexions chiffrées (HTTPS)",
       "httpsOnlyHint": "Vous avertit avant d’ouvrir un site non chiffré. Votre réseau local n’est pas concerné.",

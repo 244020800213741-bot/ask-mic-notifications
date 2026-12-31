@@ -65,6 +65,7 @@ pub fn read(text: &str, now: &Config, whole: bool) -> Option<Import> {
         config.start_with_os = now.start_with_os;
         // A file from someone else never opens the debugging port.
         config.agent_control = now.agent_control;
+        config.ntfy_topics = now.ntfy_topics.clone();
         config.onboarding_completed = now.onboarding_completed;
         config.adblock = now.adblock.accept_choices(&config.adblock);
         let chosen = std::mem::replace(&mut config.updates, now.updates.clone());
@@ -369,7 +370,7 @@ mod tests {
         // And no part of the settings is missing from the count, except what belongs to this computer.
         for part in all.as_object().unwrap().keys().map(String::as_str) {
             let counted = LOOK.contains(&part) || USE.contains(&part) || SAFETY.contains(&part);
-            assert!(counted || ["version", "startWithOs", "onboardingCompleted", "agentControl"].contains(&part), "{part}");
+            assert!(counted || ["version", "startWithOs", "onboardingCompleted", "agentControl", "ntfyTopics"].contains(&part), "{part}");
         }
         for part in ["privacy", "adblock", "updates"] {
             for (name, value) in all[part].as_object().unwrap() {

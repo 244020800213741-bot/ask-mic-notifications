@@ -23,6 +23,8 @@ pub struct WebNotification {
     pub icon: String,
     pub image: String,
     pub open_label: String,
+    /// What the button opens; the origin when empty.
+    pub open_url: String,
 }
 
 /// Shows it without holding up the page: the pictures are fetched on another thread first.
@@ -105,11 +107,12 @@ fn toast_xml(note: &WebNotification, icon: Option<&PathBuf>, image: Option<&Path
     xml.push_str("</binding></visual>");
     // shortcut: the button opens the site through the system, not in the tab that sent it; a COM
     // activator would bring that tab back and tell the page about the click.
-    if note.origin.starts_with("https://") || note.origin.starts_with("http://") {
+    let open = if note.open_url.is_empty() { &note.origin } else { &note.open_url };
+    if open.starts_with("https://") || open.starts_with("http://") {
         xml.push_str(&format!(
             r#"<actions><action content="{}" activationType="protocol" arguments="{}"/></actions>"#,
             escape(&note.open_label),
-            escape(&note.origin)
+            escape(open)
         ));
     }
     xml.push_str("</toast>");
@@ -129,6 +132,7 @@ mod tests {
             icon: String::new(),
             image: String::new(),
             open_label: "Abrir".into(),
+            open_url: String::new(),
         };
         let xml = toast_xml(&note, Some(&PathBuf::from(r"C:\t\i.png")), None);
         assert!(xml.contains("<text>Nuevo &lt;cotilleo&gt;</text><text>A &amp; B</text>"));
