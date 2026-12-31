@@ -1901,5 +1901,8 @@
   },
   "agent": {
     "controlled": "Controlled by an agent"
+  },
+  "toast": {
+    "open": "Open"
   }
 }

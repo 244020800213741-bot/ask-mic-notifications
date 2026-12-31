@@ -33,7 +33,7 @@ use webview2_com::{
     DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler, GetCookiesCompletedHandler,
     GetNonDefaultPermissionSettingsCompletedHandler, GetProcessExtendedInfosCompletedHandler, HistoryChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler,
+    NewWindowRequestedEventHandler, NotificationReceivedEventHandler,
     PermissionRequestedEventHandler, SetPermissionStateCompletedHandler, SourceChangedEventHandler,
     TrySuspendCompletedHandler,
     WebResourceRequestedEventHandler, WebResourceResponseReceivedEventHandler, WindowCloseRequestedEventHandler,
@@ -2854,6 +2854,37 @@ fn attach(
                 })),
                 &mut token,
             )?;
+        }
+
+        // Notifications of sites become Windows toasts instead of the engine's own little window.
+        if let Ok(w24) = webview.cast::<ICoreWebView2_24>() {
+            let text = Rc::clone(&hooks.text);
+            let shown = w24.add_NotificationReceived(
+                &NotificationReceivedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let note = args.Notification()?;
+                    let read = |get: &dyn Fn(*mut PWSTR) -> windows::core::Result<()>| {
+                        let mut value = PWSTR::null();
+                        get(&mut value).map(|()| take_pwstr(value)).unwrap_or_default()
+                    };
+                    let toast = super::windows_toast::WebNotification {
+                        title: read(&|v| note.Title(v)),
+                        body: read(&|v| note.Body(v)),
+                        icon: read(&|v| note.IconUri(v)),
+                        image: read(&|v| note.BodyImageUri(v)),
+                        origin: read(&|v| args.SenderOrigin(v)),
+                        open_label: text("toast.open"),
+                    };
+                    args.SetHandled(true)?;
+                    super::windows_toast::show(toast);
+                    let _ = note.ReportShown();
+                    Ok(())
+                })),
+                &mut token,
+            );
+            if let Err(e) = shown {
+                tracing::debug!("notifications stay with the engine: {e}");
+            }
         }
 
         // Permissions guard: silently deny invasive prompts and clipboard reads

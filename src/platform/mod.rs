@@ -110,6 +110,8 @@ mod windows_downloads;
 #[cfg(target_os = "windows")]
 mod windows_edge;
 #[cfg(target_os = "windows")]
+mod windows_toast;
+#[cfg(target_os = "windows")]
 pub use windows::*;
 #[cfg(target_os = "windows")]
 pub use windows_downloads::{
@@ -569,6 +571,8 @@ pub struct PendingDownload {
 
 /// `(url, page_url, type) -> block?` (also counts blocked requests). `None`: the rules are still
 /// being read, ask again with [`WaitFn`].
+/// `(page url, what)` -> given by hand in the shield.
+pub type SiteAllowsFn = Rc<dyn Fn(&str, SitePermission) -> bool>;
 pub type BlockFn = Rc<dyn Fn(&str, &str, ResourceType) -> Option<bool>>;
 /// Runs the callback on the UI thread once the blocker's rules are in memory.
 pub type WaitFn = Rc<dyn Fn(Box<dyn FnOnce()>)>;
@@ -598,7 +602,7 @@ pub struct TabHooks {
     /// Current live privacy request/permission policy.
     pub privacy_policy: Rc<dyn Fn() -> PrivacyRequestPolicy>,
     /// Did the person give this page `(url, what)` by hand in the shield?
-    pub site_allows: Rc<dyn Fn(&str, SitePermission) -> bool>,
+    pub site_allows: SiteAllowsFn,
     /// Interface text by locale key, for native dialogs.
     pub text: Rc<dyn Fn(&str) -> String>,
     /// Windows: a SmartScreen warning can take the place of a page, and has to stay there.

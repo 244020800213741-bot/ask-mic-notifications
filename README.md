@@ -26,6 +26,34 @@ Al encenderlos, el permiso se guarda en las excepciones del sitio (`privacy.site
 
 Al apagarlos, el permiso vuelve a "preguntar".
 
+## Notificaciones como avisos de Windows
+
+En Windows, las notificaciones de las webs (`new Notification(...)`) ya no salen en la ventanita de WebView2. Salen como aviso nativo de Windows (`src/platform/windows_toast.rs`):
+
+- el icono del sitio en un círculo, el título y el texto;
+- la imagen de la notificación debajo;
+- el nombre del sitio;
+- un botón **Abrir**.
+
+Windows añade la hora y el botón de cerrar. Las imágenes se descargan a `%TEMP%\gunwale-toasts`, porque los avisos de apps sin paquete solo muestran archivos locales. El nombre "Gunwale" se registra en `HKCU\Software\Classes\AppUserModelId\dev.gunwale.Browser`.
+
+Límite: el botón abre el sitio con el navegador predeterminado y la página no se entera del clic. Para eso haría falta un activador COM.
+
+**Web Push no funciona.** Los sitios que se suscriben a push (`PushManager.subscribe`) fallan con "push service error", porque WebView2 no tiene servicio de push. Esas webs tienen que mostrar sus avisos con `new Notification(...)` mientras la pestaña está abierta.
+
+## Herramientas de desarrollo (F12)
+
+`F12` y `Ctrl+Shift+I` abren las DevTools de la pestaña. Antes no hacían nada, porque Gunwale apaga los atajos del motor. El atajo se puede cambiar en *Ajustes → Atajos*.
+
+## Modo agente (controlar el navegador)
+
+En *Ajustes → Privacidad* (Windows) está **"Let an agent control the browser"**. Al reiniciar, abre el puerto de depuración (protocolo de DevTools) `127.0.0.1:9222`. Así un agente, Playwright (`chromium.connectOverCDP("http://127.0.0.1:9222")`) u otro cliente de DevTools puede manejar las pestañas.
+
+- Mientras está activo, cada página muestra un **marco naranja**, la etiqueta **"Controlled by an agent"** y un **puntero naranja**.
+- Viene **apagado**. Con el puerto abierto, cualquier programa de este PC puede leer tus páginas y cookies.
+- Nunca se activa al importar la configuración de otra persona.
+- Límite: el puntero naranja sigue todos los movimientos del ratón, también los tuyos. La página no distingue los eventos del agente.
+
 ## Cómo funciona en cada sistema
 
 | Sistema | Micrófono | Notificaciones |

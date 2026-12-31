@@ -6359,6 +6359,9 @@ fn page_cap(page: InternalPage) -> Option<Capability> {
     }
 }
 
+/// The marks of [`Browser::agent_mark`], drawn in the top frame only, outside the page's own tree.
+const AGENT_MARK: &str = r##"try{if(window.top===window){var mark=function(){if(document.getElementById("gunwale-agent"))return;var host=document.createElement("div");host.id="gunwale-agent";var root=host.attachShadow({mode:"closed"});root.innerHTML='<style>*{pointer-events:none}.frame{position:fixed;inset:0;border:3px solid #ff7a1a;z-index:2147483647}.label{position:fixed;top:6px;left:50%;transform:translateX(-50%);background:#ff7a1a;color:#fff;font:600 12px system-ui,sans-serif;padding:4px 10px;border-radius:999px;z-index:2147483647}.pointer{position:fixed;left:0;top:0;width:22px;height:22px;z-index:2147483647;transition:transform .08s linear;display:none}</style><div class="frame"></div><div class="label"></div><svg class="pointer" viewBox="0 0 24 24"><path d="M3 2l7 19 2.5-7.5L20 11z" fill="#ff7a1a" stroke="#fff" stroke-width="1.5"/></svg>';root.querySelector(".label").textContent={label};var p=root.querySelector(".pointer");addEventListener("mousemove",function(e){p.style.display="block";p.style.transform="translate("+(e.clientX-3)+"px,"+(e.clientY-2)+"px)";},{capture:true,passive:true});(document.body||document.documentElement).appendChild(host);};if(document.readyState==="loading")addEventListener("DOMContentLoaded",mark);else mark();}}catch(_){}"##;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6669,6 +6672,3 @@ mod tests {
         assert!(!should_suppress_download_error(None, "ERR_CONNECTION_ABORTED", t0));
     }
 }
-
-/// The marks of [`Browser::agent_mark`], drawn in the top frame only, outside the page's own tree.
-const AGENT_MARK: &str = r##"try{if(window.top===window){var mark=function(){if(document.getElementById("gunwale-agent"))return;var host=document.createElement("div");host.id="gunwale-agent";var root=host.attachShadow({mode:"closed"});root.innerHTML='<style>*{pointer-events:none}.frame{position:fixed;inset:0;border:3px solid #ff7a1a;z-index:2147483647}.label{position:fixed;top:6px;left:50%;transform:translateX(-50%);background:#ff7a1a;color:#fff;font:600 12px system-ui,sans-serif;padding:4px 10px;border-radius:999px;z-index:2147483647}.pointer{position:fixed;left:0;top:0;width:22px;height:22px;z-index:2147483647;transition:transform .08s linear;display:none}</style><div class="frame"></div><div class="label"></div><svg class="pointer" viewBox="0 0 24 24"><path d="M3 2l7 19 2.5-7.5L20 11z" fill="#ff7a1a" stroke="#fff" stroke-width="1.5"/></svg>';root.querySelector(".label").textContent={label};var p=root.querySelector(".pointer");addEventListener("mousemove",function(e){p.style.display="block";p.style.transform="translate("+(e.clientX-3)+"px,"+(e.clientY-2)+"px)";},{capture:true,passive:true});(document.body||document.documentElement).appendChild(host);};if(document.readyState==="loading")addEventListener("DOMContentLoaded",mark);else mark();}}catch(_){}"##;
